@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export OLLAMA_MODELS="$PWD/.local/models"
+export OLLAMA_HOST=127.0.0.1:11434
+export OLLAMA_NUM_PARALLEL=1
+export OLLAMA_MAX_LOADED_MODELS=1
+export OLLAMA_NO_CLOUD=true
+# CPU mode is verified in this session; Metal initialization failed.
+export LLAMA_ARG_DEVICE="${LLAMA_ARG_DEVICE:-none}"
+export OLLAMA_LLM_LIBRARY="${OLLAMA_LLM_LIBRARY:-cpu}"
+exec .local/ollama/ollama serve

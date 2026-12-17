@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export DYLD_LIBRARY_PATH="$PWD/.local/libomp/libomp/23.1.5/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+exec .venv-local/bin/python "$@"

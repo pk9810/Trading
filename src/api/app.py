@@ -1,0 +1,656 @@
+from datetime import datetime, timedelta
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from sqlalchemy import desc, func, or_, select
+
+from src.api.pnl import ny_period_starts, summarize_pnl
+
+from src.agents.learn import LearnAgent
+from src.agents.risk import RiskAgent
+from src.bus.events import EventBus
+from src.config import settings
+from src.markets.registry import MarketRegistry
+from src.models.db import (
+    AgentMemo,
+    ScanResult,
+    SystemKPI,
+    TradeRecord,
+    TradeSetupRecord,
+    async_session,
+    init_db,
+)
+
+app = FastAPI(title="AI Trader", version="1.0.0")
+registry = MarketRegistry()
+bus = EventBus()
+risk_agent = RiskAgent(registry, bus)
+learn_agent = LearnAgent(bus)
+
+
+@app.on_event("startup")
+async def startup():
+    await init_db()
+    from src.learning.adaptive import restore_rules
+
+    await restore_rules()
+    await bus.connect()
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    await bus.close()
+    await registry.close_all()
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "mode": settings.trading_mode, "timestamp": datetime.utcnow().isoformat()}
+
+
+@app.get("/api/scan-feed")
+async def scan_feed(limit: int = 20):
+    async with async_session() as session:
+        result = await session.execute(
+            select(ScanResult).order_by(desc(ScanResult.scanned_at)).limit(limit)
+        )
+        rows = result.scalars().all()
+        return [
+            {
+                "symbol": r.symbol,
+                "market": r.market,
+                "price": r.price,
+                "volume_change_pct": r.volume_change_pct,
+                "momentum_pct": r.momentum_pct,
+                "volatility_pct": r.volatility_pct,
+                "status": r.status,
+            }
+            for r in rows
+        ]
+
+
+@app.get("/api/funnel")
+async def funnel():
+    async with async_session() as session:
+        scanned = await session.scalar(select(func.count(ScanResult.id))) or 0
+        flagged = await session.scalar(
+            select(func.count(ScanResult.id)).where(ScanResult.status == "flagged")
+        ) or 0
+        setups = await session.scalar(select(func.count(TradeSetupRecord.id))) or 0
+        return {
+            "scanned": scanned,
+            "flagged": flagged,
+            "setups": setups,
+            "scan_batch_size": settings.scan_batch_size,
+            "scan_universe_size": settings.scan_universe_size,
+            "scan_interval_sec": settings.scan_interval,
+            "full_market": settings.scan_universe_size <= 0,
+        }
+
+
+@app.get("/api/top-setups")
+async def top_setups(limit: int = 12):
+    async with async_session() as session:
+        result = await session.execute(
+            select(TradeSetupRecord)
+            .order_by(desc(TradeSetupRecord.total_score))
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        return [
+            {
+                "symbol": r.symbol,
+                "market": r.market,
+                "direction": r.direction,
+                "total_score": r.total_score,
+                "scores": r.scores,
+                "entry": r.entry,
+                "stop": r.stop,
+                "target": r.target,
+                "timeframe": r.timeframe,
+                "status": r.status,
+            }
+            for r in rows
+        ]
+
+
+@app.get("/api/analysts")
+async def analyst_desk(limit: int = 36):
+    roles = ("news", "fundamental", "technical", "quant", "bull", "bear")
+    async with async_session() as session:
+        result = await session.execute(
+            select(AgentMemo)
+            .where(AgentMemo.stage.in_(roles))
+            .order_by(desc(AgentMemo.created_at))
+            .limit(limit)
+        )
+        rows = result.scalars().all()
+        return [
+            {
+                "symbol": r.symbol,
+                "role": r.stage,
+                "memo": r.memo,
+                "stance": (r.payload or {}).get("stance", ""),
+                "confidence": (r.payload or {}).get("confidence", 0),
+                "points": (r.payload or {}).get("points", []),
+                "headlines": (r.payload or {}).get("headlines", []),
+                "created_at": r.created_at.isoformat() if r.created_at else "",
+            }
+            for r in rows
+        ]
+
+
+@app.get("/api/pnl")
+async def pnl_summary():
+    from src.markets.alpaca.adapter import AlpacaAdapter
+    from src.models.schemas import MarketType
+
+    adapter = registry.get(MarketType.US_EQUITY)
+    if isinstance(adapter, AlpacaAdapter):
+        broker = await adapter.get_pnl_snapshot()
+        if broker:
+            return broker
+
+    _, month_start = ny_period_starts()
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(TradeRecord).where(
+                    or_(
+                        TradeRecord.status == "open",
+                        TradeRecord.closed_at >= month_start,
+                    )
+                )
+            )
+        ).scalars().all()
+
+    quotes: dict[str, float] = {}
+    for r in rows:
+        if r.status != "open" or r.symbol in quotes:
+            continue
+        adapter = registry.get(MarketType(r.market))
+        quote = await adapter.get_quote(r.symbol)
+        quotes[r.symbol] = quote.price
+    return summarize_pnl(rows, quotes)
+
+
+@app.get("/api/active-trades")
+async def active_trades():
+    async with async_session() as session:
+        result = await session.execute(
+            select(TradeRecord).where(TradeRecord.status == "open")
+        )
+        rows = result.scalars().all()
+        trades = []
+        for r in rows:
+            from src.models.schemas import MarketType
+
+            adapter = registry.get(MarketType(r.market))
+            quote = await adapter.get_quote(r.symbol)
+            pnl = (quote.price - r.entry_price) / r.entry_price * 100
+            if r.direction == "SHORT":
+                pnl = -pnl
+            risk = abs(r.entry_price - r.stop_loss)
+            reward = abs(r.target_price - r.entry_price)
+            rr = reward / risk if risk > 0 else 0
+            committee = (
+                await session.execute(
+                    select(AgentMemo)
+                    .where(
+                        AgentMemo.trace_id == r.trace_id,
+                        AgentMemo.stage == "committee",
+                    )
+                    .order_by(desc(AgentMemo.created_at))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            payload = (committee.payload if committee else None) or {}
+            desk_rows = (
+                await session.execute(
+                    select(AgentMemo)
+                    .where(
+                        AgentMemo.trace_id == r.trace_id,
+                        AgentMemo.stage.in_(
+                            ("news", "fundamental", "technical", "quant", "bull", "bear")
+                        ),
+                    )
+                    .order_by(AgentMemo.created_at)
+                )
+            ).scalars().all()
+            desks = []
+            for d in desk_rows:
+                p = d.payload or {}
+                desks.append(
+                    {
+                        "role": d.stage,
+                        "stance": p.get("stance") or "",
+                        "summary": p.get("summary") or d.memo,
+                        "points": (p.get("points") or [])[:6],
+                    }
+                )
+            trades.append(
+                {
+                    "symbol": r.symbol,
+                    "market": r.market,
+                    "direction": r.direction,
+                    "entry": r.entry_price,
+                    "current": quote.price,
+                    "stop": r.stop_loss,
+                    "target": r.target_price,
+                    "pnl_pct": round(pnl, 2),
+                    "risk_reward": round(rr, 1),
+                    "timeframe": "1H",
+                    "thesis": payload.get("thesis") or (committee.memo if committee else ""),
+                    "bull_case": payload.get("bull_case") or [],
+                    "bear_case": payload.get("bear_case") or [],
+                    "risk_summary": payload.get("risk_summary") or "",
+                    "desks": desks,
+                }
+            )
+        return trades
+
+
+@app.get("/api/risk")
+async def risk_overview():
+    return await risk_agent.get_risk_overview()
+
+
+@app.get("/api/learning")
+async def learning_snapshot():
+    return await learn_agent.get_snapshot()
+
+
+@app.get("/api/llm-usage")
+async def llm_usage():
+    from src.llm.client import get_usage_snapshot
+
+    return await get_usage_snapshot()
+
+
+@app.get("/api/pipeline")
+async def pipeline_status():
+    ui_stages = ["scan", "analyze", "analysts", "setup", "risk", "paper_trade", "monitor", "learn"]
+    stage_map = {
+        "scan": "scan",
+        "research": "scan",
+        "analyze": "analyze",
+        "analysts": "analysts",
+        "news": "analysts",
+        "fundamental": "analysts",
+        "technical": "analysts",
+        "quant": "analysts",
+        "bull": "analysts",
+        "bear": "analysts",
+        "backtest": "setup",
+        "risk": "risk",
+        "committee": "paper_trade",
+        "execute": "paper_trade",
+        "monitor": "monitor",
+        "learn": "learn",
+    }
+    cutoff = datetime.utcnow() - timedelta(minutes=3)
+    counts = {s: 0 for s in ui_stages}
+
+    async with async_session() as session:
+        counts["scan"] = await session.scalar(
+            select(func.count(ScanResult.id)).where(ScanResult.scanned_at >= cutoff)
+        ) or 0
+        memo_rows = (
+            await session.execute(
+                select(AgentMemo.stage, func.count(AgentMemo.id))
+                .where(AgentMemo.created_at >= cutoff)
+                .group_by(AgentMemo.stage)
+            )
+        ).all()
+        for stage, n in memo_rows:
+            mapped = stage_map.get(stage)
+            if mapped:
+                counts[mapped] += n
+        open_trades = await session.scalar(
+            select(func.count(TradeRecord.id)).where(TradeRecord.status == "open")
+        ) or 0
+        if open_trades:
+            counts["monitor"] += open_trades
+        best = await session.scalar(
+            select(func.max(TradeSetupRecord.total_score)).where(
+                TradeSetupRecord.created_at >= cutoff
+            )
+        )
+
+    lit = [s for s in ui_stages if counts[s] > 0]
+    active = lit[-1] if lit else "scan"
+    if counts["analyze"] and counts["analysts"] == 0:
+        blocked = "Analyze scored names; waiting on specialist desks."
+    elif counts["analysts"] and counts["setup"] == 0:
+        blocked = f"Analysts reporting; need ≥{settings.top_setup_score_threshold} to reach backtest. Best last 3m: {best:.0f}" if best else f"Analysts reporting; need ≥{settings.top_setup_score_threshold} to reach backtest."
+    elif counts["setup"] and counts["risk"] == 0:
+        blocked = f"Backtest running; nothing has passed {settings.backtest_min_win_rate:.0f}% win-rate yet."
+    elif open_trades:
+        blocked = None
+    else:
+        blocked = "No paper trades yet — later stages wait on a passing setup."
+
+    return {
+        "stages": ui_stages,
+        "counts": counts,
+        "lit": lit,
+        "active": active,
+        "blocked": blocked,
+        "mode": settings.trading_mode,
+    }
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard():
+    return DASHBOARD_HTML
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI TRADER v1.0</title>
+<style>
+  :root { --bg: #f5f0e8; --accent: #e85d04; --dark: #1a1a1a; --green: #2d6a4f; --red: #d00000; }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Courier New', monospace; background: var(--bg); color: var(--dark); padding: 20px; }
+  .header { border: 2px solid var(--dark); padding: 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
+  .header h1 { color: var(--accent); font-size: 28px; letter-spacing: 2px; }
+  .header .meta { font-size: 12px; text-align: right; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+  .panel { border: 2px solid var(--dark); padding: 16px; background: white; }
+  .panel h2 { color: var(--accent); font-size: 14px; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; border-bottom: 2px solid var(--dark); padding: 6px 8px; font-size: 11px; text-transform: uppercase; }
+  td { padding: 6px 8px; border-bottom: 1px solid #ddd; }
+  .up { color: var(--green); }
+  .down { color: var(--red); }
+  .funnel { display: flex; align-items: center; gap: 12px; padding: 12px 0; }
+  .funnel-step { text-align: center; padding: 12px 20px; border: 2px solid var(--dark); font-weight: bold; }
+  .funnel-arrow { font-size: 20px; color: var(--accent); }
+  .pipeline { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+  .pipe-step { padding: 8px 16px; border: 2px solid var(--dark); font-size: 12px; text-transform: uppercase; }
+  .pipe-step.lit { background: #f4d6c4; border-color: var(--accent); }
+  .pipe-step.active { background: var(--accent); color: white; border-color: var(--accent); }
+  .pipe-note { font-size: 12px; margin-top: 10px; color: #555; }
+  .risk-safe { color: var(--green); font-weight: bold; }
+  .risk-warn { color: var(--accent); font-weight: bold; }
+  .score-bar { height: 8px; background: #ddd; margin-top: 4px; }
+  .score-fill { height: 100%; background: var(--accent); }
+  .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); margin-right: 6px; animation: pulse 2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+  .full-width { grid-column: 1 / -1; }
+  .pnl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .pnl-block { border: 1px solid #ddd; padding: 12px; }
+  .pnl-block h3 { font-size: 12px; letter-spacing: 1px; margin-bottom: 8px; }
+  .pnl-row { display: flex; justify-content: space-between; font-size: 14px; line-height: 1.9; }
+  .pnl-net { font-size: 18px; font-weight: bold; border-top: 2px solid var(--dark); margin-top: 8px; padding-top: 8px; }
+  .desk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .desk-card { border: 1px solid #ddd; padding: 10px; }
+  .desk-card h3 { font-size: 14px; margin-bottom: 6px; }
+  .desk-role { margin-top: 8px; padding-top: 8px; border-top: 1px solid #eee; }
+  .desk-points { margin: 4px 0 0 16px; font-size: 12px; line-height: 1.45; }
+  .thesis { font-size: 13px; margin: 8px 0; line-height: 1.5; }
+  .trade-card { border: 1px solid #ddd; padding: 10px; margin-bottom: 10px; }
+  .case-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="header">
+  <div>
+    <h1>AI TRADER</h1>
+    <div style="font-size:12px;margin-top:4px;">BUILT WITH CLAUDE CODE · v1.0</div>
+  </div>
+  <div class="meta">
+    <div><span class="status-dot"></span>ACTIVE</div>
+    <div id="mode">MODE: PAPER</div>
+    <div id="timestamp"></div>
+  </div>
+</div>
+
+<div class="panel full-width">
+  <h2>P&amp;L · Profit &amp; Loss <span style="font-weight:normal;font-size:11px;color:#555;">(Alpaca paper fills)</span></h2>
+  <div class="pnl-grid" id="pnl-panel"></div>
+</div>
+
+<div class="panel full-width">
+  <h2>Pipeline</h2>
+  <div class="pipeline" id="pipeline"></div>
+  <div class="pipe-note" id="pipeline-note"></div>
+</div>
+
+<div class="panel full-width">
+  <h2>Funnel · Quality Over Quantity</h2>
+  <div class="funnel" id="funnel"></div>
+</div>
+
+<div class="grid">
+  <div class="panel">
+    <h2>Live Scan Feed</h2>
+    <table>
+      <thead><tr><th>Ticker</th><th>Price</th><th>Volume</th><th>Momentum</th><th>Status</th></tr></thead>
+      <tbody id="scan-feed"></tbody>
+    </table>
+  </div>
+  <div class="panel">
+    <h2>Top Setups</h2>
+    <table>
+      <thead><tr><th>Symbol</th><th>Dir</th><th>Score</th><th>Entry</th><th>Target</th></tr></thead>
+      <tbody id="top-setups"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="panel full-width">
+  <h2>Analyst Desk · News · Fundamental · Technical · Quant · Bull · Bear</h2>
+  <div id="analyst-desk" class="desk-grid"></div>
+</div>
+
+<div class="panel full-width">
+  <h2>Active Paper Trades · Thesis</h2>
+  <div id="active-trades"></div>
+</div>
+
+<div class="grid">
+  <div class="panel">
+    <h2>Risk Overview</h2>
+    <div id="risk-panel" style="font-size:14px;line-height:2;"></div>
+    <h2 style="margin-top:16px;">Learning Engine</h2>
+    <div id="learning-panel" style="font-size:14px;line-height:2;"></div>
+    <h2 style="margin-top:16px;">LLM Spend</h2>
+    <div id="llm-panel" style="font-size:14px;line-height:2;"></div>
+  </div>
+</div>
+
+<script>
+const STAGES = ['SCAN','ANALYZE','ANALYSTS','SETUP','RISK','PAPER TRADE','MONITOR','LEARN'];
+
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  return r.json();
+}
+
+function fmtPct(v) {
+  const cls = v >= 0 ? 'up' : 'down';
+  const arrow = v >= 0 ? '▲' : '▼';
+  return `<span class="${cls}">${arrow} ${Math.abs(v).toFixed(1)}%</span>`;
+}
+
+function fmtUsd(v, forceSign) {
+  const n = Number(v) || 0;
+  const abs = Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  if (forceSign) {
+    const cls = n >= 0 ? 'up' : 'down';
+    return `<span class="${cls}">${n >= 0 ? '+' : '-'}$${abs}</span>`;
+  }
+  return '$' + abs;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function stanceCls(s) {
+  s = (s || '').toLowerCase();
+  return s === 'bullish' ? 'up' : s === 'bearish' ? 'down' : '';
+}
+
+function bullets(items) {
+  return (items || []).map(p => `<li>${esc(p)}</li>`).join('');
+}
+
+function pnlBlock(title, bucket) {
+  const net = Number(bucket.net) || 0;
+  return `
+    <div class="pnl-block">
+      <h3>${title}</h3>
+      <div class="pnl-row"><span>Profit earned</span><strong class="up">${fmtUsd(bucket.profit)}</strong></div>
+      <div class="pnl-row"><span>Total loss</span><strong class="down">${fmtUsd(bucket.loss)}</strong></div>
+      <div class="pnl-row"><span>Wins / losses</span><span>${bucket.wins || 0} / ${bucket.losses || 0}</span></div>
+      <div class="pnl-row pnl-net"><span>Net</span>${fmtUsd(net, true)}</div>
+    </div>`;
+}
+
+async function refresh() {
+  document.getElementById('timestamp').textContent = new Date().toISOString().slice(0,19) + 'Z';
+
+  const [funnel, scans, setups, analysts, trades, risk, learning, llm, pipeline, pnl] = await Promise.all([
+    fetchJSON('/api/funnel'),
+    fetchJSON('/api/scan-feed'),
+    fetchJSON('/api/top-setups'),
+    fetchJSON('/api/analysts'),
+    fetchJSON('/api/active-trades'),
+    fetchJSON('/api/risk'),
+    fetchJSON('/api/learning'),
+    fetchJSON('/api/llm-usage'),
+    fetchJSON('/api/pipeline'),
+    fetchJSON('/api/pnl'),
+  ]);
+
+  document.getElementById('mode').textContent = 'MODE: ' + pipeline.mode.toUpperCase();
+  document.getElementById('pnl-panel').innerHTML =
+    pnlBlock('Today (NY)', pnl.daily || {}) + pnlBlock('This month (NY)', pnl.monthly || {}) +
+    `<div class="pnl-block" style="grid-column:1/-1;">
+      <div class="pnl-row"><span>Open positions (unrealized)</span>${fmtUsd(pnl.unrealized, true)}</div>
+      <div class="pnl-row"><span>Closed round-trips this month</span><span>${(pnl.monthly && pnl.monthly.trades) || 0}</span></div>
+    </div>`;
+
+  const lit = new Set(pipeline.lit || [pipeline.active]);
+  document.getElementById('pipeline').innerHTML = STAGES.map(s => {
+    const id = s.replace(' ', '_').toLowerCase();
+    const cls = id === pipeline.active ? 'active' : (lit.has(id) ? 'lit' : '');
+    const n = (pipeline.counts && pipeline.counts[id]) || 0;
+    return `<div class="pipe-step ${cls}">${s}${n ? ' · ' + n : ''}</div>`;
+  }).join('');
+  document.getElementById('pipeline-note').textContent = pipeline.blocked || '';
+
+  const universe = funnel.scan_universe_size || 0;
+  const batch = funnel.scan_batch_size || 0;
+  const interval = funnel.scan_interval_sec || 60;
+  const universeLabel = funnel.full_market || universe <= 0 ? 'full NYSE/Nasdaq' : universe;
+  const batchLabel = batch <= 0 ? 'all names/cycle' : (batch + '/cycle');
+  document.getElementById('funnel').innerHTML = `
+    <div class="funnel-step">${funnel.scanned.toLocaleString()} SCANNED</div>
+    <div class="funnel-arrow">→</div>
+    <div class="funnel-step">${funnel.flagged} FLAGGED</div>
+    <div class="funnel-arrow">→</div>
+    <div class="funnel-step">${funnel.setups} SETUPS</div>
+    <div style="font-size:12px;color:var(--muted);margin-left:12px;">${batchLabel} · ${universeLabel} · every ${interval}s</div>
+  `;
+
+  document.getElementById('scan-feed').innerHTML = scans.map(s => `
+    <tr>
+      <td><strong>${s.symbol}</strong></td>
+      <td>$${s.price.toFixed(2)}</td>
+      <td>${fmtPct(s.volume_change_pct)}</td>
+      <td>${fmtPct(s.momentum_pct)}</td>
+      <td>${s.status.toUpperCase()}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="5">Scanning markets...</td></tr>';
+
+  document.getElementById('top-setups').innerHTML = setups.map(s => `
+    <tr>
+      <td><strong>${esc(s.symbol)}</strong></td>
+      <td>${esc(s.direction)}</td>
+      <td>${s.total_score.toFixed(0)}/100<div class="score-bar"><div class="score-fill" style="width:${s.total_score}%"></div></div></td>
+      <td>${s.entry.toFixed(2)}</td>
+      <td>${s.target.toFixed(2)}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="5">No setups yet</td></tr>';
+
+  const bySymbol = {};
+  for (const a of analysts) (bySymbol[a.symbol] ||= []).push(a);
+  const symbols = Object.keys(bySymbol);
+  document.getElementById('analyst-desk').innerHTML = symbols.map(sym => {
+    const cards = bySymbol[sym].map(a => `
+      <div class="desk-role">
+        <strong class="${stanceCls(a.stance)}">${esc((a.role || '').toUpperCase())} · ${esc((a.stance || '').toUpperCase())}</strong>
+        <span style="font-size:11px;color:#555;"> · ${Math.round((Number(a.confidence) || 0) * 100)}%</span>
+        <div style="font-size:12px;margin-top:4px;">${esc(a.memo || '')}</div>
+        ${a.points && a.points.length ? `<ul class="desk-points">${bullets(a.points)}</ul>` : ''}
+      </div>`).join('');
+    return `<div class="desk-card"><h3>${esc(sym)}</h3>${cards}</div>`;
+  }).join('') || 'Waiting on specialist desks...';
+
+  document.getElementById('active-trades').innerHTML = trades.map(t => `
+    <div class="trade-card">
+      <div><strong>${esc(t.symbol)}</strong> ${esc(t.direction)} · ${fmtPct(t.pnl_pct)} · 1:${Number(t.risk_reward).toFixed(1)}</div>
+      <div style="font-size:12px;">Entry ${Number(t.entry).toFixed(2)} · Now ${Number(t.current).toFixed(2)} · Stop ${Number(t.stop).toFixed(2)} · Target ${Number(t.target).toFixed(2)}</div>
+      ${t.thesis ? `<div class="thesis">${esc(t.thesis)}</div>` : ''}
+      ${t.risk_summary ? `<div style="font-size:12px;color:#555;">${esc(t.risk_summary)}</div>` : ''}
+      <div class="case-grid">
+        <div><div class="up">Bull case</div><ul class="desk-points">${bullets(t.bull_case) || '<li>No bull notes</li>'}</ul></div>
+        <div><div class="down">Bear case</div><ul class="desk-points">${bullets(t.bear_case) || '<li>No bear notes</li>'}</ul></div>
+      </div>
+    </div>
+  `).join('') || 'No active trades';
+
+  const riskCls = risk.status === 'SAFE' ? 'risk-safe' : 'risk-warn';
+  document.getElementById('risk-panel').innerHTML = `
+    <div>Account Risk: <strong>${risk.account_risk_pct}%</strong></div>
+    <div>Daily Limit: <strong>${risk.daily_risk_limit_pct}%</strong></div>
+    <div>Open Positions: <strong>${risk.open_positions}</strong></div>
+    <div>Total Exposure: <strong>${risk.total_exposure_pct}%</strong></div>
+    <div>Status: <span class="${riskCls}">${risk.status}</span></div>
+  `;
+
+  document.getElementById('learning-panel').innerHTML = `
+    <div>Trades Analyzed: <strong>${learning.trades_analyzed}</strong></div>
+    <div>Win Rate: <strong>${learning.win_rate}%</strong></div>
+    <div>Avg Risk/Trade: <strong>${learning.avg_risk_per_trade}%</strong></div>
+    <div>Expectancy: <strong>${learning.expectancy}R</strong></div>
+    <div>Score floor: <strong>${learning.min_score ?? '-'}</strong> · Min stop: <strong>${learning.min_stop_pct ?? '-'}%</strong></div>
+    <div>Candle confirm: <strong>${learning.require_candle ? 'ON' : 'off'}</strong> · Status: <strong>${learning.halted ? 'HALTED' : 'TRADING'}</strong></div>
+    ${learning.train && learning.train.trades ? `<div style="margin-top:8px;font-size:12px;">Alpaca train: ${learning.train.trades} trades, WR ${learning.train.win_rate}%, EV ${learning.train.expectancy}R, floor ${learning.train.min_score}</div>` : ''}
+    ${Object.entries(learning.chart_book || {}).map(([tag, row]) => {
+      const n = row.n || 0;
+      if (!n) return '';
+      const wr = n ? ((row.wins || 0) / n * 100).toFixed(0) : '0';
+      const avg = n ? ((row.pnl || 0) / n).toFixed(2) : '0';
+      return `<div style="margin-top:4px;font-size:12px;">Chart ${esc(tag)}: n=${n}, WR ${wr}%, avg ${avg}%</div>`;
+    }).join('')}
+    ${(learning.playbook_rules || []).map(r => `<div style="margin-top:4px;font-size:12px;">• ${esc(r)}</div>`).join('')}
+    ${(learning.playbook_objections || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#8a1f1f;">• ${esc(r)}</div>`).join('')}
+    ${(learning.playbook_supports || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#1f6a3a;">• ${esc(r)}</div>`).join('')}
+    <div style="margin-top:8px;font-size:12px;">${esc(learning.last_lesson || '')}</div>
+    ${(learning.journals || []).map(j => `<div style="margin-top:8px;font-size:12px;border-top:1px solid #ddd;padding-top:6px;"><strong>${esc(j.symbol)}</strong> — ${esc(j.insights || '')}</div>`).join('')}
+  `;
+
+  const llmCls = llm.cap_reached ? 'risk-warn' : 'risk-safe';
+  document.getElementById('llm-panel').innerHTML = `
+    <div>Month: <strong>${llm.month}</strong></div>
+    <div>Spent: <strong>$${llm.spent_usd.toFixed(4)}</strong> / $${llm.cap_usd.toFixed(2)} cap</div>
+    <div>Remaining: <strong>$${llm.remaining_usd.toFixed(4)}</strong></div>
+    <div>Calls: <strong>${llm.call_count}</strong></div>
+    <div>Usage: <strong>${llm.usage_pct}%</strong></div>
+    <div>Status: <span class="${llmCls}">${llm.cap_reached ? 'CAP REACHED' : 'ACTIVE'}</span></div>
+    <div class="score-bar" style="margin-top:8px;"><div class="score-fill" style="width:${llm.usage_pct}%"></div></div>
+  `;
+}
+
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>"""
