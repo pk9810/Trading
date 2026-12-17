@@ -5,6 +5,15 @@ import pytest
 from src.models.schemas import MarketType, TradeDirection
 
 
+@pytest.fixture(autouse=True)
+def clear_cloud_model_credentials(monkeypatch):
+    """Tests must never inherit live model credentials from a local .env file."""
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "moonshot_api_key", "")
+    monkeypatch.setattr(settings, "anthropic_api_key", "")
+
+
 @dataclass
 class MockPosition:
     symbol: str

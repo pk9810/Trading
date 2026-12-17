@@ -1,3 +1,4 @@
+from src.config import settings
 from src.models.schemas import Bar, FactorScores, SetupLevels, TradeDirection, TradeSetup
 from src.scoring.tape import read_tape, rsi, sma
 
@@ -107,10 +108,8 @@ class ScoringEngine:
 
         catalyst_score = 10.0
 
-        from src.learning.adaptive import rules
-
         atr = tape["atr"]
-        min_stop = last * rules.min_stop_pct
+        min_stop = last * settings.min_stop_pct
         swing_low = tape["swing_low"]
         swing_high = tape["swing_high"]
 
@@ -120,11 +119,6 @@ class ScoringEngine:
             direction = TradeDirection.LONG
         else:
             direction = TradeDirection.SHORT
-
-        if rules.require_candle and direction == TradeDirection.LONG and candle_bias != "bull":
-            momentum_score = min(momentum_score, 8.0)
-        if rules.require_candle and direction == TradeDirection.SHORT and candle_bias != "bear":
-            momentum_score = min(momentum_score, 8.0)
 
         if direction == TradeDirection.LONG:
             struct_stop = swing_low - 0.15 * atr if swing_low and swing_low < last else last - atr
@@ -217,10 +211,8 @@ class ScoringEngine:
         )
 
     def _default_setup(self, symbol: str, bars: list[Bar]) -> TradeSetup:
-        from src.learning.adaptive import rules
-
         price = bars[-1].close if bars else 100.0
-        stop_dist = price * rules.min_stop_pct
+        stop_dist = price * settings.min_stop_pct
         levels = SetupLevels(entry=price, stop=price - stop_dist, target=price + 1.5 * stop_dist)
         return TradeSetup(
             symbol=symbol,

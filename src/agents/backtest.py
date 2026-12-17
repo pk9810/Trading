@@ -24,13 +24,13 @@ class BacktestAgent:
         direction = setup_data.get("direction", "LONG")
         total_score = event.payload.get("total_score", 0)
 
-        from src.learning.adaptive import rules
-
-        if total_score < rules.min_score:
-            logger.info("setup_below_top_threshold", symbol=event.symbol, score=total_score, floor=rules.min_score)
-            return
-        if rules.symbol_blocked(event.symbol):
-            logger.info("symbol_cooled_after_loss", symbol=event.symbol)
+        if total_score < settings.top_setup_score_threshold:
+            logger.info(
+                "setup_below_top_threshold",
+                symbol=event.symbol,
+                score=total_score,
+                floor=settings.top_setup_score_threshold,
+            )
             return
 
         logger.info("backtest_started", symbol=event.symbol, score=total_score)

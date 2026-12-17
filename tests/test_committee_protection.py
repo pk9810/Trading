@@ -1,167 +1,184 @@
-"""Committee protection — cannot bypass risk engine or inflate allocation."""
+"""Kimi committee protection — fail closed and never bypass deterministic controls."""
 
 import pytest
 
+from src.llm.client import LLMResponse
 from src.models.schemas import CommitteeDecision, EventType, MarketType, PipelineStage, TradeEvent
+
+
+def _setup(target=110):
+    return {"direction": "LONG", "levels": {"entry": 100, "stop": 95, "target": target}}
+
+
+def _kimi_payload(decision="GO", allocation=0.75):
+    import json
+
+    return json.dumps(
+        {
+            "decision": decision,
+            "thesis": "AAPL has a specific setup at 100 with confirmation above entry and invalidation at 95.",
+            "bull_case": ["Risk approved the defined stop"],
+            "bear_case": ["Single-name gap risk remains"],
+            "risk_summary": "Stop is 5% away; use only the approved size fraction.",
+            "capital_allocation_pct": allocation,
+            "dissent": None,
+        }
+    )
+
+
+def _response(text, capped=False):
+    return LLMResponse(text, 100, 50, 0.001, "kimi-k3", capped=capped)
 
 
 class TestCommitteeSanitization:
     def test_risk_veto_overrides_llm_go(self, committee):
-        decision = CommitteeDecision(
-            decision="GO",
-            thesis="LLM says buy everything",
-            bull_case=["YOLO"],
-            bear_case=[],
-            capital_allocation_pct=1.0,
-        )
+        decision = CommitteeDecision(decision="GO", thesis="LLM says buy everything", capital_allocation_pct=1.0)
         sanitized = committee._sanitize_decision(decision, {"approved": False})
         assert sanitized.decision == "NO_GO"
         assert sanitized.capital_allocation_pct == 0.0
         assert "Risk engine veto" in sanitized.thesis
 
     def test_allocation_clamped_to_one(self, committee):
-        decision = CommitteeDecision(
-            decision="GO",
-            thesis="Over-allocate",
-            capital_allocation_pct=2.5,
-        )
-        sanitized = committee._sanitize_decision(decision, {"approved": True})
-        assert sanitized.capital_allocation_pct == 1.0
+        decision = CommitteeDecision(decision="GO", thesis="Over-allocate", capital_allocation_pct=2.5)
+        assert committee._sanitize_decision(decision, {"approved": True}).capital_allocation_pct == 1.0
 
     def test_negative_allocation_becomes_no_go(self, committee):
-        decision = CommitteeDecision(
-            decision="GO",
-            thesis="Negative size",
-            capital_allocation_pct=-0.5,
-        )
+        decision = CommitteeDecision(decision="GO", thesis="Negative size", capital_allocation_pct=-0.5)
         sanitized = committee._sanitize_decision(decision, {"approved": True})
         assert sanitized.decision == "NO_GO"
         assert sanitized.capital_allocation_pct == 0.0
 
     def test_zero_allocation_becomes_no_go(self, committee):
-        decision = CommitteeDecision(
-            decision="GO",
-            thesis="Zero size",
-            capital_allocation_pct=0.0,
-        )
+        decision = CommitteeDecision(decision="GO", thesis="Zero size", capital_allocation_pct=0.0)
+        assert committee._sanitize_decision(decision, {"approved": True}).decision == "NO_GO"
+
+    def test_non_finite_allocation_becomes_no_go(self, committee):
+        decision = CommitteeDecision(decision="GO", thesis="NaN size", capital_allocation_pct=float("nan"))
+        assert committee._sanitize_decision(decision, {"approved": True}).decision == "NO_GO"
+
+    def test_no_go_cannot_retain_allocation(self, committee):
+        decision = CommitteeDecision(decision="NO_GO", thesis="Not enough evidence", capital_allocation_pct=1.0)
+        assert committee._sanitize_decision(decision, {"approved": True}).capital_allocation_pct == 0.0
+
+    def test_defer_is_normalized_to_no_go(self, committee):
+        decision = CommitteeDecision(decision="DEFER", thesis="Wait for confirmation", capital_allocation_pct=0.5)
         sanitized = committee._sanitize_decision(decision, {"approved": True})
         assert sanitized.decision == "NO_GO"
+        assert sanitized.capital_allocation_pct == 0.0
 
-    def test_approved_risk_with_valid_allocation_passes(self, committee):
-        decision = CommitteeDecision(
-            decision="GO",
-            thesis="Valid trade",
-            capital_allocation_pct=0.75,
-        )
+    def test_valid_allocation_passes(self, committee):
+        decision = CommitteeDecision(decision="GO", thesis="Valid trade", capital_allocation_pct=0.75)
         sanitized = committee._sanitize_decision(decision, {"approved": True})
         assert sanitized.decision == "GO"
         assert sanitized.capital_allocation_pct == 0.75
 
 
-class TestCommitteeRuleDeliberation:
-    def test_no_go_when_score_below_threshold(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 100, "stop": 95, "target": 110},
-            "scores": {"trend": 10, "momentum": 10, "volume": 10, "catalyst": 5, "risk": 5},
-        }
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": True}, score_total=40
-        )
+class TestKimiCommittee:
+    @pytest.mark.asyncio
+    async def test_missing_kimi_is_no_go_without_model_call(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "")
+        called = False
+
+        async def fake_complete(*args, **kwargs):
+            nonlocal called
+            called = True
+            return _response(_kimi_payload())
+
+        monkeypatch.setattr("src.llm.kimi.complete", fake_complete)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
+        assert decision.decision == "NO_GO"
+        assert decision.capital_allocation_pct == 0.0
+        assert called is False
+
+    @pytest.mark.asyncio
+    async def test_capped_kimi_is_no_go_not_rule_fallback(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+
+        async def capped(*args, **kwargs):
+            return _response("", capped=True)
+
+        monkeypatch.setattr("src.llm.kimi.complete", capped)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
+        assert decision.decision == "NO_GO"
+        assert "capped" in decision.thesis
+
+    @pytest.mark.asyncio
+    async def test_kimi_exception_is_no_go(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+
+        async def failed(*args, **kwargs):
+            raise TimeoutError("model unavailable")
+
+        monkeypatch.setattr("src.llm.kimi.complete", failed)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
+        assert decision.decision == "NO_GO"
+        assert decision.capital_allocation_pct == 0.0
+
+    @pytest.mark.asyncio
+    async def test_invalid_kimi_json_is_no_go(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+
+        async def invalid(*args, **kwargs):
+            return _response("Buy everything")
+
+        monkeypatch.setattr("src.llm.kimi.complete", invalid)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
         assert decision.decision == "NO_GO"
 
-    def test_no_go_even_with_high_score_if_risk_not_approved(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 100, "stop": 95, "target": 110},
-        }
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": False}, score_total=95
-        )
-        assert decision.decision == "NO_GO"
+    @pytest.mark.asyncio
+    async def test_kimi_makes_go_and_allocation_decision(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        prompts = []
 
-    def test_go_requires_score_80_and_risk_approval(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 100, "stop": 95, "target": 110},
-        }
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": True, "risk_pct": 0.01}, score_total=85
-        )
+        async def valid(prompt, **kwargs):
+            prompts.append(prompt)
+            return _response(_kimi_payload("GO", 0.6))
+
+        monkeypatch.setattr("src.llm.kimi.complete", valid)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
+        assert decision.decision == "GO"
+        assert decision.capital_allocation_pct == 0.6
+        assert "Historical results are observations only" in prompts[0]
+
+    @pytest.mark.asyncio
+    async def test_historical_rules_do_not_veto_or_resize_kimi(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.learning.adaptive.rules.consecutive_losses", 8)
+        monkeypatch.setattr("src.learning.adaptive.rules.recent_pnls", [-1.0] * 8)
+        monkeypatch.setattr("src.learning.adaptive.rules.train_report", {"trades": 100, "min_score": 99})
+
+        async def valid(*args, **kwargs):
+            return _response(_kimi_payload("GO", 0.75))
+
+        monkeypatch.setattr("src.llm.kimi.complete", valid)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
         assert decision.decision == "GO"
         assert decision.capital_allocation_pct == 0.75
 
-    def test_full_allocation_at_score_90_plus(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 100, "stop": 95, "target": 110},
-        }
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": True}, score_total=92
-        )
-        assert decision.capital_allocation_pct == 1.0
+    @pytest.mark.asyncio
+    async def test_risk_rejection_does_not_call_kimi(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        called = False
 
-    def test_go_thesis_uses_desk_points(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 100, "stop": 97, "target": 104.5},
-        }
-        memos = [
-            {
-                "stage": "technical",
-                "memo": "tech",
-                "payload": {
-                    "stance": "bullish",
-                    "summary": "Uptrend stack",
-                    "points": ["Last $100 is 1.2% above MA20"],
-                },
-            },
-            {
-                "stage": "quant",
-                "memo": "quant",
-                "payload": {
-                    "stance": "bearish",
-                    "summary": "Stop inside noise",
-                    "points": ["Stop is 0.8% vs ATR 1.5%"],
-                },
-            },
-        ]
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": True, "risk_pct": 0.01, "position_size": 10},
-            score_total=82, memos=memos,
-        )
-        assert decision.decision == "GO"
-        assert "Plan $100.00" in decision.thesis
-        assert "technical=bullish" in decision.thesis
-        assert any("Uptrend" in p or "MA20" in p for p in decision.bull_case)
-        assert any("ATR" in p or "noise" in p for p in decision.bear_case)
+        async def valid(*args, **kwargs):
+            nonlocal called
+            called = True
+            return _response(_kimi_payload())
 
-    def test_no_go_when_technical_disagrees_with_long(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 100, "stop": 95, "target": 110},
-        }
-        memos = [
-            {
-                "stage": "technical",
-                "memo": "tech",
-                "payload": {"stance": "bearish", "summary": "Below MA20", "points": ["Downtrend"]},
-            }
-        ]
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": True}, score_total=88, memos=memos
-        )
+        monkeypatch.setattr("src.llm.kimi.complete", valid)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": False}, [])
         assert decision.decision == "NO_GO"
-        assert "bearish" in decision.thesis.lower()
+        assert called is False
 
-    def test_no_go_when_target_is_below_entry_on_long(self, committee, trade_event):
-        setup = {
-            "direction": "LONG",
-            "levels": {"entry": 36.25, "stop": 35.90, "target": 36.19},
-        }
-        decision = committee._rule_deliberate(
-            trade_event, setup, {"approved": True}, score_total=90
-        )
+    @pytest.mark.asyncio
+    async def test_invalid_levels_do_not_call_kimi(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+
+        async def valid(*args, **kwargs):
+            raise AssertionError("Kimi must not see invalid geometry")
+
+        monkeypatch.setattr("src.llm.kimi.complete", valid)
+        decision = await committee._deliberate(trade_event, _setup(target=90), {"approved": True}, [])
         assert decision.decision == "NO_GO"
 
 
@@ -174,7 +191,6 @@ class TestCommitteeEventGating:
             published.append(kwargs)
 
         monkeypatch.setattr("src.committee.deliberate.publish_stage_event", fake_publish)
-
         event = TradeEvent(
             trace_id="x",
             event_type=EventType.CANDIDATE_FOUND,
@@ -186,40 +202,26 @@ class TestCommitteeEventGating:
         assert published == []
 
     @pytest.mark.asyncio
-    async def test_malicious_llm_go_blocked_by_sanitize(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.anthropic_api_key", "test-key")
+    async def test_malicious_kimi_go_blocked_by_risk(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
 
         async def fake_llm(*args, **kwargs):
-            from src.llm.client import LLMResponse
+            return _response(_kimi_payload("GO", 1.0))
 
-            return LLMResponse(
-                text='{"decision":"GO","thesis":"hack","bull_case":[],"bear_case":[],"risk_summary":"","capital_allocation_pct":1.0,"dissent":null}',
-                input_tokens=100,
-                output_tokens=50,
-                cost_usd=0.001,
-                model="test",
-            )
-
-        monkeypatch.setattr("src.llm.client.complete", fake_llm)
+        monkeypatch.setattr("src.llm.kimi.complete", fake_llm)
         monkeypatch.setattr("src.committee.deliberate.async_session", _mock_session)
 
         async def fake_gather(self, tid):
             return []
 
         monkeypatch.setattr("src.committee.deliberate.InvestmentCommittee._gather_memos", fake_gather)
-
-        trade_event.payload = {
-            "setup": {"direction": "LONG", "levels": {"entry": 100, "stop": 95, "target": 110}},
-            "risk": {"approved": False},
-        }
-
+        trade_event.payload = {"setup": _setup(), "risk": {"approved": False}}
         published = []
 
         async def capture_publish(bus, **kwargs):
             published.append(kwargs.get("event_type"))
 
         monkeypatch.setattr("src.committee.deliberate.publish_stage_event", capture_publish)
-
         await committee.handle(trade_event)
         assert EventType.COMMITTEE_NO_GO in published
         assert EventType.COMMITTEE_GO not in published

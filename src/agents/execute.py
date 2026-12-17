@@ -1,4 +1,4 @@
-from datetime import datetime
+import math
 
 from sqlalchemy import select
 
@@ -36,12 +36,6 @@ class ExecuteAgent:
 
         if not self._validate_execution(risk, levels, allocation, direction):
             logger.warning("execute_blocked", symbol=event.symbol, reason="validation_failed")
-            return
-
-        from src.learning.adaptive import rules
-
-        if rules.symbol_blocked(event.symbol):
-            logger.warning("execute_blocked", symbol=event.symbol, reason="symbol_cooldown")
             return
 
         position_size = risk.get("position_size", 0) * allocation
@@ -157,7 +151,13 @@ class ExecuteAgent:
     ) -> bool:
         if not risk.get("approved", False):
             return False
-        if allocation <= 0 or allocation > 1.0:
+        if (
+            isinstance(allocation, bool)
+            or not isinstance(allocation, (int, float))
+            or not math.isfinite(allocation)
+            or allocation <= 0
+            or allocation > 1.0
+        ):
             return False
         stop = levels.get("stop")
         entry = levels.get("entry")
@@ -172,6 +172,12 @@ class ExecuteAgent:
         risk_dist = abs(entry - stop)
         if round(reward / risk_dist, 2) < round(settings.min_risk_reward, 2):
             return False
-        if risk.get("position_size", 0) <= 0:
+        position_size = risk.get("position_size", 0)
+        if (
+            isinstance(position_size, bool)
+            or not isinstance(position_size, (int, float))
+            or not math.isfinite(position_size)
+            or position_size <= 0
+        ):
             return False
         return True

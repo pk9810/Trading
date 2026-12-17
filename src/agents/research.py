@@ -135,10 +135,6 @@ class ResearchAgent:
         last = self._recent_flags.get(symbol, 0)
         if now - last < 600:
             return
-        from src.learning.adaptive import rules
-
-        if rules.symbol_blocked(symbol):
-            return
         self._recent_flags[symbol] = now
         trace_id = str(uuid4())
         market = item["market"]

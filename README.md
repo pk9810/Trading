@@ -4,7 +4,9 @@ Multi-agent AI trading system that watches markets, finds setups, manages risk, 
 
 ## Architecture
 
-Seven agents communicate via a Redis event bus:
+See [docs/architecture.md](docs/architecture.md) for detailed component, sequence, model-boundary, budget, and learning diagrams.
+
+Agents communicate via a Redis event bus:
 
 ```
 SCAN → ANALYZE → BACKTEST → RISK → COMMITTEE → EXECUTE → MONITOR → LEARN
@@ -16,10 +18,10 @@ SCAN → ANALYZE → BACKTEST → RISK → COMMITTEE → EXECUTE → MONITOR →
 | **Analyze** | 5-factor scoring engine (Trend, Momentum, Volume, Catalyst, Risk) |
 | **Backtest** | Validates setups on historical data |
 | **Risk** | Hard gates: 1% risk/trade, 3% daily limit, 1.5 R:R min, 5% max exposure |
-| **Committee** | Claude-powered IC deliberation → GO / NO-GO |
+| **Committee** | Kimi-powered IC deliberation → GO / NO-GO, constrained by deterministic risk controls |
 | **Execute** | Paper trades via broker adapters |
 | **Monitor** | Tracks positions, auto-closes on stop/target |
-| **Learn** | Trade journal, KPI updates, rule proposals |
+| **Learn** | Kimi trade journals, KPI updates, and evidence-only history |
 
 ## Quick Start (Local)
 
@@ -32,7 +34,8 @@ SCAN → ANALYZE → BACKTEST → RISK → COMMITTEE → EXECUTE → MONITOR →
 
 ```bash
 cp .env.example .env
-# Add your API keys (optional — system works with synthetic fallback data)
+# Add broker credentials and MOONSHOT_API_KEY.
+# Kimi is required for committee approval; without it, the pipeline fails closed with NO_GO.
 ```
 
 ### 2. Start with Docker Compose
@@ -62,10 +65,14 @@ uvicorn src.api.app:app --reload  # dashboard
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `ANTHROPIC_API_KEY` | — | Claude API for committee + learning |
-| `LLM_MONTHLY_CAP_USD` | `5.0` | Max LLM spend per month (USD) |
-| `LLM_LEARN_MODEL` | `claude-3-5-haiku-20241022` | Cheap model for trade journal |
-| `LLM_COMMITTEE_MODEL` | `claude-sonnet-4-20250514` | Model for investment committee |
+| `MOONSHOT_API_KEY` | — | Kimi API for analysts, committee, and post-trade journals |
+| `MOONSHOT_BASE_URL` | `https://api.moonshot.ai/v1` | OpenAI-compatible Kimi API base URL |
+| `KIMI_TIMEOUT_SECONDS` | `75` | Per-call timeout; failed calls are not automatically retried |
+| `KIMI_REASONING_EFFORT` | `low` | Kimi reasoning effort supported by the selected model |
+| `LLM_MONTHLY_CAP_USD` | `5.0` | Shared max model spend per month (USD), hard-capped at $5 |
+| `LLM_ANALYST_MODEL` | `kimi-k3` | Model for specialist analyst enrichment |
+| `LLM_LEARN_MODEL` | `kimi-k3` | Model for post-trade journals |
+| `LLM_COMMITTEE_MODEL` | `kimi-k3` | Model for investment committee decisions |
 | `ALPACA_API_KEY` | — | US equities data + paper trading |
 | `ALPACA_SECRET_KEY` | — | Alpaca secret |
 | `ALPACA_PAPER` | `true` | Use Alpaca paper trading |
@@ -76,6 +83,8 @@ uvicorn src.api.app:app --reload  # dashboard
 | `RISK_PER_TRADE` | `0.01` | 1% risk per trade |
 | `DAILY_RISK_LIMIT` | `0.03` | 3% daily risk budget |
 | `MAX_EXPOSURE` | `0.05` | 5% max total exposure |
+| `MIN_STOP_PCT` | `0.015` | Fixed minimum stop distance used by setup construction |
+| `TARGET_MIN_HOLD_SECONDS` | `600` | Fixed minimum hold before a profitable target exit |
 
 ## Deploy to Railway
 
@@ -99,14 +108,17 @@ Visit `/dashboard` for the live UI showing:
 
 API endpoints: `/health`, `/api/scan-feed`, `/api/funnel`, `/api/top-setups`, `/api/active-trades`, `/api/risk`, `/api/learning`, `/api/llm-usage`
 
-## LLM Cost Controls
+## Kimi Analysis and Cost Controls
 
-LLM usage is tracked in Postgres and capped at **$5/month** by default (`LLM_MONTHLY_CAP_USD`).
+Kimi usage is tracked in Postgres and capped at **$5/month** by default (`LLM_MONTHLY_CAP_USD`). Requests use the official OpenAI-compatible endpoint and conservative uncached token prices for budget checks. Tests mock HTTP and never require a live model call.
 
-- **Learn agent** uses Claude Haiku (cheap) for trade journals
-- **Investment Committee** uses Claude Sonnet (quality deliberation)
-- When the cap is reached, both agents fall back to rule-based logic — trading continues uninterrupted
-- Monitor spend on the dashboard or via `GET /api/llm-usage`
+- **Analyst panel**: Kimi rewrites and validates all four specialist reports for setups above the fixed score threshold. Factual deterministic drafts remain available if enrichment fails.
+- **Investment committee**: Kimi makes GO/NO-GO and allocation-fraction decisions in both paper and live mode. Missing credentials, timeouts, spend-cap stops, or invalid output always produce `NO_GO`; there is no learned-rule approval fallback.
+- **Learn agent**: Kimi writes structured post-trade journals. A factual journal is used if analysis is unavailable or invalid.
+- Historical training, journals, chart statistics, and loss streaks are **non-binding evidence only**. They never create automatic vetoes, cooldowns, score floors, candle requirements, stop/hold changes, or sizing adjustments.
+- Monitor spend on the dashboard or via `GET /api/llm-usage`.
+
+Model access and pricing are configurable operationally through model selection and the shared cap; see the [Kimi API documentation](https://platform.kimi.ai/docs/pricing/chat) for current prices.
 
 ## Risk Rules
 
@@ -115,6 +127,7 @@ Every trade must pass these gates — no exceptions:
 - Risk per trade ≤ 1%
 - Daily risk budget ≤ 3%
 - Minimum R:R ≥ 1.5
+- Minimum configured stop distance ≥ 1.5% by default
 - Max total exposure ≤ 5%
 - Stop loss required on every trade
 - Max 5 open positions, max 2 per sector
@@ -125,7 +138,7 @@ Every trade must pass these gates — no exceptions:
 pytest tests/ -v
 ```
 
-**68 tests** cover risk gate enforcement, committee bypass protection, execute validation, stop/target monitoring, LLM spend caps, and pipeline event gating. Run before every deploy.
+The test suite covers risk gate enforcement, fail-closed Kimi decisions, analyst/journal schema validation, committee bypass protection, execute validation, stop/target monitoring, model spend caps, and pipeline event gating. Model HTTP access is mocked. Run before every deploy.
 
 ## License
 
@@ -145,11 +158,12 @@ News requests are serialized per worker process, limited to four stories and a
 on an 8 GB Mac. A 45-second deadline includes queue time; unavailable models,
 invalid output, and timeouts fall back to existing headline rules. No model is
 automatically downloaded and no cloud LLM is called by this news path.
-Existing Claude committee/journal behavior is unchanged. Generated sentiment
-is an interpretation, not a calibrated probability of profit.
+The optional local news path is separate from Kimi committee/journal analysis.
+Generated sentiment is an interpretation, not a calibrated probability of profit.
 
-The existing training module tunes rule thresholds using historical replay;
-it is not a LightGBM predictor. Predictive ML still requires a separate,
+The training module summarizes historical replay as non-binding evidence; its
+candidate thresholds are not applied to live scoring or execution. It is not a
+LightGBM predictor. Predictive ML still requires a separate,
 time-split evaluation against the existing baseline before integration.
 
 Rejected broker orders retain their failure status; the adapter never removes

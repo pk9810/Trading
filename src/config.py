@@ -13,7 +13,11 @@ class Settings(BaseSettings):
     ollama_model: str = "qwen3:4b"
     local_news_timeout: float = Field(default=45.0, gt=0, le=120)
 
-    anthropic_api_key: str = ""
+    moonshot_api_key: str = ""
+    moonshot_base_url: str = "https://api.moonshot.ai/v1"
+    kimi_timeout_seconds: float = Field(default=75.0, gt=0, le=180)
+    kimi_reasoning_effort: str = "low"
+    anthropic_api_key: str = ""  # Legacy client only; trading agents use Kimi.
     alpaca_api_key: str = ""
     alpaca_secret_key: str = ""
     alpaca_paper: bool = True
@@ -30,6 +34,8 @@ class Settings(BaseSettings):
     max_position_exposure: float = 0.02
     min_position_notional: float = 250.0
     min_risk_reward: float = 1.5
+    min_stop_pct: float = Field(default=0.015, gt=0, le=0.04)
+    target_min_hold_seconds: int = Field(default=600, ge=0, le=1800)
     max_open_positions: int = 5
     max_sector_positions: int = 2
     flag_score_threshold: int = 60
@@ -48,9 +54,9 @@ class Settings(BaseSettings):
     scan_max_spread_pct: float = 0.5
     scan_max_flagged: int = 15
     llm_monthly_cap_usd: float = Field(default=5.0, le=5.0)
-    llm_learn_model: str = "claude-haiku-4-5-20251001"
-    llm_committee_model: str = "claude-sonnet-4-5-20250929"
-    llm_analyst_model: str = "claude-haiku-4-5-20251001"
+    llm_learn_model: str = "kimi-k3"
+    llm_committee_model: str = "kimi-k3"
+    llm_analyst_model: str = "kimi-k3"
 
     @field_validator("llm_monthly_cap_usd")
     @classmethod

@@ -16,6 +16,13 @@ class TestExecuteValidation:
     def test_blocks_over_100_percent_allocation(self, execute_agent, valid_levels, valid_risk):
         assert execute_agent._validate_execution(valid_risk, valid_levels, 1.5) is False
 
+    def test_blocks_non_finite_allocation(self, execute_agent, valid_levels, valid_risk):
+        assert execute_agent._validate_execution(valid_risk, valid_levels, float("nan")) is False
+
+    def test_blocks_non_finite_position_size(self, execute_agent, valid_levels, valid_risk):
+        valid_risk["position_size"] = float("inf")
+        assert execute_agent._validate_execution(valid_risk, valid_levels, 1.0) is False
+
     def test_blocks_missing_stop(self, execute_agent, valid_risk):
         levels = {"entry": 100.0, "stop": None, "target": 110.0}
         assert execute_agent._validate_execution(valid_risk, levels, 1.0) is False

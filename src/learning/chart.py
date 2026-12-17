@@ -89,20 +89,8 @@ def lesson_from_chart(symbol: str, pnl: float, direction: str, ctx: dict | None)
         shape += " chop"
     if candle not in {"bar", "none", ""}:
         shape += f" {candle}"
-    if pnl >= 0:
-        return (
-            f"Chart: {symbol} {direction} worked on {shape}{adx_bit}. "
-            "Keep buying that structure, not a vertical extension."
-        )
-    if ctx.get("chasing"):
-        return f"Chart: {symbol} was a chase/extension — skip those even if the score is high."
-    if ctx.get("chopping"):
-        return f"Chart: {symbol} was chop — no edge until ADX and structure clean up."
-    if direction == "LONG" and ctx.get("candle") in {"shooting_star", "bearish_engulfing"}:
-        return f"Chart: {symbol} LONG into a {candle} — do not fade a bearish reversal bar."
-    if direction == "LONG" and ctx.get("rsi_div") == "bear":
-        return f"Chart: {symbol} LONG against RSI bearish divergence — wait for the div to clear."
-    return f"Chart: {symbol} lost on {shape}{adx_bit}. Next entry needs pullback in trend, not this shape."
+    outcome = "gain" if pnl >= 0 else "loss"
+    return f"Chart: {symbol} {direction} recorded a {pnl:.2f}% {outcome} on {shape}{adx_bit}."
 
 
 def parse_chart_context(payload: dict | None, memo: str = "") -> dict:
@@ -153,31 +141,29 @@ def parse_chart_context(payload: dict | None, memo: str = "") -> dict:
 
 
 def playbook_from_chart(book: dict, train: dict | None = None) -> tuple[list[str], list[str], list[str]]:
-    """supports, objections, durable rules from live chart_book + 365d chart study."""
+    """Return supporting, adverse, and neutral chart-history observations."""
     supports: list[str] = []
     objections: list[str] = []
-    durable: list[str] = []
+    observations: list[str] = []
     train = train or {}
-    durable.append("Chart: skip chase and chop — the 365d study never bought those")
     adx = train.get("adx_strong") or {}
     if adx.get("n"):
         supports.append(f"Chart history: ADX≥25 n={adx['n']}, EV {adx.get('expectancy')}R")
-        if float(adx.get("expectancy") or 0) >= 0:
-            durable.append("Chart: prefer ADX≥25 trend, not a flat range")
     candle_on = train.get("candle_on") or {}
     candle_off = train.get("candle_off") or {}
     if candle_on and candle_off:
-        if float(candle_off.get("expectancy") or 0) >= float(candle_on.get("expectancy") or 0):
-            durable.append("Chart: do not require a hammer; still veto shooting stars and engulfing against the trade")
-        else:
-            durable.append("Chart: prefer a bullish last bar")
+        observations.append(
+            f"Chart study candle EV: with {candle_on.get('expectancy')}R, "
+            f"without {candle_off.get('expectancy')}R"
+        )
     hist_chart = train.get("chart") or {}
     pull = hist_chart.get("pullback") or {}
     if pull.get("n"):
-        line = f"Chart history: pullback n={pull['n']}, WR {pull.get('win_rate')}%, EV {pull.get('expectancy')}R"
+        line = (
+            f"Chart history: pullback n={pull['n']}, WR {pull.get('win_rate')}%, "
+            f"EV {pull.get('expectancy')}R"
+        )
         (supports if float(pull.get("expectancy") or 0) >= 0 else objections).append(line)
-        if float(pull.get("expectancy") or 0) > 0:
-            durable.append("Chart edge: pullback in an uptrend")
 
     ranked = []
     for tag, row in (book or {}).items():
@@ -188,12 +174,6 @@ def playbook_from_chart(book: dict, train: dict | None = None) -> tuple[list[str
     ranked.sort(key=lambda x: (-x[1]["n"], x[1]["avg_pnl"]))
     for tag, st in ranked[:6]:
         line = f"Chart live {tag}: n={st['n']}, WR {st['win_rate']}%, avg {st['avg_pnl']:+.2f}%"
-        if st["avg_pnl"] < 0:
-            objections.append(line)
-            if tag in {"chase", "chop", "candle_shooting_star", "candle_bearish_engulfing", "rsi_bear_div"}:
-                durable.append(f"Chart: skip {tag.replace('_', ' ')} entries")
-        else:
-            supports.append(line)
-            if tag in {"pullback", "structure_uptrend", "adx_strong"}:
-                durable.append(f"Chart: keep {tag.replace('_', ' ')} setups")
-    return supports, objections, durable
+        (objections if st["avg_pnl"] < 0 else supports).append(line)
+        observations.append(line)
+    return supports, objections, observations

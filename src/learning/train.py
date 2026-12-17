@@ -238,8 +238,6 @@ async def fetch_and_train(days: int = 365, timeframe: str = "1H") -> dict:
 
     adapter = AlpacaAdapter()
     engine = ScoringEngine()
-    saved_candle = rules.require_candle
-    rules.require_candle = False
     all_trades: list[SimTrade] = []
     ok = 0
     try:
@@ -253,7 +251,6 @@ async def fetch_and_train(days: int = 365, timeframe: str = "1H") -> dict:
             all_trades.extend(got)
             logger.info("train_symbol", symbol=symbol, bars=len(bars), trades=len(got))
     finally:
-        rules.require_candle = saved_candle
         await adapter.close()
 
     report = fit_report(all_trades, ok, len(TRAIN_UNIVERSE))

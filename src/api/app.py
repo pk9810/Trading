@@ -620,9 +620,9 @@ async function refresh() {
     <div>Win Rate: <strong>${learning.win_rate}%</strong></div>
     <div>Avg Risk/Trade: <strong>${learning.avg_risk_per_trade}%</strong></div>
     <div>Expectancy: <strong>${learning.expectancy}R</strong></div>
-    <div>Score floor: <strong>${learning.min_score ?? '-'}</strong> · Min stop: <strong>${learning.min_stop_pct ?? '-'}%</strong></div>
-    <div>Candle confirm: <strong>${learning.require_candle ? 'ON' : 'off'}</strong> · Status: <strong>${learning.halted ? 'HALTED' : 'TRADING'}</strong></div>
-    ${learning.train && learning.train.trades ? `<div style="margin-top:8px;font-size:12px;">Alpaca train: ${learning.train.trades} trades, WR ${learning.train.win_rate}%, EV ${learning.train.expectancy}R, floor ${learning.train.min_score}</div>` : ''}
+    <div>History mode: <strong>Evidence only — Kimi decides; fixed risk gates enforce</strong></div>
+    <div>Recent history: <strong>${learning.recent_trades || 0} trades · ${learning.recent_win_rate || 0}% win rate</strong></div>
+    ${learning.train && learning.train.trades ? `<div style="margin-top:8px;font-size:12px;">Alpaca study: ${learning.train.trades} trades, WR ${learning.train.win_rate}%, EV ${learning.train.expectancy}R · historical threshold ${learning.train.min_score ?? '-'} (not applied)</div>` : ''}
     ${Object.entries(learning.chart_book || {}).map(([tag, row]) => {
       const n = row.n || 0;
       if (!n) return '';
@@ -630,7 +630,7 @@ async function refresh() {
       const avg = n ? ((row.pnl || 0) / n).toFixed(2) : '0';
       return `<div style="margin-top:4px;font-size:12px;">Chart ${esc(tag)}: n=${n}, WR ${wr}%, avg ${avg}%</div>`;
     }).join('')}
-    ${(learning.playbook_rules || []).map(r => `<div style="margin-top:4px;font-size:12px;">• ${esc(r)}</div>`).join('')}
+    ${(learning.playbook_observations || []).map(r => `<div style="margin-top:4px;font-size:12px;">• ${esc(r)}</div>`).join('')}
     ${(learning.playbook_objections || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#8a1f1f;">• ${esc(r)}</div>`).join('')}
     ${(learning.playbook_supports || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#1f6a3a;">• ${esc(r)}</div>`).join('')}
     <div style="margin-top:8px;font-size:12px;">${esc(learning.last_lesson || '')}</div>

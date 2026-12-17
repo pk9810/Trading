@@ -187,8 +187,6 @@ class MonitorAgent:
                     current,
                     trade.direction,
                 )
-                from src.learning.adaptive import rules
-
                 reason = decide_exit(
                     trade.direction,
                     trade.entry_price,
@@ -198,7 +196,7 @@ class MonitorAgent:
                     peak,
                     trade.opened_at,
                     datetime.utcnow(),
-                    rules.min_hold_seconds,
+                    settings.target_min_hold_seconds,
                 )
 
                 if reason:

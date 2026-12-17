@@ -1,10 +1,17 @@
 """LLM spend cap protection — must never exceed monthly budget."""
 
+import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src.llm.client import HAIKU, LLMResponse, _calc_cost, complete
+
+
+@pytest.fixture(autouse=True)
+def stub_legacy_anthropic_import(monkeypatch):
+    """Keep legacy client tests mocked without importing the unused cloud SDK."""
+    monkeypatch.setitem(sys.modules, "anthropic", MagicMock())
 
 
 class TestSpendCapHardStop:
@@ -131,12 +138,12 @@ class TestSpendCapFallbackSafety:
         from src.bus.events import EventBus
         from src.models.schemas import EventType, MarketType, PipelineStage, TradeEvent
 
-        monkeypatch.setattr("src.agents.learn.settings.anthropic_api_key", "sk-test")
+        monkeypatch.setattr("src.agents.learn.settings.moonshot_api_key", "sk-test")
 
         async def capped_complete(*args, **kwargs):
             return LLMResponse(text="", input_tokens=0, output_tokens=0, cost_usd=0, model=HAIKU, capped=True)
 
-        monkeypatch.setattr("src.llm.client.complete", capped_complete)
+        monkeypatch.setattr("src.llm.kimi.complete", capped_complete)
         monkeypatch.setattr("src.agents.learn.async_session", _mock_session)
         monkeypatch.setattr("src.agents.learn.LearnAgent._update_kpis", _noop_kpis)
 
@@ -157,13 +164,13 @@ class TestSpendCapFallbackSafety:
         await agent.handle(event)
 
     @pytest.mark.asyncio
-    async def test_committee_falls_back_when_capped(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.anthropic_api_key", "sk-test")
+    async def test_committee_is_no_go_when_capped(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "sk-test")
 
         async def capped_complete(*args, **kwargs):
             return LLMResponse(text="", input_tokens=0, output_tokens=0, cost_usd=0, model=HAIKU, capped=True)
 
-        monkeypatch.setattr("src.llm.client.complete", capped_complete)
+        monkeypatch.setattr("src.llm.kimi.complete", capped_complete)
 
         decision = await committee._deliberate(
             trade_event,
@@ -171,7 +178,8 @@ class TestSpendCapFallbackSafety:
             {"approved": True},
             [],
         )
-        assert decision.decision in ("GO", "NO_GO")
+        assert decision.decision == "NO_GO"
+        assert decision.capital_allocation_pct == 0.0
 
     @pytest.mark.asyncio
     async def test_learn_journal_parses_fenced_json(self, monkeypatch):
@@ -181,14 +189,14 @@ class TestSpendCapFallbackSafety:
 
         async def fenced_complete(*args, **kwargs):
             return LLMResponse(
-                text='```json\n{"what_worked":"","what_failed":"late entry","setup_valid":false,"risk_rules_worked":true,"insights":"wait for pullback"}\n```',
+                text='```json\n{"what_worked":"","what_failed":"late entry","setup_valid":false,"risk_rules_worked":true,"insights":"Wait for a pullback with confirmed follow-through before another entry."}\n```',
                 input_tokens=10,
                 output_tokens=20,
                 cost_usd=0.001,
                 model=HAIKU,
             )
 
-        monkeypatch.setattr("src.llm.client.complete", fenced_complete)
+        monkeypatch.setattr("src.llm.kimi.complete", fenced_complete)
         agent = LearnAgent(EventBus())
         event = TradeEvent(
             trace_id="t1",
@@ -199,11 +207,11 @@ class TestSpendCapFallbackSafety:
             payload={},
         )
         out = await agent._llm_journal(event, -0.87, -0.1, "target_hit")
-        assert out["insights"] == "wait for pullback"
+        assert out["insights"] == "Wait for a pullback with confirmed follow-through before another entry."
         assert out["what_failed"] == "late entry"
 
     @pytest.mark.asyncio
-    async def test_learn_journal_keeps_prose_as_insights(self, monkeypatch):
+    async def test_learn_journal_rejects_unstructured_prose(self, monkeypatch):
         from src.agents.learn import LearnAgent
         from src.bus.events import EventBus
         from src.models.schemas import EventType, MarketType, PipelineStage, TradeEvent
@@ -217,7 +225,7 @@ class TestSpendCapFallbackSafety:
                 model=HAIKU,
             )
 
-        monkeypatch.setattr("src.llm.client.complete", prose_complete)
+        monkeypatch.setattr("src.llm.kimi.complete", prose_complete)
         agent = LearnAgent(EventBus())
         event = TradeEvent(
             trace_id="t1",
@@ -228,7 +236,8 @@ class TestSpendCapFallbackSafety:
             payload={},
         )
         out = await agent._llm_journal(event, -0.87, -0.1, "target_hit")
-        assert "spread" in out["insights"]
+        assert "Stop was too tight" not in out["insights"]
+        assert "TG" in out["insights"]
 
 
 def _mock_session():
