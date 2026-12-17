@@ -1,0 +1,5 @@
+--- .env
++++ .env
+@@ -19 +19 @@
+-DATABASE_URL=sqlite+aiosqlite:///./ai_trader.db
++DATABASE_URL=postgresql+asyncpg://postgres:postgres@/ai_trader?host=/tmp
