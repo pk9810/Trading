@@ -1,5 +1,5 @@
 [Unit]
-Description=Back up AI Trader PostgreSQL to private OCI Object Storage
+Description=Back up AI Trader PostgreSQL to private Backblaze B2 storage
 Requires=docker.service
 After=docker.service ai-trader.service
 ConditionPathExists=/opt/ai-trader/app/.env

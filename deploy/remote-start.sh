@@ -61,7 +61,7 @@ else
 fi
 sudo -n systemctl enable --now ai-trader-backup.timer
 
-# Verify the complete backup path, including instance-principal authorization.
+# Verify the complete backup path, including the bucket-scoped B2 credential.
 sudo -n systemctl start ai-trader-backup.service
 
 "${COMPOSE[@]}" ps

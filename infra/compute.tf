@@ -1,65 +1,48 @@
-data "oci_identity_availability_domains" "this" {
-  compartment_id = var.tenancy_ocid
+resource "digitalocean_tag" "this" {
+  for_each = toset(local.common_tags)
+  name     = each.value
 }
 
-data "oci_core_images" "ubuntu" {
-  compartment_id           = var.compartment_ocid
-  operating_system         = "Canonical Ubuntu"
-  operating_system_version = "24.04"
-  shape                    = local.shape
-  sort_by                  = "TIMECREATED"
-  sort_order               = "DESC"
-}
+resource "digitalocean_ssh_key" "this" {
+  # The fingerprint-derived suffix lets a replacement key be created before the
+  # old key is removed. Changing it also forces intentional droplet replacement.
+  name       = "${var.project_name}-paper-${substr(sha256(var.ssh_public_key), 0, 8)}"
+  public_key = var.ssh_public_key
 
-resource "oci_core_instance" "this" {
-  compartment_id      = var.compartment_ocid
-  availability_domain = local.availability_domain
-  display_name        = "${var.project_name}-paper"
-  hostname_label      = var.tailscale_hostname
-  shape               = local.shape
-  freeform_tags       = local.common_tags
-
-  shape_config {
-    ocpus         = var.instance_ocpus
-    memory_in_gbs = var.instance_memory_gbs
-  }
-
-  source_details {
-    source_type             = "image"
-    source_id               = data.oci_core_images.ubuntu.images[0].id
-    boot_volume_size_in_gbs = var.boot_volume_gbs
-  }
-
-  create_vnic_details {
-    display_name     = "${var.project_name}-paper-vnic"
-    subnet_id        = oci_core_subnet.public.id
-    assign_public_ip = true
-    hostname_label   = var.tailscale_hostname
-    nsg_ids          = [oci_core_network_security_group.this.id]
-  }
-
-  instance_options {
-    are_legacy_imds_endpoints_disabled = true
-  }
-
-  agent_config {
-    is_monitoring_disabled = false
-  }
-
-  # Selecting the newest Ubuntu image must not unexpectedly replace a running
-  # trading VM. Rebuild explicitly with the runbook's -replace procedure.
   lifecycle {
-    ignore_changes = [source_details[0].source_id]
+    create_before_destroy = true
   }
+}
 
-  metadata = {
-    ssh_authorized_keys = var.ssh_public_key
-    user_data = base64encode(templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
-      ssh_admin_cidr     = var.ssh_admin_cidr
-      tailscale_auth_key = tailscale_tailnet_key.bootstrap.key
-      tailscale_hostname = var.tailscale_hostname
-      backup_bucket      = oci_objectstorage_bucket.backups.name
-      oci_cli_version    = var.oci_cli_version
-    }))
+resource "digitalocean_droplet" "this" {
+  image             = "ubuntu-24-04-x64"
+  name              = "${var.project_name}-paper"
+  region            = var.region
+  size              = var.droplet_size
+  backups           = false # Application-consistent PostgreSQL dumps go to B2.
+  monitoring        = true
+  ipv6              = false
+  droplet_agent     = true
+  graceful_shutdown = true
+  ssh_keys          = [digitalocean_ssh_key.this.fingerprint]
+  tags              = [for tag in digitalocean_tag.this : tag.id]
+  resize_disk       = false
+  public_networking = true # Needed for outbound APIs; cloud firewall denies unsolicited ingress.
+
+  user_data = templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
+    enable_public_ssh  = var.enable_public_ssh
+    ssh_admin_cidr     = var.ssh_admin_cidr
+    ssh_public_key     = var.ssh_public_key
+    swap_size_gbs      = var.swap_size_gbs
+    tailscale_auth_key = tailscale_tailnet_key.bootstrap.key
+    tailscale_hostname = var.tailscale_hostname
+    aws_cli_version    = var.aws_cli_version
+  })
+
+  # A new Ubuntu slug must not unexpectedly replace a running trading VM.
+  # user_data and SSH-key changes still force replacement; use the runbook's
+  # explicit procedure and replace the single-use Tailscale key at the same time.
+  lifecycle {
+    ignore_changes = [image]
   }
 }

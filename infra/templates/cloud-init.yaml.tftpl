@@ -2,6 +2,17 @@
 hostname: ${tailscale_hostname}
 preserve_hostname: false
 timezone: UTC
+disable_root: true
+ssh_pwauth: false
+users:
+  - name: ubuntu
+    gecos: AI Trader administrator
+    groups: [adm, sudo]
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ${jsonencode(ssh_public_key)}
 package_update: true
 package_upgrade: true
 packages:
@@ -24,18 +35,16 @@ write_files:
       KbdInteractiveAuthentication no
       PermitRootLogin no
 
+  - path: /etc/sysctl.d/60-ai-trader.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      vm.swappiness = 10
+
   - path: /etc/tailscale/bootstrap.key
     owner: root:root
     permissions: "0600"
     content: ${jsonencode(tailscale_auth_key)}
-
-  - path: /etc/ai-trader/backup.env
-    owner: root:root
-    permissions: "0644"
-    content: |
-      BACKUP_BUCKET=${backup_bucket}
-      BACKUP_PREFIX=postgres
-      OCI_CLI=/opt/ai-trader/oci-cli-venv/bin/oci
 
   - path: /etc/systemd/system/tailscale-serve.service
     owner: root:root
@@ -64,6 +73,17 @@ write_files:
       set -Eeuo pipefail
       export DEBIAN_FRONTEND=noninteractive
 
+      # The 2 GB droplet needs emergency swap during image builds and memory
+      # spikes. Swap is not a substitute for upgrading sustained memory pressure.
+      if [[ ! -f /swapfile ]]; then
+        fallocate -l ${swap_size_gbs}G /swapfile
+        chmod 0600 /swapfile
+        mkswap /swapfile
+      fi
+      grep -qE '^/swapfile[[:space:]]' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      swapon --show=NAME --noheadings | grep -qx '/swapfile' || swapon /swapfile
+      sysctl --system
+
       install -m 0755 -d /etc/apt/keyrings
       curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
       chmod a+r /etc/apt/keyrings/docker.asc
@@ -84,15 +104,17 @@ write_files:
       install -d -m 0755 -o ubuntu -g ubuntu /opt/ai-trader/app
       install -d -m 0700 -o root -g root /opt/ai-trader/backups
       install -d -m 0755 -o root -g root /etc/ai-trader
-      python3 -m venv /opt/ai-trader/oci-cli-venv
-      /opt/ai-trader/oci-cli-venv/bin/pip install --no-cache-dir "oci-cli==${oci_cli_version}"
+      python3 -m venv /opt/ai-trader/aws-cli-venv
+      /opt/ai-trader/aws-cli-venv/bin/pip install --no-cache-dir "awscli==${aws_cli_version}"
 
       # Docker bypasses UFW for published ports. Production Compose therefore
       # exposes no database/Redis host ports and binds web only to localhost.
       ufw --force reset
       ufw default deny incoming
       ufw default allow outgoing
+%{ if enable_public_ssh ~}
       ufw allow from ${ssh_admin_cidr} to any port 22 proto tcp
+%{ endif ~}
       ufw allow in on tailscale0 to any port 22 proto tcp
       ufw allow in on tailscale0 to any port 443 proto tcp
       ufw --force enable

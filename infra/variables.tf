@@ -9,35 +9,26 @@ variable "project_name" {
   }
 }
 
-variable "tenancy_ocid" {
-  description = "OCI tenancy OCID. This is an identifier, not a credential."
-  type        = string
-
-  validation {
-    condition     = startswith(var.tenancy_ocid, "ocid1.tenancy.")
-    error_message = "Enter a valid tenancy OCID."
-  }
-}
-
-variable "compartment_ocid" {
-  description = "Compartment in which compute, networking, and storage are created."
-  type        = string
-
-  validation {
-    condition     = startswith(var.compartment_ocid, "ocid1.compartment.") || startswith(var.compartment_ocid, "ocid1.tenancy.")
-    error_message = "Enter a compartment OCID or the tenancy OCID for the root compartment."
-  }
-}
-
 variable "region" {
-  description = "OCI home region. Always Free resources must be created here."
+  description = "DigitalOcean region for the paper-trading droplet."
   type        = string
+  default     = "lon1"
+
+  validation {
+    condition     = can(regex("^[a-z]{3}[0-9]$", var.region))
+    error_message = "Enter a DigitalOcean region slug such as lon1, nyc3, or fra1."
+  }
 }
 
-variable "oci_config_profile" {
-  description = "Profile in ~/.oci/config used by the OCI provider."
+variable "droplet_size" {
+  description = "Allowed paper droplet sizes. The default is the published $12/month 2 GB plan; 4 GB costs more."
   type        = string
-  default     = "DEFAULT"
+  default     = "s-1vcpu-2gb"
+
+  validation {
+    condition     = contains(["s-1vcpu-2gb", "s-2vcpu-4gb"], var.droplet_size)
+    error_message = "Use s-1vcpu-2gb or deliberately upgrade to s-2vcpu-4gb after reviewing current pricing."
+  }
 }
 
 variable "tailnet" {
@@ -47,12 +38,12 @@ variable "tailnet" {
 }
 
 variable "ssh_public_key" {
-  description = "Public key(s) for the ubuntu user. Private keys belong only on your device/in CI secrets."
+  description = "One public key for the ubuntu user. The private key belongs only on your administrator device."
   type        = string
 
   validation {
-    condition     = can(regex("ssh-(ed25519|rsa|ecdsa-sha2-nistp256)", var.ssh_public_key))
-    error_message = "Provide at least one valid SSH public key."
+    condition     = can(regex("^ssh-(ed25519|rsa|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+( [^\r\n]*)?$", var.ssh_public_key))
+    error_message = "Provide one valid single-line SSH public key."
   }
 }
 
@@ -67,48 +58,9 @@ variable "ssh_admin_cidr" {
 }
 
 variable "enable_public_ssh" {
-  description = "Keep the initial administrator-CIDR SSH rule. Set false only after Tailscale SSH and OCI recovery are verified."
+  description = "Keep the initial administrator-CIDR SSH rule. Set false only after Tailscale SSH and DigitalOcean console recovery are verified."
   type        = bool
   default     = true
-}
-
-variable "availability_domain" {
-  description = "Optional AD name. Empty selects the first AD; set another if A1 capacity is unavailable."
-  type        = string
-  default     = ""
-}
-
-variable "instance_ocpus" {
-  description = "A1 OCPUs. Conservatively capped for this deployment; other A1 usage counts against the Always Free allowance."
-  type        = number
-  default     = 2
-
-  validation {
-    condition     = var.instance_ocpus >= 1 && var.instance_ocpus <= 2
-    error_message = "This configuration intentionally permits only 1-2 OCPUs."
-  }
-}
-
-variable "instance_memory_gbs" {
-  description = "A1 memory. Capped at the current Always Free total."
-  type        = number
-  default     = 6
-
-  validation {
-    condition     = var.instance_memory_gbs >= 4 && var.instance_memory_gbs <= 12
-    error_message = "Use 4-12 GB for this deployment."
-  }
-}
-
-variable "boot_volume_gbs" {
-  description = "Boot volume size within the current 200 GB Always Free block-storage allowance."
-  type        = number
-  default     = 50
-
-  validation {
-    condition     = var.boot_volume_gbs >= 50 && var.boot_volume_gbs <= 200
-    error_message = "Use 50-200 GB."
-  }
 }
 
 variable "tailscale_hostname" {
@@ -123,46 +75,29 @@ variable "tailscale_hostname" {
 }
 
 variable "tailscale_acl_overwrite_existing" {
-  description = "Allow Terraform to replace the entire tailnet policy without import. Prefer importing it first."
+  description = "Allow Terraform to replace the entire tailnet policy without import. Prefer importing and merging it first."
   type        = bool
   default     = false
 }
 
-variable "state_bucket_name" {
-  description = "Private, versioned bucket used when migrating to the OCI Terraform backend."
-  type        = string
-  default     = "ai-trader-paper-state"
-
-  validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.state_bucket_name))
-    error_message = "Use 3-63 lowercase letters, digits, or internal hyphens."
-  }
-}
-
-variable "backup_bucket_name" {
-  description = "Private Object Storage bucket for PostgreSQL backups."
-  type        = string
-  default     = "ai-trader-paper-backups"
-
-  validation {
-    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.backup_bucket_name))
-    error_message = "Use 3-63 lowercase letters, digits, or internal hyphens."
-  }
-}
-
-variable "backup_retention_days" {
-  description = "Days to retain PostgreSQL objects in OCI Object Storage."
+variable "swap_size_gbs" {
+  description = "Emergency swap for the small droplet. Swap reduces OOM risk but is not extra RAM."
   type        = number
-  default     = 30
+  default     = 2
 
   validation {
-    condition     = var.backup_retention_days >= 7 && var.backup_retention_days <= 365
-    error_message = "Use a retention period from 7 to 365 days."
+    condition     = var.swap_size_gbs >= 2 && var.swap_size_gbs <= 4 && floor(var.swap_size_gbs) == var.swap_size_gbs
+    error_message = "Use a whole-number swap size from 2 to 4 GB."
   }
 }
 
-variable "oci_cli_version" {
-  description = "Pinned OCI CLI version installed for instance-principal backups."
+variable "aws_cli_version" {
+  description = "Pinned AWS CLI v1 version used for Backblaze B2 S3-compatible backups."
   type        = string
-  default     = "3.99.0"
+  default     = "1.46.3"
+
+  validation {
+    condition     = can(regex("^1\\.[0-9]+\\.[0-9]+$", var.aws_cli_version))
+    error_message = "Enter a pinned AWS CLI v1 semantic version."
+  }
 }

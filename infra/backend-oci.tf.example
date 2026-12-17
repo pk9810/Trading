@@ -1,6 +1,0 @@
-# Terraform >= 1.12 is required for the native OCI backend.
-# Copy this file to backend.tf only after the initial apply has created the
-# state bucket, then run terraform init -migrate-state with backend.hcl.
-terraform {
-  backend "oci" {}
-}

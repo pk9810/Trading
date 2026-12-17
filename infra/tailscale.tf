@@ -1,6 +1,6 @@
 resource "tailscale_acl" "this" {
   # This resource owns the complete tailnet policy. Import the existing policy
-  # before apply, or use a dedicated tailnet. See docs/deployment-oracle.md.
+  # before apply, or use a dedicated tailnet. See docs/deployment-digitalocean.md.
   acl = jsonencode({
     tagOwners = {
       "tag:ai-trader" = ["autogroup:admin", "autogroup:owner"]

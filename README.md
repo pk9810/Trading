@@ -115,13 +115,13 @@ Rejected broker orders retain their failure status. The adapter never removes pr
 
 ## Deployment
 
-The production deployment uses Oracle Always Free, Terraform, Docker Compose, Tailscale Serve/SSH, and GitHub Actions. Follow [docs/deployment-oracle.md](docs/deployment-oracle.md) for setup, private dashboard access, validation, backups, restart recovery, and rollback.
+The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose, Tailscale Serve/SSH, Backblaze B2 backups, and GitHub Actions. Follow [docs/deployment-digitalocean.md](docs/deployment-digitalocean.md) for setup, private dashboard access, validation, backups, restart recovery, and rollback.
 
 - One continuous worker runs with `TRADING_MODE=paper` and `ALPACA_PAPER=true`.
 - The web container binds only to `127.0.0.1:8000`; Tailscale Serve provides tailnet-only HTTPS. Funnel is not used.
 - PostgreSQL and Redis have no host port mappings and use persistent volumes.
-- OCI, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.
-- Callosum charges are separate from free OCI hosting. The application's `$5` cap is an internal accounting estimate, not a provider billing guarantee.
+- DigitalOcean, Backblaze, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.
+- Callosum charges are separate from DigitalOcean/B2 charges. The application's `$5` cap is an internal accounting estimate, not a provider billing guarantee.
 
 ## Testing
 

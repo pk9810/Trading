@@ -2,9 +2,9 @@ terraform {
   required_version = ">= 1.9.2, < 2.0.0"
 
   required_providers {
-    oci = {
-      source  = "oracle/oci"
-      version = "~> 9.16"
+    digitalocean = {
+      source  = "digitalocean/digitalocean"
+      version = "~> 2.112"
     }
     tailscale = {
       source  = "tailscale/tailscale"
@@ -13,9 +13,9 @@ terraform {
   }
 }
 
-provider "oci" {
-  region              = var.region
-  config_file_profile = var.oci_config_profile
+provider "digitalocean" {
+  # Use DIGITALOCEAN_TOKEN in the administrator shell. Never put the token in
+  # tfvars, Terraform files, cloud-init, GitHub application secrets, or images.
 }
 
 provider "tailscale" {

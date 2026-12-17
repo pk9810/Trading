@@ -27,11 +27,15 @@ required=(
   ALPACA_API_KEY
   ALPACA_SECRET_KEY
   POSTGRES_PASSWORD
+  B2_APPLICATION_KEY_ID
+  B2_APPLICATION_KEY
+  B2_BUCKET
+  B2_ENDPOINT
 )
 for name in "${required[@]}"; do
   value=${!name:-}
   if [[ -z $value ]]; then
-    echo "Missing required secret: $name" >&2
+    echo "Missing required deployment value: $name" >&2
     exit 2
   fi
   if [[ $value == *$'\n'* || $value == *$'\r'* ]]; then
@@ -43,6 +47,21 @@ if [[ ! $POSTGRES_PASSWORD =~ ^[A-Za-z0-9]{32,128}$ ]]; then
   echo "POSTGRES_PASSWORD must be 32-128 alphanumeric characters for safe URL interpolation" >&2
   exit 2
 fi
+if [[ ! $B2_BUCKET =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]]; then
+  echo "B2_BUCKET must be a valid lowercase bucket name" >&2
+  exit 2
+fi
+if [[ ! $B2_ENDPOINT =~ ^https://s3\.[a-z]+-[a-z]+-[0-9]{3}\.backblazeb2\.com$ ]]; then
+  echo "B2_ENDPOINT must be the bucket's https://s3.REGION.backblazeb2.com endpoint" >&2
+  exit 2
+fi
+if [[ ! $B2_APPLICATION_KEY_ID =~ ^[A-Za-z0-9_-]{10,128}$ ]] || \
+  [[ ! $B2_APPLICATION_KEY =~ ^[A-Za-z0-9_+/=-]{10,128}$ ]]; then
+  echo "Backblaze credentials contain unsupported characters" >&2
+  exit 2
+fi
+b2_region=${B2_ENDPOINT#https://s3.}
+b2_region=${b2_region%.backblazeb2.com}
 
 # Tailscale SSH authenticates this administrator or tag:ci runner through the
 # tailnet policy. No long-lived deployment SSH private key is needed.
@@ -94,6 +113,18 @@ ALPACA_SECRET_KEY=$ALPACA_SECRET_KEY
 ALPACA_PAPER=true
 TRADING_MODE=paper
 POSTGRES_PASSWORD=$POSTGRES_PASSWORD
+EOF
+
+# Backblaze credentials cross stdin as well. The root-only file is readable by
+# the backup unit, not by application containers or the unprivileged deploy user.
+"${SSH[@]}" "sudo -n bash -c 'umask 077; install -d -m 0755 /etc/ai-trader; cat > /etc/ai-trader/backup.env.tmp; mv /etc/ai-trader/backup.env.tmp /etc/ai-trader/backup.env'" <<EOF
+BACKUP_BUCKET=$B2_BUCKET
+BACKUP_PREFIX=postgres
+B2_APPLICATION_KEY_ID=$B2_APPLICATION_KEY_ID
+B2_APPLICATION_KEY=$B2_APPLICATION_KEY
+B2_ENDPOINT=$B2_ENDPOINT
+B2_REGION=$b2_region
+AWS_CLI=/opt/ai-trader/aws-cli-venv/bin/aws
 EOF
 
 "${SSH[@]}" '
