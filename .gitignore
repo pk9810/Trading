@@ -19,7 +19,7 @@ build/
 .venv-local/
 .venv311/
 work/
-models/
+/models/
 
 # Local environment backups and runtime state
 .env.*
