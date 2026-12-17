@@ -7,7 +7,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY pyproject.toml README.md ./
 COPY src/ src/
+COPY scripts/ scripts/
 RUN pip install --no-cache-dir .
 
 ENV PYTHONUNBUFFERED=1
 ENV PYTHONPATH=/app
+
+# The application needs no root privileges or writable package directories.
+USER 10001:10001

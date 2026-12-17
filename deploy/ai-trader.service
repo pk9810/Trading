@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Trader paper stack
+Requires=docker.service
+After=docker.service network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+ConditionPathExists=/opt/ai-trader/app/.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/ai-trader/app/deploy
+ExecStart=/usr/bin/docker compose --env-file ../.env -f compose.yaml up -d --remove-orphans --scale worker=1
+ExecStop=/usr/bin/docker compose --env-file ../.env -f compose.yaml stop
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

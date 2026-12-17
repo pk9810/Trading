@@ -1,0 +1,101 @@
+name: ai-trader
+
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+asyncpg://ai_trader:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/ai_trader
+  REDIS_URL: redis://redis:6379/0
+  PYTHONDONTWRITEBYTECODE: "1"
+
+x-app-dependencies: &app-dependencies
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+x-app-common: &app-common
+  build:
+    context: ..
+    dockerfile: Dockerfile
+  image: ai-trader:paper
+  env_file: ${APP_ENV_FILE:-../.env}
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  stop_grace_period: 30s
+  logging: *default-logging
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ai_trader
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ai_trader
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ai_trader", "-d", "ai_trader"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    logging: *default-logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes --appendfsync everysec --maxmemory 256mb --maxmemory-policy noeviction
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging: *default-logging
+
+  worker:
+    <<: *app-common
+    command: python scripts/start-paper-worker.py
+    environment: *app-environment
+    depends_on: *app-dependencies
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, redis; redis.Redis.from_url(os.environ['REDIS_URL']).ping()"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  web:
+    <<: *app-common
+    command: uvicorn src.api.app:app --host 0.0.0.0 --port 8000
+    environment: *app-environment
+    depends_on: *app-dependencies
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  pgdata:
+  redisdata:
+
+# PostgreSQL and Redis intentionally have no host port mappings. The only host
+# listener is localhost:8000, proxied by Tailscale Serve inside the tailnet.

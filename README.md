@@ -58,7 +58,7 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 
 # Start PostgreSQL and Redis locally, then run:
-python -m src.main
+python scripts/start-paper-worker.py
 uvicorn src.api.app:app --reload
 ```
 
@@ -78,7 +78,7 @@ uvicorn src.api.app:app --reload
 | `ALPACA_PAPER` | `true` | Use Alpaca paper trading |
 | `DATABASE_URL` | local PostgreSQL | Async SQLAlchemy database URL |
 | `REDIS_URL` | local Redis | Redis event-bus URL |
-| `TRADING_MODE` | `paper` | `paper` or `live` |
+| `TRADING_MODE` | `paper` | Documented deployments are paper-only; the worker launcher refuses live mode |
 | `RISK_PER_TRADE` | `0.01` | Maximum risk per trade |
 | `DAILY_RISK_LIMIT` | `0.03` | Daily risk budget |
 | `MAX_EXPOSURE` | `0.05` | Maximum total exposure |
@@ -115,17 +115,18 @@ Rejected broker orders retain their failure status. The adapter never removes pr
 
 ## Deployment
 
-For Railway, create a project from this repository, add PostgreSQL and Redis, and configure two services from the Dockerfile:
+The production deployment uses Oracle Always Free, Terraform, Docker Compose, Tailscale Serve/SSH, and GitHub Actions. Follow [docs/deployment-oracle.md](docs/deployment-oracle.md) for setup, private dashboard access, validation, backups, restart recovery, and rollback.
 
-- **Worker:** `python -m src.main`
-- **Web:** `uvicorn src.api.app:app --host 0.0.0.0 --port $PORT`
-
-Set the variables from `.env.example` in each service. Keep paper mode enabled until the complete deployment has been verified independently.
+- One continuous worker runs with `TRADING_MODE=paper` and `ALPACA_PAPER=true`.
+- The web container binds only to `127.0.0.1:8000`; Tailscale Serve provides tailnet-only HTTPS. Funnel is not used.
+- PostgreSQL and Redis have no host port mappings and use persistent volumes.
+- OCI, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.
+- Callosum charges are separate from free OCI hosting. The application's `$5` cap is an internal accounting estimate, not a provider billing guarantee.
 
 ## Testing
 
 ```bash
-pytest tests/ -v
+DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/ai_trader_test pytest tests/ -v
 ```
 
 The suite covers risk gates, fail-closed committee behavior, analyst/journal schemas, execution validation, monitoring, model spend caps, and pipeline event gating. Model HTTP access is mocked; tests do not require a live Callosum call.

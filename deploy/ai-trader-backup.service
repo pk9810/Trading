@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up AI Trader PostgreSQL to private OCI Object Storage
+Requires=docker.service
+After=docker.service ai-trader.service
+ConditionPathExists=/opt/ai-trader/app/.env
+ConditionPathExists=/etc/ai-trader/backup.env
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/sbin/ai-trader-backup

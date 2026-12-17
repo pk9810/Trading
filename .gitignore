@@ -26,3 +26,15 @@ work/
 !.env.example
 *.db
 *.rdb
+*.sqlite
+*.sqlite3
+*.sql.gz
+
+# Infrastructure state, plans, credentials, and local deployment configuration
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+backend.hcl
+crash.log

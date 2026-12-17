@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily AI Trader PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:17:00 UTC
+Persistent=true
+RandomizedDelaySec=30m
+Unit=ai-trader-backup.service
+
+[Install]
+WantedBy=timers.target

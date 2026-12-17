@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars and replace every placeholder. Never add private keys,
+# Alpaca secrets, Callosum secrets, or Tailscale OAuth secrets to this file.
+project_name     = "ai-trader"
+tenancy_ocid     = "ocid1.tenancy.oc1..REPLACE_ME"
+compartment_ocid = "ocid1.compartment.oc1..REPLACE_ME"
+region           = "us-ashburn-1" # Must be your OCI home region.
+
+# Your public IP/32, not 0.0.0.0/0. The example is documentation-only TEST-NET-3.
+ssh_admin_cidr    = "203.0.113.10/32"
+ssh_public_key    = "ssh-ed25519 REPLACE_WITH_YOUR_PUBLIC_KEY"
+enable_public_ssh = true # Set false only after Tailscale SSH and recovery checks pass.
+
+# Empty selects the first availability domain. Set another if A1 capacity is full.
+availability_domain = ""
+instance_ocpus       = 2
+instance_memory_gbs  = 6
+boot_volume_gbs      = 50
+
+tailnet             = "" # Empty uses the tailnet owning the OAuth credentials.
+tailscale_hostname  = "ai-trader-paper"
+state_bucket_name   = "ai-trader-paper-state"
+backup_bucket_name  = "ai-trader-paper-backups"
+backup_retention_days = 30
+
+# Keep false and import the existing tailnet policy/DNS preferences first.
+tailscale_acl_overwrite_existing = false

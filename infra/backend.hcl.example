@@ -1,0 +1,6 @@
+# No credentials belong here. Use ~/.oci/config and config_file_profile instead.
+bucket              = "ai-trader-paper-state"
+namespace           = "REPLACE_WITH_OBJECT_STORAGE_NAMESPACE"
+key                 = "paper/terraform.tfstate"
+region              = "us-ashburn-1"
+config_file_profile = "DEFAULT"
