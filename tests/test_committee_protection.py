@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.llm.client import LLMResponse
+from src.llm.common import LLMResponse
 from src.models.schemas import CommitteeDecision, EventType, MarketType, PipelineStage, TradeEvent
 
 
@@ -27,7 +27,7 @@ def _kimi_payload(decision="GO", allocation=0.75):
 
 
 def _response(text, capped=False):
-    return LLMResponse(text, 100, 50, 0.001, "kimi-k3", capped=capped)
+    return LLMResponse(text, 100, 50, 0.001, "kimi-k3.1:nvidia-b300", capped=capped)
 
 
 class TestCommitteeSanitization:
@@ -76,7 +76,7 @@ class TestCommitteeSanitization:
 class TestKimiCommittee:
     @pytest.mark.asyncio
     async def test_missing_kimi_is_no_go_without_model_call(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "")
         called = False
 
         async def fake_complete(*args, **kwargs):
@@ -92,7 +92,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_capped_kimi_is_no_go_not_rule_fallback(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
 
         async def capped(*args, **kwargs):
             return _response("", capped=True)
@@ -104,7 +104,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_kimi_exception_is_no_go(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
 
         async def failed(*args, **kwargs):
             raise TimeoutError("model unavailable")
@@ -116,7 +116,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_invalid_kimi_json_is_no_go(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
 
         async def invalid(*args, **kwargs):
             return _response("Buy everything")
@@ -127,7 +127,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_kimi_makes_go_and_allocation_decision(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
         prompts = []
 
         async def valid(prompt, **kwargs):
@@ -142,7 +142,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_historical_rules_do_not_veto_or_resize_kimi(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
         monkeypatch.setattr("src.learning.adaptive.rules.consecutive_losses", 8)
         monkeypatch.setattr("src.learning.adaptive.rules.recent_pnls", [-1.0] * 8)
         monkeypatch.setattr("src.learning.adaptive.rules.train_report", {"trades": 100, "min_score": 99})
@@ -157,7 +157,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_risk_rejection_does_not_call_kimi(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
         called = False
 
         async def valid(*args, **kwargs):
@@ -172,7 +172,7 @@ class TestKimiCommittee:
 
     @pytest.mark.asyncio
     async def test_invalid_levels_do_not_call_kimi(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
 
         async def valid(*args, **kwargs):
             raise AssertionError("Kimi must not see invalid geometry")
@@ -203,7 +203,7 @@ class TestCommitteeEventGating:
 
     @pytest.mark.asyncio
     async def test_malicious_kimi_go_blocked_by_risk(self, committee, trade_event, monkeypatch):
-        monkeypatch.setattr("src.committee.deliberate.settings.moonshot_api_key", "test-key")
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
 
         async def fake_llm(*args, **kwargs):
             return _response(_kimi_payload("GO", 1.0))

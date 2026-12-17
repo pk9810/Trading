@@ -1,6 +1,7 @@
 """Start one worker only after verifying paper settings and no active consumer."""
 import asyncio
 import os
+import sys
 
 import redis.asyncio as redis
 
@@ -8,8 +9,8 @@ from src.config import settings
 
 
 async def check():
-    if not settings.is_paper or not settings.alpaca_paper or settings.enable_crypto:
-        raise SystemExit("Refusing startup: require paper mode, Alpaca paper, and crypto disabled")
+    if not settings.is_paper or not settings.alpaca_paper:
+        raise SystemExit("Refusing startup: require paper mode and Alpaca paper")
     client = redis.from_url(settings.redis_url, decode_responses=True)
     try:
         clients = await client.client_list()
@@ -20,4 +21,4 @@ async def check():
 
 
 asyncio.run(check())
-os.execv("scripts/local-python", ["scripts/local-python", "-m", "src.main"])
+os.execv(sys.executable, [sys.executable, "-m", "src.main"])

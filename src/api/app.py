@@ -262,7 +262,7 @@ async def learning_snapshot():
 
 @app.get("/api/llm-usage")
 async def llm_usage():
-    from src.llm.client import get_usage_snapshot
+    from src.llm.usage import get_usage_snapshot
 
     return await get_usage_snapshot()
 

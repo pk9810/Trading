@@ -87,7 +87,7 @@ class TestPipelineEventGating:
         from src.bus.events import EventBus
 
         agent = LearnAgent(EventBus())
-        monkeypatch.setattr("src.agents.learn.settings.moonshot_api_key", "")
+        monkeypatch.setattr("src.agents.learn.settings.callosum_api_key", "")
         monkeypatch.setattr("src.agents.learn.async_session", _NoDbSession())
 
         event = TradeEvent(

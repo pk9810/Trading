@@ -51,16 +51,12 @@ class AnalystPanel:
         sector = setup.get("sector") or event.payload.get("sector")
 
         news_r = self.news.analyze(event.symbol, articles)
-        if settings.local_news_enabled and settings.is_paper:
-            from src.llm.local_news import analyze_news
-
-            news_r = await analyze_news(event.symbol, articles, news_r)
         fund_r = self.fundamental.analyze(event.symbol, articles, sector)
         tech_r = self.technical.analyze(event.symbol, bars, setup)
         quant_r = self.quant.analyze(event.symbol, bars, setup)
         base = [news_r, fund_r, tech_r, quant_r]
 
-        if settings.moonshot_api_key and total_score >= settings.top_setup_score_threshold:
+        if settings.callosum_api_key and total_score >= settings.top_setup_score_threshold:
             enriched = await self._llm_enrich(event.symbol, setup, base, articles)
             if enriched:
                 base = enriched
@@ -117,7 +113,7 @@ class AnalystPanel:
     ) -> list[AnalystReport] | None:
         import math
 
-        from src.llm.client import parse_json_object
+        from src.llm.common import parse_json_object
         from src.llm.kimi import KIMI, complete
 
         headlines = [str(a.get("headline"))[:500] for a in articles[:6] if a.get("headline")]

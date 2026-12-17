@@ -102,7 +102,7 @@ class InvestmentCommittee:
                 "Risk engine did not approve this proposal; Kimi was not called.",
                 "Risk engine veto",
             )
-        if not settings.moonshot_api_key:
+        if not settings.callosum_api_key:
             return self._closed_decision(
                 "Kimi is not configured. No learned-rule or deterministic approval fallback is permitted.",
                 "Kimi committee unavailable",
@@ -169,7 +169,7 @@ class InvestmentCommittee:
     ) -> CommitteeDecision | None:
         from src.learning.adaptive import rules
         from src.learning.evidence import historical_evidence
-        from src.llm.client import parse_json_object
+        from src.llm.common import parse_json_object
         from src.llm.kimi import KIMI, complete
 
         scores = setup.get("scores") or {}

@@ -22,7 +22,7 @@ flowchart LR
     subgraph External[External systems]
         Market[(Market data<br/>bars, quotes, news)]
         Broker[(Broker adapter<br/>equity, positions, orders)]
-        Moonshot[(Moonshot API<br/>OpenAI-compatible chat completions)]
+        Callosum[(Callosum API<br/>OpenAI-compatible chat completions)]
     end
 
     subgraph Worker[Trading worker]
@@ -67,7 +67,7 @@ flowchart LR
     Committee -->|decision request| KimiClient
     Learn -->|journal request| KimiClient
     KimiClient --> Budget
-    Budget -->|one bounded request| Moonshot
+    Budget -->|one bounded request| Callosum
     Budget <-->|shared spend ledger| DB
 
     Research <-->|bars, quotes, news| Market
@@ -103,7 +103,7 @@ flowchart LR
     classDef infrastructure fill:#edf1f3,stroke:#63717a,color:#1e292e;
     classDef terminal fill:#fde8e8,stroke:#a43b3b,color:#3d1414;
 
-    Moonshot,KimiClient,Budget model;
+    Callosum,KimiClient,Budget model;
     Research,Analyze,Panel,Backtest,Risk,Committee,Execute,Monitor,Learn deterministic;
     Evidence evidence;
     Market,Broker,Redis,DB,Config infrastructure;
@@ -121,7 +121,7 @@ sequenceDiagram
     participant Backtest as Backtest
     participant Risk as Risk engine
     participant Committee as Committee
-    participant Kimi as Kimi client / Moonshot
+    participant Kimi as Kimi client / Callosum
     participant Execute as Execute
     participant Broker as Broker adapter
 
@@ -131,7 +131,7 @@ sequenceDiagram
     Bus-->>Panel: Consume scored setup
     Panel->>Panel: Build factual news, fundamental, technical, and quant drafts
 
-    alt Score meets fixed threshold and Moonshot key exists
+    alt Score meets fixed threshold and Callosum key exists
         Panel->>Kimi: Request all four desk reports as strict JSON
         alt Complete, valid, within schema
             Kimi-->>Panel: Four enriched reports
@@ -162,7 +162,7 @@ sequenceDiagram
             Bus-->>Committee: Consume risk-approved proposal
             Committee->>Committee: Recheck level geometry and risk.approved
 
-            alt Invalid geometry, risk rejection, or no Moonshot key
+            alt Invalid geometry, risk rejection, or no Callosum key
                 Committee->>Bus: COMMITTEE_NO_GO
             else Deterministic prerequisites pass
                 Committee->>Kimi: Setup + risk + memos + non-binding history
@@ -227,7 +227,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    Start[Agent requests JSON analysis] --> Key{Moonshot key present?}
+    Start[Agent requests JSON analysis] --> Key{Callosum key present?}
     Key -->|No| Unavailable[Return no model result<br/>agent applies failure policy]
     Key -->|Yes| Billing{Process billing block set?}
     Billing -->|Yes| Capped[Return capped result<br/>no HTTP request]
@@ -273,7 +273,7 @@ flowchart LR
     Evaluate -->|No exit condition| Poll
     Evaluate -->|Exit condition and fixed hold policy satisfied| Close[Close through adapter<br/>record actual PnL and reason]
     Close --> Factual[Build factual structured journal]
-    Factual --> Configured{Moonshot key present?}
+    Factual --> Configured{Callosum key present?}
     Configured -->|No| Store
     Configured -->|Yes| Journal[Request Kimi journal]
     Journal -->|Valid strict JSON| Store
@@ -295,18 +295,21 @@ The evidence path has no implementation edge back into research blocking, scorin
 
 Model access is configured with:
 
-- `MOONSHOT_API_KEY`
-- `MOONSHOT_BASE_URL`, defaulting to `https://api.moonshot.ai/v1`
+- `CALLOSUM_API_KEY`, sent only as an `Authorization: Bearer` header
+- `CALLOSUM_BASE_URL`, defaulting to `https://api.callosum.ai/v1`
 - `LLM_ANALYST_MODEL`, `LLM_COMMITTEE_MODEL`, and `LLM_LEARN_MODEL`
-- `KIMI_TIMEOUT_SECONDS` and optional `KIMI_REASONING_EFFORT`
-- `LLM_MONTHLY_CAP_USD`, shared with the legacy usage infrastructure and limited to the hard maximum
+- `KIMI_TIMEOUT_SECONDS`
+- `LLM_MONTHLY_CAP_USD`, shared by all model calls and limited to the hard maximum
+
+Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`. Trading calls use only `POST {CALLOSUM_BASE_URL}/chat/completions`; the streaming, Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
 
 Fixed safeguards are configured independently, including `TOP_SETUP_SCORE_THRESHOLD`, `MIN_STOP_PCT`, `MIN_RISK_REWARD`, `TARGET_MIN_HOLD_SECONDS`, risk budgets, exposure limits, and position-count limits. Changing a Kimi model does not change these safeguards.
 
 ## Source map
 
-- `src/llm/kimi.py` — Moonshot transport, JSON response mode, pricing, timeout, single-attempt behavior, and budget checks.
-- `src/llm/client.py` — retained legacy client plus shared `LLMResponse`, JSON-object parsing, and monthly usage infrastructure.
+- `src/llm/kimi.py` — Callosum transport, JSON response mode, conservative accounting rates, timeout, single-attempt behavior, and budget checks.
+- `src/llm/common.py` — shared `LLMResponse` and strict JSON-object parsing.
+- `src/llm/usage.py` — shared monthly usage ledger and spend accounting.
 - `src/agents/analysts/panel.py` — factual desk drafts, optional Kimi enrichment, complete-response validation, and fallback.
 - `src/committee/deliberate.py` — prerequisite checks, bounded evidence prompts, strict decision parsing, fail-closed behavior, and allocation sanitization.
 - `src/agents/learn.py` — post-trade Kimi journals, factual fallback, KPI persistence, and advisory observations.
@@ -320,7 +323,7 @@ Fixed safeguards are configured independently, including `TOP_SETUP_SCORE_THRESH
 
 ## Test architecture
 
-Model transport and agent behavior are tested without live Moonshot access:
+Model transport and agent behavior are tested without live Callosum access:
 
 - `tests/test_kimi.py` mocks HTTP and verifies request format, accounting, cap stops, billing blocks, single-attempt timeouts, and ledger failures.
 - `tests/test_kimi_agents.py` verifies complete analyst and journal schemas plus factual fallback behavior.

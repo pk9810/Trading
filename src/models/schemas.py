@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 
 class MarketType(str, Enum):
     US_EQUITY = "us_equity"
-    CRYPTO = "crypto"
 
 
 class TradeDirection(str, Enum):

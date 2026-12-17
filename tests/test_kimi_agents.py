@@ -3,9 +3,8 @@ import json
 import pytest
 
 from src.agents.analysts.panel import AnalystPanel
-from src.llm.client import LLMResponse
+from src.llm.common import LLMResponse
 from src.models.schemas import AnalystReport, EventType, MarketType, PipelineStage, TradeEvent
-
 
 ROLES = ("news", "fundamental", "technical", "quant")
 
@@ -31,7 +30,7 @@ def _analyst_payload():
 
 def _response(payload):
     text = payload if isinstance(payload, str) else json.dumps(payload)
-    return LLMResponse(text, 100, 100, 0.001, "kimi-k3")
+    return LLMResponse(text, 100, 100, 0.001, "kimi-k3.1:nvidia-b300")
 
 
 @pytest.mark.asyncio

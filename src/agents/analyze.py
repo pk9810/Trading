@@ -1,5 +1,4 @@
 import asyncio
-from uuid import uuid4
 
 from sqlalchemy.exc import IntegrityError
 
@@ -8,7 +7,7 @@ from src.config import settings
 from src.logging_config import logger
 from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, TradeSetupRecord, async_session
-from src.models.schemas import EventType, MarketType, PipelineStage, TradeEvent
+from src.models.schemas import EventType, PipelineStage, TradeEvent
 from src.scoring.engine import ScoringEngine
 
 
@@ -20,7 +19,6 @@ class AnalyzeAgent:
         self.bus = bus
         self.engine = ScoringEngine()
         self.setup_count = 0
-        self.signal_predictor = None
 
     async def handle(self, event: TradeEvent) -> None:
         if event.event_type != EventType.CANDIDATE_FOUND:
@@ -41,28 +39,6 @@ class AnalyzeAgent:
             bars = []
         setup = self.engine.score(event.symbol, bars, sector=sector)
         setup.market = event.market
-        if settings.ml_signals_enabled and settings.is_paper:
-            try:
-                from src.learning.signals import SignalPredictor
-                if self.signal_predictor is None:
-                    self.signal_predictor = SignalPredictor(settings.ml_model_dir)
-                # This history endpoint returns only broker bars, never synthetic fallbacks.
-                history_getter = getattr(adapter, "get_bars_history", None)
-                if history_getter is None:
-                    raise ValueError("Real hourly history unavailable")
-                real_bars = await asyncio.wait_for(
-                    history_getter(event.symbol, timeframe="1H", days=30, limit=1000),
-                    timeout=20,
-                )
-                from src.learning.signals import completed_bars
-                signal = await asyncio.to_thread(
-                    self.signal_predictor.predict, event.symbol, completed_bars(real_bars)
-                )
-                setup.context["ml_signal"] = signal
-            except Exception as exc:
-                logger.warning("ml_signal_unavailable", error=type(exc).__name__)
-                setup.context["ml_signal"] = {"status": "unavailable", "advisory_only": True}
-
 
         total = setup.scores.total
         if total < settings.flag_score_threshold:

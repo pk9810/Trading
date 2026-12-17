@@ -47,10 +47,9 @@ class FakeHTTPClient:
 @pytest.fixture(autouse=True)
 def reset_kimi(monkeypatch):
     monkeypatch.setattr(kimi, "_billing_blocked", False)
-    monkeypatch.setattr(kimi.settings, "moonshot_api_key", "test-key")
-    monkeypatch.setattr(kimi.settings, "moonshot_base_url", "https://api.moonshot.ai/v1")
+    monkeypatch.setattr(kimi.settings, "callosum_api_key", "test-key")
+    monkeypatch.setattr(kimi.settings, "callosum_base_url", "https://api.callosum.ai/v1")
     monkeypatch.setattr(kimi.settings, "llm_monthly_cap_usd", 5.0)
-    monkeypatch.setattr(kimi.settings, "kimi_reasoning_effort", "low")
     FakeHTTPClient.requests = []
     FakeHTTPClient.error = None
     FakeHTTPClient.status_code = 200
@@ -76,24 +75,24 @@ async def test_successful_kimi_call_uses_openai_format_and_records_usage(monkeyp
     async def record(*args):
         recorded.append(args)
 
-    monkeypatch.setattr(kimi, "_record_usage", record)
+    monkeypatch.setattr(kimi, "record_usage", record)
     result = await kimi.complete("Analyze this", purpose="test", max_tokens=200)
 
     assert result.text == '{"ok":true}'
-    assert result.cost_usd == pytest.approx(0.006)
+    assert result.cost_usd == pytest.approx(0.008)
     request = FakeHTTPClient.requests[0]
-    assert request["url"] == "https://api.moonshot.ai/v1/chat/completions"
+    assert request["url"] == "https://api.callosum.ai/v1/chat/completions"
     assert request["headers"]["Authorization"] == "Bearer test-key"
-    assert request["json"]["model"] == "kimi-k3"
+    assert request["json"]["model"] == "kimi-k3.1:nvidia-b300"
     assert request["json"]["response_format"] == {"type": "json_object"}
-    assert request["json"]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in request["json"]
     assert request["json"]["max_tokens"] == 200
     assert recorded[0][-1] == "test"
 
 
 @pytest.mark.asyncio
 async def test_missing_key_never_constructs_http_client(monkeypatch):
-    monkeypatch.setattr(kimi.settings, "moonshot_api_key", "")
+    monkeypatch.setattr(kimi.settings, "callosum_api_key", "")
 
     class FailClient:
         def __init__(self, *args, **kwargs):
@@ -126,7 +125,7 @@ async def test_actual_usage_that_exceeds_cap_is_not_returned_or_recorded(monkeyp
     async def record(*args):
         raise AssertionError("Over-cap usage must not be recorded as a successful call")
 
-    monkeypatch.setattr(kimi, "_record_usage", record)
+    monkeypatch.setattr(kimi, "record_usage", record)
     result = await kimi.complete("small request", purpose="test", max_tokens=1)
     assert result.capped is True
     assert result.text == ""
@@ -149,7 +148,7 @@ async def test_usage_ledger_failure_returns_no_analysis(monkeypatch):
     async def record(*args):
         raise RuntimeError("ledger unavailable")
 
-    monkeypatch.setattr(kimi, "_record_usage", record)
+    monkeypatch.setattr(kimi, "record_usage", record)
     assert await kimi.complete("test", purpose="test") is None
 
 

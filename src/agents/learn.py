@@ -33,7 +33,7 @@ class LearnAgent:
         structured = self._structured_journal(
             event.symbol, pnl, r_multiple, reason, entry, stop, target, direction, chart
         )
-        if settings.moonshot_api_key:
+        if settings.callosum_api_key:
             journal_text = await self._llm_journal(
                 event, pnl, r_multiple, reason, entry, stop, target, direction, chart
             )
@@ -257,7 +257,7 @@ class LearnAgent:
         direction: str = "LONG",
         context: dict | None = None,
     ) -> dict:
-        from src.llm.client import parse_json_object
+        from src.llm.common import parse_json_object
         from src.llm.kimi import KIMI, complete
 
         evidence = {

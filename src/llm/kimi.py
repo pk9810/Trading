@@ -1,25 +1,24 @@
-"""Kimi chat completions with the shared monthly LLM spend cap.
+"""Kimi chat completions through Callosum with a shared monthly spend cap.
 
-The API is OpenAI-compatible. Calls are intentionally non-streaming and are never
-retried automatically, so a timeout cannot duplicate model spend.
+Calls use the OpenAI-compatible synchronous endpoint, are non-streaming, and are
+never retried automatically, so a timeout cannot duplicate model spend.
 """
 
 import math
 
 import httpx
 
-from src.config import settings
-from src.llm.client import LLMResponse, get_usage_snapshot, _record_usage
+from src.config import KIMI_MODEL, settings
+from src.llm.common import LLMResponse
+from src.llm.usage import get_usage_snapshot, record_usage
 from src.logging_config import logger
 
-KIMI = "kimi-k3"
+KIMI = KIMI_MODEL
 
-# USD per 1M tokens, using uncached input for conservative budget accounting.
-# https://platform.kimi.ai/docs/pricing/chat
+# Conservative USD budgeting rates per 1M tokens; these are not a quote of
+# Callosum gateway charges. Unknown catalogue entries use the same upper rates.
 MODEL_PRICING = {
-    "kimi-k3": {"input": 3.00, "output": 15.00},
-    "kimi-k3.1-pro": {"input": 2.00, "output": 10.00},
-    "kimi-k3.1-pro-highspeed": {"input": 4.00, "output": 20.00},
+    KIMI: {"input": 4.00, "output": 20.00},
 }
 _UNKNOWN_MODEL_PRICING = {"input": 4.00, "output": 20.00}
 _billing_blocked = False
@@ -81,9 +80,9 @@ async def complete(
     max_tokens: int = 700,
     system_prompt: str = "Return only the requested JSON object.",
 ) -> LLMResponse | None:
-    """Call Kimi once, returning None on unavailable service and a capped response on budget stop."""
+    """Call Kimi once, returning None on failure and a capped response on budget stop."""
     global _billing_blocked
-    if not settings.moonshot_api_key:
+    if not settings.callosum_api_key:
         return None
     if _billing_blocked:
         logger.info("kimi_skipped_billing", purpose=purpose)
@@ -117,15 +116,11 @@ async def complete(
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }
-    effort = (settings.kimi_reasoning_effort or "").strip()
-    if effort:
-        body["reasoning_effort"] = effort
-
     try:
         async with httpx.AsyncClient(timeout=settings.kimi_timeout_seconds) as client:
             response = await client.post(
-                f"{settings.moonshot_base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {settings.moonshot_api_key}"},
+                f"{settings.callosum_base_url.rstrip('/')}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.callosum_api_key}"},
                 json=body,
             )
         if response.status_code == 402:
@@ -171,7 +166,7 @@ async def complete(
 
     record_cost = min(cost, max(0.0, cap - latest_spent))
     try:
-        await _record_usage(model, input_tokens, output_tokens, record_cost, purpose)
+        await record_usage(model, input_tokens, output_tokens, record_cost, purpose)
     except Exception as exc:
         # Unaccounted analysis is never allowed to reach a trading decision.
         logger.warning("kimi_usage_record_failed", purpose=purpose, error=str(exc)[:300])

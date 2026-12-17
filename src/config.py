@@ -1,30 +1,19 @@
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+KIMI_MODEL = "kimi-k3.1:nvidia-b300"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    ml_signals_enabled: bool = False
-    ml_model_dir: str = "models/lightgbm"
-
-    local_news_enabled: bool = False
-    ollama_base_url: str = "http://127.0.0.1:11434"
-    ollama_model: str = "qwen3:4b"
-    local_news_timeout: float = Field(default=45.0, gt=0, le=120)
-
-    moonshot_api_key: str = ""
-    moonshot_base_url: str = "https://api.moonshot.ai/v1"
+    callosum_api_key: str = ""
+    callosum_base_url: str = "https://api.callosum.ai/v1"
     kimi_timeout_seconds: float = Field(default=75.0, gt=0, le=180)
-    kimi_reasoning_effort: str = "low"
-    anthropic_api_key: str = ""  # Legacy client only; trading agents use Kimi.
+
     alpaca_api_key: str = ""
     alpaca_secret_key: str = ""
     alpaca_paper: bool = True
-    enable_crypto: bool = False
-    binance_api_key: str = ""
-    binance_secret_key: str = ""
-    binance_testnet: bool = True
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/ai_trader"
     redis_url: str = "redis://localhost:6379/0"
     trading_mode: str = "paper"
@@ -54,9 +43,9 @@ class Settings(BaseSettings):
     scan_max_spread_pct: float = 0.5
     scan_max_flagged: int = 15
     llm_monthly_cap_usd: float = Field(default=5.0, le=5.0)
-    llm_learn_model: str = "kimi-k3"
-    llm_committee_model: str = "kimi-k3"
-    llm_analyst_model: str = "kimi-k3"
+    llm_learn_model: str = KIMI_MODEL
+    llm_committee_model: str = KIMI_MODEL
+    llm_analyst_model: str = KIMI_MODEL
 
     @field_validator("llm_monthly_cap_usd")
     @classmethod
