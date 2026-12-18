@@ -116,9 +116,12 @@ def test_dashboard_research_analysis_tab_shows_actual_execution_fields():
     assert '>Research Analysis</button>' in html
     assert 'id="research-view" class="view" role="tabpanel"' in html
     assert "fetchJSON('/api/research-analysis').catch(() => null)" in html
-    assert "<th>Company Name</th><th>Type</th><th>Side</th><th>Entry Price</th>" in html
+    assert "<th>Company Name</th><th>Type</th><th>Side</th>" in html
+    assert "<th>Entry Price</th><th>Exit Price</th>" in html
     assert "<th>Executed Qty</th><th>Remaining</th><th>Status</th>" in html
-    assert "<th>Executed At (UTC)</th>" in html
+    assert "<th>Executed At (UTC)</th><th>Exited At (UTC)</th>" in html
+    assert "fmtPrice(t.exit_price)" in html
+    assert "fmtUtc(t.exited_at)" in html
     assert "Original fill quantities and UTC execution times" in html
     assert "const researchValid = research && Array.isArray(research.trades)" in html
     assert "No executed paper trades yet" in html
@@ -156,7 +159,9 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
             quantity=2.5,
             initial_quantity=None,
             status="closed",
+            exit_price=171.25,
             opened_at=opened_short,
+            closed_at=datetime(2026, 12, 17, 20, 15, 3),
         ),
         TradeRecord(
             trace_id="unknown-name-fill",
@@ -218,15 +223,19 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
         "market": "us_equity",
         "direction": "LONG",
         "entry_price": 201.235,
+        "exit_price": None,
         "quantity": 12,
         "remaining_quantity": 5,
         "status": "open",
         "executed_at": "2026-12-18T14:30:15+00:00",
+        "exited_at": "",
     }
     assert result["trades"][1]["direction"] == "SHORT"
     assert result["trades"][1]["entry_price"] == 177.5
+    assert result["trades"][1]["exit_price"] == 171.25
     assert result["trades"][1]["quantity"] == 2.5
     assert result["trades"][1]["executed_at"] == "2026-12-17T19:45:02+00:00"
+    assert result["trades"][1]["exited_at"] == "2026-12-17T20:15:03+00:00"
     assert result["trades"][2]["equity_name"] is None
 
 
