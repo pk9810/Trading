@@ -7,6 +7,14 @@ resource "tailscale_acl" "this" {
       "tag:ci"        = ["autogroup:admin", "autogroup:owner"]
     }
     grants = [
+      # Preserve this personal tailnet's existing default permit. Removing it
+      # could disconnect unrelated devices. The dedicated rules below document
+      # the application paths; public ingress remains denied by the cloud firewall.
+      {
+        src = ["*"]
+        dst = ["*"]
+        ip  = ["*"]
+      },
       {
         src = ["autogroup:member"]
         dst = ["tag:ai-trader"]
@@ -24,6 +32,13 @@ resource "tailscale_acl" "this" {
       }
     ]
     ssh = [
+      # Preserve the existing personal-tailnet self-SSH rule.
+      {
+        action = "check"
+        src    = ["autogroup:member"]
+        dst    = ["autogroup:self"]
+        users  = ["autogroup:nonroot", "root"]
+      },
       {
         action      = "check"
         checkPeriod = "12h"
@@ -42,7 +57,8 @@ resource "tailscale_acl" "this" {
       {
         src    = "tag:ci"
         accept = ["tag:ai-trader:22"]
-        deny   = ["tag:ai-trader:443", "tag:ai-trader:5432", "tag:ai-trader:6379"]
+        # Do not add deny expectations while the preserved default grant above
+        # deliberately permits the existing tailnet's general connectivity.
       }
     ]
   })

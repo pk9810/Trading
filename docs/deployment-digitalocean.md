@@ -64,7 +64,9 @@ Do not paste any private key or application secret into a tracked file.
 
 `tailscale_acl.this` owns the **entire tailnet policy file**, not just the rules shown in `infra/tailscale.tf`. Importing it does not preserve settings omitted from Terraform: the next apply replaces the file with the declared policy.
 
-For an existing tailnet, first export/back up its policy from the Tailscale admin console. Merge all existing `acls`, groups, grants, SSH rules, tags, node attributes, and tests that must remain into `infra/tailscale.tf`. In particular, do not accidentally remove a pre-existing default `acls` rule when adding the supplied `grants`. A dedicated tailnet can use the supplied minimal policy as-is.
+For an existing tailnet, first export/back up its policy from the Tailscale admin console. Merge all existing `acls`, groups, grants, SSH rules, tags, node attributes, and tests that must remain into `infra/tailscale.tf`. In particular, do not accidentally remove a pre-existing default `acls` rule when adding the supplied `grants`.
+
+The checked-in policy preserves this personal tailnet's existing default allow-all grant and self-SSH rule. Consequently, the additional grants document the required application paths but do not provide deny-by-default network segmentation between tailnet devices. The SSH rules still restrict the tagged CI identity to `ubuntu` on `tag:ai-trader`, and the DigitalOcean firewall denies unsolicited public ingress. Use a dedicated tailnet or a separately reviewed policy migration if you need network segmentation inside the tailnet.
 
 Before creating tagged OAuth clients, ensure the existing policy declares owners for `tag:ai-trader` and `tag:ci`; the supplied `tagOwners` block shows the intended definitions. Preserve the rest of the current policy while seeding those tags.
 
