@@ -44,6 +44,44 @@ def verify_streaming_completion(client: httpx.Client, model: str) -> None:
             fail(f"Callosum completion for {model} returned no streamed content")
 
 
+def verify_structured_completion(client: httpx.Client, model: str) -> None:
+    """Verify the production non-streaming JSON path before worker replacement."""
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Return only the requested JSON object."},
+            {"role": "user", "content": 'Return {"ok":true}.'},
+        ],
+        "max_tokens": 512,
+        "response_format": {"type": "json_object"},
+    }
+    if settings.kimi_reasoning_effort:
+        body["reasoning_effort"] = settings.kimi_reasoning_effort
+    response = client.post(
+        settings.callosum_base_url.rstrip("/") + "/chat/completions",
+        headers={"Authorization": f"Bearer {settings.callosum_api_key}"},
+        json=body,
+    )
+    if response.status_code != 200:
+        fail(f"Callosum structured completion for {model} returned HTTP {response.status_code}")
+    payload = response.json()
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") or {}
+    content = message.get("content") if isinstance(message, dict) else None
+    finish_reason = choice.get("finish_reason")
+    if finish_reason == "length":
+        fail(f"Callosum structured completion for {model} was truncated")
+    if not isinstance(content, str) or not content.strip():
+        fail(f"Callosum structured completion for {model} returned empty content")
+    try:
+        decision = json.loads(content)
+    except json.JSONDecodeError:
+        fail(f"Callosum structured completion for {model} returned invalid JSON")
+    if decision != {"ok": True}:
+        fail(f"Callosum structured completion for {model} returned unexpected JSON")
+
+
 def verify_overnight_access(client: httpx.Client, headers: dict[str, str]) -> None:
     """Read-only 24/5 capability checks; safe on weekends and never submits orders."""
     base = "https://paper-api.alpaca.markets"
@@ -133,6 +171,7 @@ def main() -> None:
     with httpx.Client(timeout=settings.kimi_timeout_seconds) as client:
         for model in sorted(required_models):
             verify_streaming_completion(client, model)
+            verify_structured_completion(client, model)
 
         alpaca_headers = {
             "APCA-API-KEY-ID": settings.alpaca_api_key,
@@ -152,7 +191,7 @@ def main() -> None:
         verify_overnight_access(client, alpaca_headers)
 
     print(
-        "Smoke checks passed: paper mode, Callosum streaming completion, "
+        "Smoke checks passed: paper mode, Callosum streaming and structured completions, "
         "Alpaca paper account and read-only 24/5 access"
     )
 

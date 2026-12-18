@@ -48,6 +48,54 @@ def test_model_smoke_rejects_empty_stream():
             smoke["verify_streaming_completion"](client, "kimi-k3.1:nvidia-b300")
 
 
+def test_model_smoke_uses_structured_json_and_reasoning_effort(monkeypatch):
+    smoke = load_smoke_module()
+    monkeypatch.setattr(smoke["settings"], "kimi_reasoning_effort", "low")
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        payload = json.loads(request.content)
+        assert payload == {
+            "model": "kimi-k3.1:nvidia-b300",
+            "messages": [
+                {"role": "system", "content": "Return only the requested JSON object."},
+                {"role": "user", "content": 'Return {"ok":true}.'},
+            ],
+            "max_tokens": 512,
+            "response_format": {"type": "json_object"},
+            "reasoning_effort": "low",
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        smoke["verify_structured_completion"](client, "kimi-k3.1:nvidia-b300")
+
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("choice", "error"),
+    [
+        ({"finish_reason": "length", "message": {"content": '{"ok":'}}, "was truncated"),
+        ({"finish_reason": "stop", "message": {"content": ""}}, "empty content"),
+        ({"finish_reason": "stop", "message": {"content": '{"ok":false}'}}, "unexpected JSON"),
+    ],
+)
+def test_structured_model_smoke_rejects_unusable_completions(choice, error):
+    smoke = load_smoke_module()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [choice]})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match=error):
+            smoke["verify_structured_completion"](client, "kimi-k3.1:nvidia-b300")
+
+
 def test_overnight_smoke_checks_calendar_eligibility_quotes_and_snapshots():
     smoke = load_smoke_module()
     paths = []

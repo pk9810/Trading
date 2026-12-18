@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -10,6 +12,9 @@ class Settings(BaseSettings):
     callosum_api_key: str = ""
     callosum_base_url: str = "https://api.callosum.ai/v1"
     kimi_timeout_seconds: float = Field(default=75.0, gt=0, le=180)
+    # K3 reasoning shares max_tokens with the final JSON. Low effort preserves
+    # structured decisions without the default max effort exhausting that budget.
+    kimi_reasoning_effort: Literal["", "low", "high", "max"] = "low"
 
     alpaca_api_key: str = ""
     alpaca_secret_key: str = ""

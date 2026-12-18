@@ -122,6 +122,8 @@ async def complete(
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
     }
+    if settings.kimi_reasoning_effort:
+        body["reasoning_effort"] = settings.kimi_reasoning_effort
     try:
         async with httpx.AsyncClient(timeout=settings.kimi_timeout_seconds) as client:
             response = await client.post(
