@@ -191,7 +191,9 @@ class SPYIntradayMomentumStrategy:
             return None
         not_before = datetime.combine(session.session_date, time(15, 30, 1), tzinfo=ET)
         if not_before >= session.close_at:
-            raise MissingDataError("session closes before the frozen 15:30:01 ET entry")
+            # The frozen 15:30 entry does not exist on early-close sessions.  Skip
+            # the session rather than moving the entry into a differently timed bar.
+            return None
         return EntrySignal(
             symbol="SPY",
             signal_at=bar.end,
