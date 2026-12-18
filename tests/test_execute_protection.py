@@ -114,9 +114,36 @@ class TestExecuteEventGating:
         assert placed == []
 
     @pytest.mark.asyncio
+    async def test_shadow_mode_never_submits_or_cleans_up(self, execute_agent, monkeypatch):
+        monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", False)
+        submitted = []
+        closed = []
+
+        class FakeAdapter:
+            async def get_positions(self):
+                return []
+
+            async def place_order(self, order):
+                submitted.append(order)
+                raise AssertionError("shadow mode must not submit")
+
+            async def close_position(self, symbol):
+                closed.append(symbol)
+                raise AssertionError("shadow mode has no broker entry to clean up")
+
+        monkeypatch.setattr(execute_agent.registry, "get", lambda _market: FakeAdapter())
+        monkeypatch.setattr("src.agents.execute.async_session", lambda: _NoDbSession())
+
+        await execute_agent.handle(committee_event("shadow-entry"))
+
+        assert submitted == []
+        assert closed == []
+
+    @pytest.mark.asyncio
     async def test_unconfirmed_zero_fill_entry_is_reconciled(self, execute_agent, monkeypatch):
         from src.models.schemas import OrderResult
 
+        monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
         closed = []
 
         class FakeAdapter:
@@ -132,22 +159,62 @@ class TestExecuteEventGating:
 
         monkeypatch.setattr(execute_agent.registry, "get", lambda _market: FakeAdapter())
         monkeypatch.setattr("src.agents.execute.async_session", lambda: _NoDbSession())
-        event = TradeEvent(
-            trace_id="uncertain-entry",
-            event_type=EventType.COMMITTEE_GO,
-            stage=PipelineStage.EXECUTE,
-            symbol="AAPL",
-            market=MarketType.US_EQUITY,
-            payload={
-                "setup": {"direction": "LONG", "levels": {"entry": 100, "stop": 95, "target": 110}},
-                "risk": {"approved": True, "position_size": 10},
-                "capital_allocation_pct": 1.0,
-            },
-        )
 
-        await execute_agent.handle(event)
+        await execute_agent.handle(committee_event("uncertain-entry"))
 
         assert closed == ["AAPL"]
+
+    @pytest.mark.asyncio
+    async def test_fill_without_timestamp_is_flattened_not_recorded(
+        self, execute_agent, monkeypatch
+    ):
+        from src.models.schemas import OrderResult
+
+        monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+        closed = []
+
+        class FakeAdapter:
+            async def get_positions(self):
+                return []
+
+            async def place_order(self, _order):
+                return OrderResult(
+                    order_id="missing-time",
+                    symbol="AAPL",
+                    status="filled",
+                    filled_price=100,
+                    filled_qty=10,
+                    filled_at=None,
+                )
+
+            async def close_position(self, symbol):
+                closed.append(symbol)
+                return OrderResult(order_id="cleanup", symbol=symbol, status="filled")
+
+        monkeypatch.setattr(execute_agent.registry, "get", lambda _market: FakeAdapter())
+        monkeypatch.setattr("src.agents.execute.async_session", lambda: _NoDbSession())
+
+        await execute_agent.handle(committee_event("missing-fill-time"))
+
+        assert closed == ["AAPL"]
+
+
+def committee_event(trace_id: str) -> TradeEvent:
+    return TradeEvent(
+        trace_id=trace_id,
+        event_type=EventType.COMMITTEE_GO,
+        stage=PipelineStage.EXECUTE,
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        payload={
+            "setup": {
+                "direction": "LONG",
+                "levels": {"entry": 100, "stop": 95, "target": 110},
+            },
+            "risk": {"approved": True, "position_size": 10},
+            "capital_allocation_pct": 1.0,
+        },
+    )
 
 
 class _NoDbSession:

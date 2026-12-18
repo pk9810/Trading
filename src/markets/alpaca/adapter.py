@@ -1,6 +1,8 @@
-from datetime import date, datetime, timedelta, timezone
-
 import asyncio
+import math
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
 import httpx
 
 from src.config import settings
@@ -15,6 +17,7 @@ from src.markets.alpaca.sessions import (
 )
 from src.markets.alpaca.universe import UniverseManager
 from src.markets.base import MarketAdapter
+from src.markets.errors import BrokerDataUnavailable, MarketDataUnavailable
 from src.models.schemas import (
     Bar,
     MarketType,
@@ -28,6 +31,7 @@ from src.models.schemas import (
 
 EXTENDED_QUOTE_MAX_AGE = timedelta(minutes=15)
 TERMINAL_ORDER_STATUSES = {"filled", "canceled", "rejected", "expired"}
+FEE_ACTIVITY_TYPES = {"FEE", "TAF", "CAT", "REG", "DIVFEE", "CFEE"}
 
 
 class AlpacaAdapter(MarketAdapter):
@@ -53,7 +57,7 @@ class AlpacaAdapter(MarketAdapter):
         return self._routing_session() is not MarketSession.CLOSED
 
     async def trading_session(self, now: datetime | None = None) -> MarketSession:
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         if not self._calendar_covers(now) or self._calendar_stale():
             await self._refresh_calendar(now)
         if not self._calendar_covers(now):
@@ -63,7 +67,7 @@ class AlpacaAdapter(MarketAdapter):
 
     def _routing_session(self, now: datetime | None = None) -> MarketSession:
         """Synchronous reads use only the cached Alpaca calendar; never invent holidays."""
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         days = self._calendar_days if self._calendar_covers(now) else {}
         return session_at(now, days)
 
@@ -76,7 +80,7 @@ class AlpacaAdapter(MarketAdapter):
     def _calendar_stale(self) -> bool:
         if not self._calendar_fetched_at:
             return True
-        return datetime.now(timezone.utc) - self._calendar_fetched_at > timedelta(hours=6)
+        return datetime.now(UTC) - self._calendar_fetched_at > timedelta(hours=6)
 
     async def _refresh_calendar(self, now: datetime) -> None:
         local_date = now.astimezone(NY_TZ).date()
@@ -97,48 +101,38 @@ class AlpacaAdapter(MarketAdapter):
             self._calendar_days = days
             self._calendar_start = start
             self._calendar_end = end
-            self._calendar_fetched_at = datetime.now(timezone.utc)
-        except Exception as exc:
+            self._calendar_fetched_at = datetime.now(UTC)
+        except Exception as exc:  # noqa: BLE001
             logger.warning("alpaca_calendar_failed", error=str(exc))
 
     async def get_universe(self) -> list[SymbolMeta]:
         return await self._universe.get_symbols()
 
     async def get_quote(self, symbol: str) -> Quote:
-        """Use fresh bid/ask in extended sessions; retain last-trade marking otherwise."""
+        """Return only a timestamped, valid broker quote; never invent a price."""
         session = await self.trading_session()
-        if session.extended:
-            bid, ask = await self._latest_bid_ask(symbol, session)
-            return Quote(symbol=symbol, price=round((bid + ask) / 2, 4))
-        try:
-            resp = await self._client.get(
-                f"{self._data_base}/v2/stocks/{symbol}/trades/latest",
-                params={"feed": "iex"},
-            )
-            if resp.status_code == 200:
-                price = float((resp.json().get("trade") or {}).get("p") or 0)
-                if price > 0:
-                    return Quote(symbol=symbol, price=price)
-        except Exception as e:
-            logger.warning("alpaca_trade_failed", symbol=symbol, error=str(e))
+        if session is MarketSession.CLOSED:
+            raise MarketDataUnavailable(f"Market is closed for {symbol}")
+        feed = session.data_feed
         try:
             resp = await self._client.get(
                 f"{self._data_base}/v2/stocks/{symbol}/quotes/latest",
-                params={"feed": "iex"},
+                params={"feed": feed},
             )
-            if resp.status_code == 200:
-                data = resp.json().get("quote", {})
-                ask = float(data.get("ap") or 0)
-                bid = float(data.get("bp") or 0)
-                if bid and ask:
-                    return Quote(symbol=symbol, price=round((bid + ask) / 2, 4))
-                if bid or ask:
-                    return Quote(symbol=symbol, price=bid or ask)
-        except Exception as e:
-            logger.warning("alpaca_quote_failed", symbol=symbol, error=str(e))
-        bars = await self.get_bars(symbol, limit=1)
-        price = bars[-1].close if bars else 100.0
-        return Quote(symbol=symbol, price=price)
+        except Exception as exc:
+            raise MarketDataUnavailable(f"Quote request failed for {symbol}: {exc}") from exc
+        if resp.status_code != 200:
+            raise MarketDataUnavailable(f"{feed} quote returned HTTP {resp.status_code}")
+        data = (resp.json() or {}).get("quote") or {}
+        bid, ask, timestamp = self._validated_bid_ask(symbol, data, feed)
+        return Quote(
+            symbol=symbol,
+            price=round((bid + ask) / 2, 4),
+            bid=bid,
+            ask=ask,
+            timestamp=timestamp,
+            feed=feed,
+        )
 
     async def _latest_bid_ask(self, symbol: str, session: MarketSession) -> tuple[float, float]:
         """Return a fresh extended-hours quote; never use a stale daily close."""
@@ -151,18 +145,29 @@ class AlpacaAdapter(MarketAdapter):
         if resp.status_code != 200:
             raise RuntimeError(f"{session.data_feed} quote returned HTTP {resp.status_code}")
         data = resp.json().get("quote") or {}
-        bid = float(data.get("bp") or 0)
-        ask = float(data.get("ap") or 0)
-        raw_timestamp = data.get("t")
-        if bid <= 0 or ask < bid or not raw_timestamp:
-            raise RuntimeError(f"No usable {session.data_feed} bid/ask for {symbol}")
-        timestamp = datetime.fromisoformat(str(raw_timestamp).replace("Z", "+00:00"))
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        age = datetime.now(timezone.utc) - timestamp.astimezone(timezone.utc)
-        if age > EXTENDED_QUOTE_MAX_AGE or age < -timedelta(minutes=5):
-            raise RuntimeError(f"Stale {session.data_feed} quote for {symbol}")
+        bid, ask, _timestamp = self._validated_bid_ask(symbol, data, session.data_feed)
         return bid, ask
+
+    def _validated_bid_ask(self, symbol: str, data: dict, feed: str) -> tuple[float, float, datetime]:
+        try:
+            bid = float(data.get("bp") or 0)
+            ask = float(data.get("ap") or 0)
+            raw_timestamp = data.get("t")
+            if not raw_timestamp:
+                raise ValueError("missing quote timestamp")
+            timestamp = datetime.fromisoformat(str(raw_timestamp))
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                raise ValueError("quote timestamp must include a timezone")
+            timestamp = timestamp.astimezone(UTC)
+        except (TypeError, ValueError) as exc:
+            raise MarketDataUnavailable(f"No usable {feed} bid/ask for {symbol}: {exc}") from exc
+        age = datetime.now(UTC) - timestamp
+        max_age = min(EXTENDED_QUOTE_MAX_AGE, timedelta(seconds=settings.quote_max_age_seconds))
+        if not math.isfinite(bid) or not math.isfinite(ask) or bid <= 0 or ask < bid:
+            raise MarketDataUnavailable(f"No usable {feed} bid/ask for {symbol}")
+        if age > max_age or age < -timedelta(minutes=5):
+            raise MarketDataUnavailable(f"Stale {feed} quote for {symbol}")
+        return bid, ask, timestamp
 
     async def get_news(self, symbol: str, limit: int = 8) -> list[dict]:
         """Latest headlines from Alpaca News API."""
@@ -188,7 +193,7 @@ class AlpacaAdapter(MarketAdapter):
                     }
                 )
             return [h for h in headlines if h["headline"]]
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_news_failed", symbol=symbol, error=str(e))
             return []
 
@@ -196,79 +201,81 @@ class AlpacaAdapter(MarketAdapter):
         tf_map = {"1H": "1Hour", "4H": "4Hour", "1D": "1Day", "15Min": "15Min"}
         alpaca_tf = tf_map.get(timeframe, "1Hour")
         days = 45 if timeframe in {"1H", "15Min"} else 400
-        start = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
+        start = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
         bars = await self._fetch_bars(symbol, alpaca_tf, start, limit)
-        if len(bars) >= 20:
-            return bars
-        logger.warning("alpaca_bars_short", symbol=symbol, count=len(bars))
-        return self._synthetic_bars(symbol, limit)
+        if len(bars) < 20:
+            raise MarketDataUnavailable(
+                f"Insufficient real bars for {symbol}: received {len(bars)}, require 20"
+            )
+        return bars
 
     async def get_bars_history(
         self, symbol: str, timeframe: str = "1H", days: int = 365, limit: int = 5000
     ) -> list[Bar]:
         tf_map = {"1H": "1Hour", "4H": "4Hour", "1D": "1Day", "15Min": "15Min"}
         alpaca_tf = tf_map.get(timeframe, "1Hour")
-        start = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
+        start = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
         bars = await self._fetch_bars(symbol, alpaca_tf, start, limit)
         return bars
 
     async def _fetch_bars(self, symbol: str, alpaca_tf: str, start: str, limit: int) -> list[Bar]:
         out: list[Bar] = []
+        seen: set[datetime] = set()
         page = None
-        try:
-            while len(out) < limit:
-                params = {
-                    "timeframe": alpaca_tf,
-                    "limit": min(10000, limit - len(out)),
-                    "start": start,
-                    "adjustment": "split",
-                    "feed": "iex",
-                }
-                if page:
-                    params["page_token"] = page
+        while len(out) < limit:
+            params = {
+                "timeframe": alpaca_tf,
+                "limit": min(10000, limit - len(out)),
+                "start": start,
+                "adjustment": "split",
+                "feed": "iex",
+            }
+            if page:
+                params["page_token"] = page
+            try:
                 resp = await self._client.get(
                     f"{self._data_base}/v2/stocks/{symbol}/bars",
                     params=params,
                 )
-                if resp.status_code != 200:
-                    logger.warning("alpaca_bars_http", symbol=symbol, status=resp.status_code, body=resp.text[:200])
-                    break
+            except Exception as exc:
+                raise MarketDataUnavailable(f"Bar request failed for {symbol}: {exc}") from exc
+            if resp.status_code != 200:
+                raise MarketDataUnavailable(
+                    f"Bars for {symbol} returned HTTP {resp.status_code}"
+                )
+            try:
                 payload = resp.json() or {}
                 raw = payload.get("bars") or []
                 for b in raw:
-                    out.append(
-                        Bar(
-                            timestamp=datetime.fromisoformat(b["t"].replace("Z", "+00:00")),
-                            open=float(b["o"]),
-                            high=float(b["h"]),
-                            low=float(b["l"]),
-                            close=float(b["c"]),
-                            volume=float(b["v"]),
-                        )
+                    bar = Bar(
+                        timestamp=datetime.fromisoformat(b["t"]),
+                        open=float(b["o"]),
+                        high=float(b["h"]),
+                        low=float(b["l"]),
+                        close=float(b["c"]),
+                        volume=float(b["v"]),
                     )
-                page = payload.get("next_page_token")
-                if not page or not raw:
-                    break
-        except Exception as e:
-            logger.warning("alpaca_bars_failed", symbol=symbol, error=str(e))
-        return out
-
-    def _synthetic_bars(self, symbol: str, limit: int) -> list[Bar]:
-        seed = sum(ord(c) for c in symbol)
-        prices = [100 + seed % 50]
-        for _ in range(1, limit):
-            prices.append(prices[-1] * (1 + (seed % 7 - 3) * 0.002))
-        return [
-            Bar(
-                timestamp=datetime.now(timezone.utc),
-                open=p * 0.999,
-                high=p * 1.005,
-                low=p * 0.995,
-                close=p,
-                volume=1_000_000,
-            )
-            for p in prices
-        ]
+                    if bar.timestamp.tzinfo is None or bar.timestamp.utcoffset() is None:
+                        raise ValueError("bar timestamp must include a timezone")
+                    values = (bar.open, bar.high, bar.low, bar.close, bar.volume)
+                    if (
+                        not all(math.isfinite(value) for value in values)
+                        or min(bar.open, bar.high, bar.low, bar.close) <= 0
+                        or bar.volume < 0
+                        or bar.high < max(bar.open, bar.close)
+                        or bar.low > min(bar.open, bar.close)
+                        or bar.high < bar.low
+                    ):
+                        raise ValueError("invalid OHLCV values")
+                    if bar.timestamp not in seen:
+                        out.append(bar)
+                        seen.add(bar.timestamp)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise MarketDataUnavailable(f"Malformed bars for {symbol}: {exc}") from exc
+            page = payload.get("next_page_token")
+            if not page or not raw:
+                break
+        return sorted(out, key=lambda bar: bar.timestamp)[:limit]
 
     async def scan_market_batch(
         self, trading_session: MarketSession | None = None
@@ -319,7 +326,7 @@ class AlpacaAdapter(MarketAdapter):
                         else:
                             dropped += 1
                     miss = len(set(chunk) - returned)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     logger.warning("snapshot_batch_failed", error=str(e), chunk=len(chunk))
                     miss = len(chunk)
                 return parsed, dropped, miss
@@ -338,7 +345,7 @@ class AlpacaAdapter(MarketAdapter):
             missing_snapshot=missing,
             universe_total=len(await self._universe.get_symbols(overnight=overnight)),
             session=session.value,
-            trade_date=trade_date_at(datetime.now(timezone.utc), self._calendar_days),
+            trade_date=trade_date_at(datetime.now(UTC), self._calendar_days),
             feed=session.data_feed,
         )
         return results
@@ -363,10 +370,10 @@ class AlpacaAdapter(MarketAdapter):
             if bid <= 0 or ask < bid or not raw_timestamp:
                 return None
             try:
-                timestamp = datetime.fromisoformat(str(raw_timestamp).replace("Z", "+00:00"))
-                if timestamp.tzinfo is None:
-                    timestamp = timestamp.replace(tzinfo=timezone.utc)
-                age = datetime.now(timezone.utc) - timestamp.astimezone(timezone.utc)
+                timestamp = datetime.fromisoformat(str(raw_timestamp))
+                if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                    return None
+                age = datetime.now(UTC) - timestamp.astimezone(UTC)
             except (TypeError, ValueError):
                 return None
             if age > EXTENDED_QUOTE_MAX_AGE or age < -timedelta(minutes=5):
@@ -376,11 +383,16 @@ class AlpacaAdapter(MarketAdapter):
             price = float(
                 trade.get("p") or daily.get("c") or minute.get("c") or prev.get("c") or 0
             )
-        if price < settings.scan_min_price:
+        if (
+            not all(math.isfinite(value) for value in (price, bid, ask))
+            or price < settings.scan_min_price
+        ):
             return None
 
         vol = float(daily.get("v") or 0)
         prev_vol = float(prev.get("v") or 0)
+        if not all(math.isfinite(value) and value >= 0 for value in (vol, prev_vol)):
+            return None
         liq_vol = max(vol, prev_vol)
         if settings.scan_min_daily_volume and liq_vol < settings.scan_min_daily_volume:
             return None
@@ -401,16 +413,23 @@ class AlpacaAdapter(MarketAdapter):
             volume_change_pct = max(0.0, volume_change_pct)
 
         prev_close = float(prev.get("c") or daily.get("o") or price)
-        momentum_pct = ((price - prev_close) / prev_close * 100) if prev_close else 0.0
-
         high = float(daily.get("h") or price)
         low = float(daily.get("l") or price)
-        volatility_pct = ((high - low) / price * 100) if price else 0.0
+        if (
+            not all(math.isfinite(value) for value in (prev_close, high, low))
+            or prev_close <= 0
+            or high <= 0
+            or low <= 0
+            or high < low
+        ):
+            return None
+        momentum_pct = (price - prev_close) / prev_close * 100
+        volatility_pct = (high - low) / price * 100
 
         return {
             "symbol": symbol,
             "market": MarketType.US_EQUITY,
-            "sector": meta.sector if meta else "Other",
+            "sector": meta.sector if meta else None,
             "price": price,
             "momentum_pct": round(momentum_pct, 2),
             "volume_change_pct": round(volume_change_pct, 2),
@@ -424,11 +443,17 @@ class AlpacaAdapter(MarketAdapter):
     async def get_equity(self) -> float:
         try:
             resp = await self._client.get(f"{self._base}/v2/account")
-            if resp.status_code == 200:
-                return float(resp.json().get("equity", 100_000))
-        except Exception as e:
-            logger.warning("alpaca_equity_failed", error=str(e))
-        return 100_000.0
+        except Exception as exc:
+            raise BrokerDataUnavailable(f"Account read failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise BrokerDataUnavailable(f"Account read returned HTTP {resp.status_code}")
+        try:
+            equity = float((resp.json() or {})["equity"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BrokerDataUnavailable("Account response has no valid equity") from exc
+        if not math.isfinite(equity) or equity <= 0:
+            raise BrokerDataUnavailable("Account equity is not positive and finite")
+        return equity
 
     async def place_order(self, order: OrderRequest) -> OrderResult:
         session = await self.trading_session()
@@ -439,19 +464,43 @@ class AlpacaAdapter(MarketAdapter):
             return await self._place_regular_order(order)
         return await self._place_extended_order(order, session)
 
-    def _rejected_order(self, order: OrderRequest) -> OrderResult:
+    def _rejected_order(self, order: OrderRequest, reason: str | None = None) -> OrderResult:
+        if reason:
+            logger.warning("alpaca_order_rejected", symbol=order.symbol, reason=reason)
         return OrderResult(
             order_id=f"rejected-{order.symbol}",
             symbol=order.symbol,
             status="rejected",
             filled_price=None,
             filled_qty=None,
+            client_order_id=order.client_order_id,
         )
+
+    def _submission_http_result(self, order: OrderRequest, status_code: int) -> OrderResult:
+        """Only a definitive broker rejection proves that no order was accepted."""
+        if 400 <= status_code < 500 and status_code not in {408, 409, 425, 429}:
+            return self._rejected_order(order)
+        return OrderResult(
+            order_id=f"uncertain-{order.symbol}",
+            symbol=order.symbol,
+            status="failed",
+            client_order_id=order.client_order_id,
+        )
+
+    @staticmethod
+    def _submission_quantity(order: OrderRequest) -> str | None:
+        """Protective and extended orders use whole shares; never force 0.x to 1."""
+        quantity = float(order.quantity)
+        if not math.isfinite(quantity) or quantity < 1 or abs(quantity - round(quantity)) > 1e-9:
+            return None
+        return str(round(quantity))
 
     async def _place_regular_order(self, order: OrderRequest) -> OrderResult:
         submission_attempted = False
         side = "buy" if order.direction == TradeDirection.LONG else "sell"
-        qty = str(max(int(order.quantity), 1))
+        qty = self._submission_quantity(order)
+        if qty is None:
+            return self._rejected_order(order, "whole_share_quantity_required")
         payload = {
             "symbol": order.symbol,
             "qty": qty,
@@ -459,6 +508,8 @@ class AlpacaAdapter(MarketAdapter):
             "type": order.order_type,
             "time_in_force": "day",
         }
+        if order.client_order_id:
+            payload["client_order_id"] = order.client_order_id
         if order.stop_price and order.limit_price:
             payload["order_class"] = "bracket"
             payload["stop_loss"] = {"stop_price": str(round(float(order.stop_price), 2))}
@@ -482,11 +533,15 @@ class AlpacaAdapter(MarketAdapter):
                 status=resp.status_code,
                 body=resp.text[:200],
             )
-        except Exception as e:
+            return self._submission_http_result(order, resp.status_code)
+        except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_order_failed", symbol=order.symbol, error=str(e))
             if submission_attempted:
                 return OrderResult(
-                    order_id=f"uncertain-{order.symbol}", symbol=order.symbol, status="failed"
+                    order_id=f"uncertain-{order.symbol}",
+                    symbol=order.symbol,
+                    status="failed",
+                    client_order_id=order.client_order_id,
                 )
         return self._rejected_order(order)
 
@@ -494,8 +549,48 @@ class AlpacaAdapter(MarketAdapter):
         """Track only terminal fills; a partial fill must have no live remainder."""
         status = str(data.get("status") or "rejected")
         order_id = data.get("id") or f"rejected-{order.symbol}"
-        filled_price = float(data.get("filled_avg_price") or 0)
-        filled_qty = float(data.get("filled_qty") or 0)
+        try:
+            filled_price = float(data.get("filled_avg_price") or 0)
+            filled_qty = float(data.get("filled_qty") or 0)
+        except (TypeError, ValueError):
+            return OrderResult(
+                order_id=order_id,
+                symbol=order.symbol,
+                status="failed",
+                client_order_id=order.client_order_id,
+            )
+        if (
+            not math.isfinite(filled_price)
+            or not math.isfinite(filled_qty)
+            or filled_price < 0
+            or filled_qty < 0
+            or (filled_price > 0) != (filled_qty > 0)
+        ):
+            return OrderResult(
+                order_id=order_id,
+                symbol=order.symbol,
+                status="failed",
+                filled_price=filled_price if math.isfinite(filled_price) else None,
+                filled_qty=filled_qty if math.isfinite(filled_qty) else None,
+                client_order_id=order.client_order_id,
+            )
+        raw_filled_at = data.get("filled_at")
+        filled_at = None
+        if raw_filled_at:
+            try:
+                filled_at = datetime.fromisoformat(str(raw_filled_at))
+                if filled_at.tzinfo is None or filled_at.utcoffset() is None:
+                    raise ValueError("fill timestamp must include a timezone")
+                filled_at = filled_at.astimezone(UTC).replace(tzinfo=None)
+            except ValueError:
+                return OrderResult(
+                    order_id=order_id,
+                    symbol=order.symbol,
+                    status="failed",
+                    filled_price=filled_price or None,
+                    filled_qty=filled_qty or None,
+                    client_order_id=order.client_order_id,
+                )
         if status not in TERMINAL_ORDER_STATUSES:
             logger.error(
                 "entry_cancel_unconfirmed",
@@ -509,16 +604,27 @@ class AlpacaAdapter(MarketAdapter):
                 status="failed",
                 filled_price=filled_price or None,
                 filled_qty=filled_qty or None,
+                filled_at=filled_at,
+                client_order_id=order.client_order_id,
             )
         if filled_price > 0 and filled_qty > 0:
             return OrderResult(
                 order_id=order_id,
                 symbol=order.symbol,
-                status="filled",
+                # A priced fill without an authoritative fill timestamp is an
+                # ambiguous execution, not a recordable successful entry.
+                status="filled" if filled_at is not None else "failed",
                 filled_price=filled_price,
                 filled_qty=filled_qty,
+                filled_at=filled_at,
+                client_order_id=order.client_order_id,
             )
-        return OrderResult(order_id=order_id, symbol=order.symbol, status=status)
+        return OrderResult(
+            order_id=order_id,
+            symbol=order.symbol,
+            status=status,
+            client_order_id=order.client_order_id,
+        )
 
     async def _place_extended_order(
         self, order: OrderRequest, session: MarketSession
@@ -549,15 +655,20 @@ class AlpacaAdapter(MarketAdapter):
                     )
                     return self._rejected_order(order)
 
+            qty = self._submission_quantity(order)
+            if qty is None:
+                return self._rejected_order(order, "whole_share_quantity_required")
             payload = {
                 "symbol": order.symbol,
-                "qty": str(max(int(order.quantity), 1)),
+                "qty": qty,
                 "side": "buy" if is_long else "sell",
                 "type": "limit",
                 "limit_price": str(round(limit_price, 2)),
                 "time_in_force": "day",
                 "extended_hours": True,
             }
+            if order.client_order_id:
+                payload["client_order_id"] = order.client_order_id
             submission_attempted = True
             resp = await self._client.post(f"{self._base}/v2/orders", json=payload)
             if resp.status_code not in (200, 201):
@@ -567,7 +678,7 @@ class AlpacaAdapter(MarketAdapter):
                     status=resp.status_code,
                     body=resp.text[:200],
                 )
-                return self._rejected_order(order)
+                return self._submission_http_result(order, resp.status_code)
 
             data = resp.json()
             order_id = data.get("id")
@@ -586,11 +697,14 @@ class AlpacaAdapter(MarketAdapter):
                     protection="software_monitor",
                 )
             return result
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_order_failed", symbol=order.symbol, error=str(e))
             if submission_attempted:
                 return OrderResult(
-                    order_id=f"uncertain-{order.symbol}", symbol=order.symbol, status="failed"
+                    order_id=f"uncertain-{order.symbol}",
+                    symbol=order.symbol,
+                    status="failed",
+                    client_order_id=order.client_order_id,
                 )
             return self._rejected_order(order)
 
@@ -602,15 +716,17 @@ class AlpacaAdapter(MarketAdapter):
             resp = await self._client.delete(f"{self._base}/v2/orders/{order_id}")
             if resp.status_code not in (200, 204):
                 logger.warning("alpaca_cancel_http", order_id=order_id, status=resp.status_code)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("alpaca_cancel_failed", order_id=order_id, error=str(exc))
         for _attempt in range(10):
             try:
                 resp = await self._client.get(f"{self._base}/v2/orders/{order_id}")
                 if resp.status_code == 200:
                     latest = resp.json()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "alpaca_cancel_status_read_failed", order_id=order_id, error=str(exc)
+                )
             if latest.get("status") in TERMINAL_ORDER_STATUSES:
                 break
             await asyncio.sleep(0.2)
@@ -631,111 +747,317 @@ class AlpacaAdapter(MarketAdapter):
                 resp = await self._client.get(f"{self._base}/v2/orders/{order_id}")
                 if resp.status_code == 200:
                     latest = resp.json()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 break
         return latest
 
-    async def get_fills(self, after: datetime) -> list[dict]:
-        try:
-            after_s = after.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
-            fills: list[dict] = []
-            token = None
-            for _ in range(50):
-                params: dict = {"after": after_s, "direction": "asc", "page_size": 100}
-                if token:
-                    params["page_token"] = token
-                resp = await self._client.get(
-                    f"{self._base}/v2/account/activities/FILL",
-                    params=params,
-                )
-                if resp.status_code != 200:
-                    logger.warning("alpaca_fills_http", status=resp.status_code)
-                    break
-                rows = resp.json() or []
-                if not rows:
-                    break
-                for item in rows:
-                    raw_ts = item.get("transaction_time") or item.get("date")
-                    try:
-                        ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
-                    except Exception:
-                        ts = datetime.now(timezone.utc)
-                    if ts.tzinfo is not None:
-                        ts = ts.astimezone(timezone.utc).replace(tzinfo=None)
-                    fills.append(
-                        {
-                            "symbol": item.get("symbol") or "",
-                            "side": (item.get("side") or "buy").lower(),
-                            "qty": float(item.get("qty") or 0),
-                            "price": float(item.get("price") or 0),
-                            "time": ts,
-                        }
-                    )
-                if len(rows) < 100:
-                    break
-                next_token = rows[-1].get("id")
-                if not next_token or next_token == token:
-                    break
-                token = next_token
-            return fills
-        except Exception as e:
-            logger.warning("alpaca_fills_failed", error=str(e))
-            return []
+    async def get_fills(self, after: datetime, until: datetime | None = None) -> list[dict]:
+        after_s = self._activity_timestamp(after)
+        params: dict = {"after": after_s, "direction": "asc", "page_size": 100}
+        if until is not None:
+            params["until"] = self._activity_timestamp(until)
+        rows = await self._get_activity_pages("/v2/account/activities/FILL", params)
+        fills: list[dict] = []
+        for item in rows:
+            try:
+                activity_id = str(item["id"])
+                symbol = str(item["symbol"]).upper()
+                side = str(item["side"]).lower()
+                qty = float(item["qty"])
+                price = float(item["price"])
+                ts = self._parse_activity_time(item["transaction_time"])
+                if (
+                    not activity_id
+                    or not symbol
+                    or side not in {"buy", "sell"}
+                    or not math.isfinite(qty)
+                    or not math.isfinite(price)
+                    or qty <= 0
+                    or price <= 0
+                ):
+                    raise ValueError("invalid fill fields")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise BrokerDataUnavailable(f"Malformed broker fill: {exc}") from exc
+            fills.append(
+                {
+                    "id": activity_id,
+                    "order_id": str(item.get("order_id") or ""),
+                    "symbol": symbol,
+                    "side": side,
+                    "qty": qty,
+                    "price": price,
+                    "time": ts,
+                }
+            )
+        return fills
 
-    async def get_pnl_snapshot(self) -> dict | None:
-        from src.api.pnl import align_net, ny_period_starts, round_trip_pnls, summarize_fill_pnls
+    async def get_fee_activities(
+        self, after: datetime, until: datetime | None = None
+    ) -> list[dict]:
+        """Return actual fee ledger entries; never assume paper trading is free."""
+        params: dict = {
+            "after": self._activity_timestamp(after),
+            "direction": "asc",
+            "page_size": 100,
+        }
+        if until is not None:
+            params["until"] = self._activity_timestamp(until)
+        rows = await self._get_activity_pages("/v2/account/activities", params)
+        fees = []
+        for row in rows:
+            if str(row.get("activity_type") or "").upper() not in FEE_ACTIVITY_TYPES:
+                continue
+            if not row.get("id") or "net_amount" not in row:
+                raise BrokerDataUnavailable("Fee activity lacks an ID or net_amount")
+            # A date-only fee cannot be assigned an invented time of day. Alpaca
+            # must supply an actual transaction/creation timestamp.
+            timestamp = self._parse_activity_time(
+                row.get("transaction_time") or row.get("created_at")
+            )
+            normalized = dict(row)
+            normalized["timestamp"] = timestamp.isoformat()
+            fees.append(normalized)
+        return fees
 
-        day_start, month_start = ny_period_starts()
-        fills = await self.get_fills(month_start)
-        trips = round_trip_pnls(fills)
-        unrealized = 0.0
-        try:
-            positions = await self.get_positions()
-            for p in positions:
-                if p.direction == TradeDirection.SHORT:
-                    unrealized += (p.entry_price - p.current_price) * p.quantity
-                else:
-                    unrealized += (p.current_price - p.entry_price) * p.quantity
-        except Exception:
-            positions = []
-        snapshot = summarize_fill_pnls(trips, day_start, month_start, unrealized)
+    @staticmethod
+    def _activity_timestamp(value: datetime) -> str:
+        stamp = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return stamp.isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _parse_activity_time(raw: object) -> datetime:
+        if not raw:
+            raise ValueError("missing activity timestamp")
+        stamp = datetime.fromisoformat(str(raw))
+        if stamp.tzinfo is None or stamp.utcoffset() is None:
+            raise ValueError("activity timestamp must include a timezone")
+        return stamp.astimezone(UTC)
+
+    async def _get_activity_pages(self, path: str, params: dict) -> list[dict]:
+        rows: list[dict] = []
+        token = None
+        for _ in range(50):
+            page_params = dict(params)
+            if token:
+                page_params["page_token"] = token
+            try:
+                resp = await self._client.get(f"{self._base}{path}", params=page_params)
+            except Exception as exc:
+                raise BrokerDataUnavailable(f"Activity read failed: {exc}") from exc
+            if resp.status_code != 200:
+                raise BrokerDataUnavailable(f"Activity read returned HTTP {resp.status_code}")
+            page = resp.json() or []
+            if not isinstance(page, list):
+                raise BrokerDataUnavailable("Activity response is not a list")
+            rows.extend(page)
+            if len(page) < 100:
+                return rows
+            next_token = page[-1].get("id")
+            if not next_token or next_token == token:
+                raise BrokerDataUnavailable("Activity pagination did not advance")
+            token = next_token
+        raise BrokerDataUnavailable("Activity history exceeded the pagination safety limit")
+
+    async def get_pnl_snapshot(self) -> dict:
+        from src.accounting import reconstruct
+        from src.api.pnl import ny_period_starts, summarize_ledger_pnls
+
         try:
             resp = await self._client.get(f"{self._base}/v2/account")
-            if resp.status_code == 200:
-                acct = resp.json()
-                equity = float(acct.get("equity") or 0)
-                last = float(acct.get("last_equity") or 0)
-                if last:
-                    snapshot["daily"] = align_net(snapshot["daily"], round(equity - last, 2))
-        except Exception as e:
-            logger.warning("alpaca_account_pnl_failed", error=str(e))
+        except Exception as exc:
+            raise BrokerDataUnavailable(f"Account PnL read failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise BrokerDataUnavailable(f"Account PnL read returned HTTP {resp.status_code}")
+        acct = resp.json() or {}
+        try:
+            equity = float(acct["equity"])
+            last = float(acct["last_equity"])
+            history_start = self._parse_activity_time(acct["created_at"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BrokerDataUnavailable("Account PnL fields are missing or invalid") from exc
+        if not all(math.isfinite(value) for value in (equity, last)) or equity <= 0:
+            raise BrokerDataUnavailable("Account PnL values are not finite and valid")
+
+        # Start at account creation so a position opened before this month never
+        # becomes an exit-only ledger with a fabricated opening basis.
+        fills, fees, positions = await asyncio.gather(
+            self.get_fills(history_start),
+            self.get_fee_activities(history_start),
+            self.get_positions(),
+        )
+        ledger = reconstruct(fills, fees)
+        self._validate_ledger_positions(ledger, positions)
+        unrealized = 0.0
+        for position in positions:
+            if position.direction == TradeDirection.SHORT:
+                unrealized += (position.entry_price - position.current_price) * position.quantity
+            else:
+                unrealized += (position.current_price - position.entry_price) * position.quantity
+        day_start, month_start = ny_period_starts()
+        snapshot = summarize_ledger_pnls(ledger, day_start, month_start, unrealized)
+        broker_change = round(equity - last, 2) if last > 0 else None
+        snapshot["broker_daily_change"] = broker_change
+        snapshot["broker_change_less_daily_realized"] = (
+            round(broker_change - float(snapshot["daily"]["net"]), 2)
+            if broker_change is not None
+            else None
+        )
+        snapshot["reconciliation_note"] = (
+            "Broker equity change also contains unrealized movement and cash activities; "
+            "it is not forced into trade PnL."
+        )
         snapshot["source"] = "alpaca"
         return snapshot
+
+    @staticmethod
+    def _validate_ledger_positions(ledger, positions: list[Position]) -> None:
+        """Fail closed when fills and broker residuals describe different accounts."""
+        expected: dict[str, Decimal] = {}
+        for position in ledger.open_positions:
+            quantity = position.remaining_quantity
+            expected[position.symbol] = quantity if position.side.value == "long" else -quantity
+
+        actual: dict[str, Decimal] = {}
+        for position in positions:
+            symbol = position.symbol.strip().upper()
+            if not symbol or symbol in actual:
+                raise BrokerDataUnavailable("Broker positions contain a blank or duplicate symbol")
+            quantity = Decimal(str(position.quantity))
+            actual[symbol] = (
+                quantity if position.direction == TradeDirection.LONG else -quantity
+            )
+
+        tolerance = Decimal("0.0000001")
+        mismatches = [
+            symbol
+            for symbol in sorted(expected.keys() | actual.keys())
+            if abs(expected.get(symbol, Decimal(0)) - actual.get(symbol, Decimal(0)))
+            > tolerance
+        ]
+        if mismatches:
+            raise BrokerDataUnavailable(
+                "Broker positions do not match reconstructed fill residuals: "
+                + ", ".join(mismatches)
+            )
+
+    async def get_order_by_client_order_id(self, client_order_id: str) -> dict | None:
+        try:
+            resp = await self._client.get(
+                f"{self._base}/v2/orders:by_client_order_id",
+                params={"client_order_id": client_order_id},
+            )
+        except Exception as exc:
+            raise BrokerDataUnavailable(f"Order recovery read failed: {exc}") from exc
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise BrokerDataUnavailable(f"Order recovery returned HTTP {resp.status_code}")
+        data = resp.json() or {}
+        if not data.get("id"):
+            raise BrokerDataUnavailable("Order recovery response has no broker order ID")
+        return data
+
+    async def reconcile_protective_stop(
+        self, symbol: str, direction: TradeDirection, quantity: float, stop_price: float
+    ) -> bool:
+        """Ensure the actual filled quantity is protected at the rebased stop."""
+        if (
+            not math.isfinite(quantity)
+            or quantity < 1
+            or abs(quantity - round(quantity)) > 1e-9
+            or not math.isfinite(stop_price)
+            or stop_price <= 0
+        ):
+            return False
+        expected_side = "sell" if direction == TradeDirection.LONG else "buy"
+        try:
+            resp = await self._client.get(
+                f"{self._base}/v2/orders",
+                params={"status": "open", "symbols": symbol, "limit": 500},
+            )
+            if resp.status_code != 200:
+                return False
+            stops = [
+                row
+                for row in (resp.json() or [])
+                if row.get("side") == expected_side
+                and row.get("type") in {"stop", "stop_limit"}
+                and row.get("status") not in TERMINAL_ORDER_STATUSES
+            ]
+            if len(stops) != 1:
+                logger.error("broker_stop_requires_reconciliation", symbol=symbol, count=len(stops))
+                return False
+            stop = stops[0]
+            order_id = stop.get("id")
+            if not order_id:
+                return False
+            payload = {
+                "qty": str(round(quantity)),
+                "stop_price": str(round(float(stop_price), 2)),
+            }
+            patch = await self._client.patch(f"{self._base}/v2/orders/{order_id}", json=payload)
+            if patch.status_code != 200:
+                logger.warning("broker_stop_patch_http", symbol=symbol, status=patch.status_code)
+                return False
+            latest = patch.json() or {}
+            actual_qty = float(latest.get("qty") or 0)
+            actual_stop = float(latest.get("stop_price") or 0)
+            return (
+                latest.get("status") not in TERMINAL_ORDER_STATUSES
+                and abs(actual_qty - quantity) <= 1e-9
+                and abs(actual_stop - round(float(stop_price), 2)) <= 1e-9
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("broker_stop_reconcile_failed", symbol=symbol, error=str(exc))
+            return False
 
     async def get_positions(self) -> list[Position]:
         try:
             resp = await self._client.get(f"{self._base}/v2/positions")
-            if resp.status_code == 200:
-                positions = []
-                for p in resp.json():
-                    positions.append(
-                        Position(
-                            symbol=p["symbol"],
-                            market=MarketType.US_EQUITY,
-                            direction=TradeDirection.LONG
-                            if float(p["qty"]) > 0
-                            else TradeDirection.SHORT,
-                            quantity=abs(float(p["qty"])),
-                            entry_price=float(p["avg_entry_price"]),
-                            current_price=float(p["current_price"]),
-                            stop_loss=float(p["avg_entry_price"]) * 0.97,
-                            target_price=float(p["avg_entry_price"]) * 1.06,
-                        )
+        except Exception as exc:
+            raise BrokerDataUnavailable(f"Position read failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise BrokerDataUnavailable(f"Position read returned HTTP {resp.status_code}")
+        try:
+            rows = resp.json() or []
+            if not isinstance(rows, list):
+                raise TypeError("positions payload is not a list")
+            positions = []
+            for p in rows:
+                signed_qty = float(p["qty"])
+                entry = float(p["avg_entry_price"])
+                current = float(p["current_price"])
+                if (
+                    not all(math.isfinite(value) for value in (signed_qty, entry, current))
+                    or signed_qty == 0
+                    or entry <= 0
+                    or current <= 0
+                ):
+                    raise ValueError("invalid broker position values")
+                positions.append(
+                    Position(
+                        symbol=p["symbol"],
+                        market=MarketType.US_EQUITY,
+                        direction=TradeDirection.LONG if signed_qty > 0 else TradeDirection.SHORT,
+                        quantity=abs(signed_qty),
+                        entry_price=entry,
+                        current_price=current,
+                        sector=None,
                     )
-                return positions
-        except Exception as e:
-            logger.warning("alpaca_positions_failed", error=str(e))
-        return []
+                )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BrokerDataUnavailable(f"Malformed broker positions: {exc}") from exc
+
+        # Sector metadata is supplementary: unknown stays unknown and the risk
+        # gate rejects when it cannot enforce concentration, rather than guessing.
+        try:
+            metadata = {meta.symbol: meta for meta in await self._universe.get_symbols()}
+            for position in positions:
+                meta = metadata.get(position.symbol)
+                position.sector = meta.sector if meta else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("alpaca_position_sectors_unavailable", error=str(exc))
+        return positions
 
     async def close_position(self, symbol: str) -> OrderResult:
         session = await self.trading_session()
@@ -767,7 +1089,7 @@ class AlpacaAdapter(MarketAdapter):
                 )
             if resp.status_code == 404:
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="filled")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_close_failed", symbol=symbol, error=str(e))
             return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
         logger.warning(
@@ -842,7 +1164,7 @@ class AlpacaAdapter(MarketAdapter):
                 status=data.get("status"),
                 filled_qty=filled_qty,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_close_failed", symbol=symbol, error=str(e))
         return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
 
@@ -869,7 +1191,7 @@ class AlpacaAdapter(MarketAdapter):
                     )
                     return False
             return True
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("alpaca_open_orders_failed", symbol=symbol, error=str(exc))
             return False
 

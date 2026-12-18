@@ -1,8 +1,8 @@
 import asyncio
 import signal
 
-from src.agents.analyze import AnalyzeAgent
 from src.agents.analysts import AnalystPanel
+from src.agents.analyze import AnalyzeAgent
 from src.agents.backtest import BacktestAgent
 from src.agents.execute import ExecuteAgent
 from src.agents.learn import LearnAgent
@@ -17,7 +17,6 @@ from src.markets.registry import MarketRegistry
 from src.models.db import init_db
 from src.models.schemas import (
     EventType,
-    PipelineStage,
     TradeEvent,
 )
 
@@ -46,6 +45,10 @@ class Orchestrator:
         await restore_rules()
         await self.learn.catch_up()
         await self.bus.connect()
+        # Resolve durable pre-submission intents before consuming any new events.
+        # Recovery uses client order IDs and never blindly resubmits stale signals.
+        await self.execute.recover()
+        await self.monitor.reconcile_open_trades()
         self._running = True
         logger.info("orchestrator_started", mode=settings.trading_mode)
 
@@ -81,7 +84,7 @@ class Orchestrator:
                 await self.execute.handle(event)
             elif event.event_type == EventType.TRADE_CLOSED:
                 await self.learn.handle(event)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(
                 "route_error",
                 event_type=event.event_type.value,
@@ -93,7 +96,7 @@ class Orchestrator:
         while self._running:
             try:
                 await self.research.run_scan()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.error("scan_loop_error", error=str(e))
             await asyncio.sleep(settings.scan_interval)
 
@@ -102,7 +105,7 @@ class Orchestrator:
             try:
                 await self.monitor.run_check()
                 await self.learn.catch_up()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.error("monitor_loop_error", error=str(e))
             await asyncio.sleep(settings.monitor_interval)
 

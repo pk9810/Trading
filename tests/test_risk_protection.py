@@ -34,7 +34,7 @@ class TestRiskGateEnforcement:
             stop=0,
             target=110.0,
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -48,7 +48,7 @@ class TestRiskGateEnforcement:
             stop=100.0,
             target=110.0,
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -62,7 +62,7 @@ class TestRiskGateEnforcement:
             stop=95.0,
             target=102.0,  # R:R = 0.4
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -76,10 +76,26 @@ class TestRiskGateEnforcement:
             stop=80.0,
             target=130.0,  # R:R = 1.5, notional = 50 * 100 = $5k = 5%
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sector", [None, "", "Other", "unknown", "unavailable"])
+    async def test_missing_candidate_sector_is_rejected(self, risk_agent, sector):
+        result = await risk_agent._assess(
+            equity=100_000,
+            entry=100.0,
+            stop=80.0,
+            target=130.0,
+            positions=[],
+            sector=sector,
+            market="us_equity",
+        )
+
+        assert result.approved is False
+        assert any("concentration cannot be evaluated" in v for v in result.violations)
 
     @pytest.mark.asyncio
     async def test_max_open_positions_blocks_new_trade(self, risk_agent, monkeypatch):
@@ -94,7 +110,7 @@ class TestRiskGateEnforcement:
             stop=95.0,
             target=110.0,
             positions=positions,
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -110,7 +126,7 @@ class TestRiskGateEnforcement:
             stop=95.0,
             target=110.0,
             positions=positions,
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -127,7 +143,7 @@ class TestRiskGateEnforcement:
             stop=95.0,
             target=110.0,
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -160,7 +176,7 @@ class TestRiskGateEnforcement:
             stop=99.0,  # tight stop = large size
             target=103.0,
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         max_loss = result.position_size * abs(100.0 - 99.0)
@@ -176,7 +192,7 @@ class TestRiskGateEnforcement:
             stop=100.0,  # zero distance
             target=110.0,
             positions=positions,
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is False
@@ -191,7 +207,7 @@ class TestRiskGateEnforcement:
             stop=95.0,
             target=110.0,
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is True
@@ -205,7 +221,7 @@ class TestRiskGateEnforcement:
             stop=34.92,  # 3% stop → 1% risk wants ~$33k, must cap per name
             target=38.0,
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
             symbol="TY",
         )
@@ -222,7 +238,7 @@ class TestRiskGateEnforcement:
             stop=12.40,
             target=13.50,
             positions=positions,
-            sector=None,
+            sector="Technology",
             market="us_equity",
             symbol="AVK",
         )
@@ -238,7 +254,7 @@ class TestRiskGateEnforcement:
             stop=35.0,
             target=38.5,
             positions=positions,
-            sector=None,
+            sector="Technology",
             market="us_equity",
             symbol="TY",
         )
@@ -253,7 +269,7 @@ class TestRiskGateEnforcement:
             stop=120.0,
             target=70.0,  # R:R = 2.0, size = 1000/20 = 50, notional = $5k
             positions=[],
-            sector=None,
+            sector="Technology",
             market="us_equity",
         )
         assert result.approved is True
@@ -264,12 +280,22 @@ class TestRiskOverviewStatus:
     async def test_halts_when_daily_budget_exhausted(self, risk_agent, monkeypatch):
         monkeypatch.setattr("src.agents.risk.settings.daily_risk_limit", 0.03)
         risk_agent.daily_risk_used = 0.03
+
+        async def persisted_daily_risk():
+            return risk_agent.daily_risk_used
+
+        monkeypatch.setattr(risk_agent, "_load_daily_risk_used", persisted_daily_risk)
         overview = await risk_agent.get_risk_overview()
         assert overview["status"] == "HALTED"
 
     @pytest.mark.asyncio
     async def test_warns_near_exposure_limit(self, risk_agent, monkeypatch):
         monkeypatch.setattr("src.agents.risk.settings.max_exposure", 0.05)
+
+        async def no_reserved_risk():
+            return 0.0
+
+        monkeypatch.setattr(risk_agent, "_load_daily_risk_used", no_reserved_risk)
 
         class HighExposureRegistry:
             def all(self):

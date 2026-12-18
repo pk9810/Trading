@@ -1,20 +1,18 @@
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
-from sqlalchemy import desc, func, or_, select
-
-from src.api.pnl import ny_period_starts, summarize_pnl
+from sqlalchemy import desc, func, select
 
 from src.agents.learn import LearnAgent
 from src.agents.risk import RiskAgent
 from src.bus.events import EventBus
 from src.config import settings
+from src.logging_config import logger
 from src.markets.registry import MarketRegistry
 from src.models.db import (
     AgentMemo,
     ScanResult,
-    SystemKPI,
     TradeRecord,
     TradeSetupRecord,
     async_session,
@@ -45,7 +43,13 @@ async def shutdown():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "mode": settings.trading_mode, "timestamp": datetime.utcnow().isoformat()}
+    return {
+        "status": "ok",
+        "mode": settings.trading_mode,
+        "execution_mode": "paper" if settings.order_submission_enabled else "shadow",
+        "order_submission_enabled": settings.order_submission_enabled,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
 
 
 @app.get("/api/scan-feed")
@@ -146,32 +150,16 @@ async def pnl_summary():
     from src.models.schemas import MarketType
 
     adapter = registry.get(MarketType.US_EQUITY)
-    if isinstance(adapter, AlpacaAdapter):
-        broker = await adapter.get_pnl_snapshot()
-        if broker:
-            return broker
-
-    _, month_start = ny_period_starts()
-    async with async_session() as session:
-        rows = (
-            await session.execute(
-                select(TradeRecord).where(
-                    or_(
-                        TradeRecord.status == "open",
-                        TradeRecord.closed_at >= month_start,
-                    )
-                )
-            )
-        ).scalars().all()
-
-    quotes: dict[str, float] = {}
-    for r in rows:
-        if r.status != "open" or r.symbol in quotes:
-            continue
-        adapter = registry.get(MarketType(r.market))
-        quote = await adapter.get_quote(r.symbol)
-        quotes[r.symbol] = quote.price
-    return summarize_pnl(rows, quotes)
+    if not isinstance(adapter, AlpacaAdapter):
+        raise HTTPException(status_code=503, detail="No authoritative broker ledger is enabled")
+    try:
+        return await adapter.get_pnl_snapshot()
+    except Exception as exc:
+        logger.error("broker_pnl_unavailable", error=str(exc))
+        raise HTTPException(
+            status_code=503,
+            detail="Authoritative broker PnL is unavailable; no database estimate was substituted",
+        ) from exc
 
 
 @app.get("/api/active-trades")
@@ -288,7 +276,7 @@ async def pipeline_status():
         "monitor": "monitor",
         "learn": "learn",
     }
-    cutoff = datetime.utcnow() - timedelta(minutes=3)
+    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=3)
     counts = {s: 0 for s in ui_stages}
 
     async with async_session() as session:
@@ -324,7 +312,7 @@ async def pipeline_status():
     elif counts["analysts"] and counts["setup"] == 0:
         blocked = f"Analysts reporting; need ≥{settings.top_setup_score_threshold} to reach backtest. Best last 3m: {best:.0f}" if best else f"Analysts reporting; need ≥{settings.top_setup_score_threshold} to reach backtest."
     elif counts["setup"] and counts["risk"] == 0:
-        blocked = f"Backtest running; nothing has passed {settings.backtest_min_win_rate:.0f}% win-rate yet."
+        blocked = "Historical integrity checks are running; no setup has passed yet."
     elif open_trades:
         blocked = None
     else:
@@ -468,6 +456,7 @@ const STAGES = ['SCAN','ANALYZE','ANALYSTS','SETUP','RISK','PAPER TRADE','MONITO
 
 async function fetchJSON(url) {
   const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url} returned HTTP ${r.status}`);
   return r.json();
 }
 
@@ -477,8 +466,13 @@ function fmtPct(v) {
   return `<span class="${cls}">${arrow} ${Math.abs(v).toFixed(1)}%</span>`;
 }
 
+function finiteNumber(value) {
+  return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+}
+
 function fmtUsd(v, forceSign) {
-  const n = Number(v) || 0;
+  if (!finiteNumber(v)) return '<span>unavailable</span>';
+  const n = Number(v);
   const abs = Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
   if (forceSign) {
     const cls = n >= 0 ? 'up' : 'down';
@@ -500,21 +494,36 @@ function bullets(items) {
   return (items || []).map(p => `<li>${esc(p)}</li>`).join('');
 }
 
+function validPnlBucket(bucket) {
+  return bucket && ['profit', 'loss', 'net', 'wins', 'losses', 'trades']
+    .every(field => finiteNumber(bucket[field]));
+}
+
+function validPnlSnapshot(value) {
+  return value && validPnlBucket(value.daily) && validPnlBucket(value.monthly) &&
+    finiteNumber(value.unrealized);
+}
+
 function pnlBlock(title, bucket) {
-  const net = Number(bucket.net) || 0;
+  if (!validPnlBucket(bucket)) {
+    return `<div class="pnl-block"><h3>${title}</h3><div>unavailable</div></div>`;
+  }
   return `
     <div class="pnl-block">
       <h3>${title}</h3>
       <div class="pnl-row"><span>Profit earned</span><strong class="up">${fmtUsd(bucket.profit)}</strong></div>
       <div class="pnl-row"><span>Total loss</span><strong class="down">${fmtUsd(bucket.loss)}</strong></div>
-      <div class="pnl-row"><span>Wins / losses</span><span>${bucket.wins || 0} / ${bucket.losses || 0}</span></div>
-      <div class="pnl-row pnl-net"><span>Net</span>${fmtUsd(net, true)}</div>
+      <div class="pnl-row"><span>Wins / losses</span><span>${bucket.wins} / ${bucket.losses}</span></div>
+      <div class="pnl-row pnl-net"><span>Net</span>${fmtUsd(bucket.net, true)}</div>
     </div>`;
 }
 
 async function refresh() {
   document.getElementById('timestamp').textContent = new Date().toISOString().slice(0,19) + 'Z';
 
+  // PnL can be unavailable when the authoritative broker ledger cannot be
+  // loaded. Keep the rest of the dashboard live and never render that as zero.
+  const pnlRequest = fetchJSON('/api/pnl').catch(() => null);
   const [funnel, scans, setups, analysts, trades, risk, learning, llm, pipeline, pnl] = await Promise.all([
     fetchJSON('/api/funnel'),
     fetchJSON('/api/scan-feed'),
@@ -525,15 +534,22 @@ async function refresh() {
     fetchJSON('/api/learning'),
     fetchJSON('/api/llm-usage'),
     fetchJSON('/api/pipeline'),
-    fetchJSON('/api/pnl'),
+    pnlRequest,
   ]);
 
-  document.getElementById('mode').textContent = 'MODE: ' + pipeline.mode.toUpperCase();
-  document.getElementById('pnl-panel').innerHTML =
-    pnlBlock('Today (NY)', pnl.daily || {}) + pnlBlock('This month (NY)', pnl.monthly || {}) +
+  const shadow = pipeline.execution_mode === 'shadow';
+  document.getElementById('mode').textContent =
+    'MODE: ' + pipeline.mode.toUpperCase() + (shadow ? ' · SHADOW' : '');
+  const pnlSnapshot = validPnlSnapshot(pnl) ? pnl : null;
+  document.getElementById('pnl-panel').innerHTML = pnlSnapshot ? (
+    pnlBlock('Today (NY)', pnlSnapshot.daily) + pnlBlock('This month (NY)', pnlSnapshot.monthly) +
     `<div class="pnl-block" style="grid-column:1/-1;">
-      <div class="pnl-row"><span>Open positions (unrealized)</span>${fmtUsd(pnl.unrealized, true)}</div>
-      <div class="pnl-row"><span>Closed round-trips this month</span><span>${(pnl.monthly && pnl.monthly.trades) || 0}</span></div>
+      <div class="pnl-row"><span>Open positions (unrealized)</span>${fmtUsd(pnlSnapshot.unrealized, true)}</div>
+      <div class="pnl-row"><span>Closed round-trips this month</span><span>${pnlSnapshot.monthly.trades}</span></div>
+    </div>`
+  ) : `<div class="pnl-block" style="grid-column:1/-1;">
+      <h3>PnL unavailable</h3>
+      <div class="pnl-row"><span>The authoritative broker ledger could not be loaded or validated. No estimate or zero-value substitute is shown.</span></div>
     </div>`;
 
   const lit = new Set(pipeline.lit || [pipeline.active]);
@@ -615,14 +631,20 @@ async function refresh() {
     <div>Status: <span class="${riskCls}">${risk.status}</span></div>
   `;
 
+  const tradesAnalyzed = Number(learning.trades_analyzed);
+  const hasTradeEvidence = Number.isSafeInteger(tradesAnalyzed) && tradesAnalyzed > 0 &&
+    finiteNumber(learning.win_rate) && finiteNumber(learning.expectancy);
+  const recentTrades = Number(learning.recent_trades);
+  const hasRecentEvidence = Number.isSafeInteger(recentTrades) && recentTrades > 0 &&
+    finiteNumber(learning.recent_win_rate);
   document.getElementById('learning-panel').innerHTML = `
-    <div>Trades Analyzed: <strong>${learning.trades_analyzed}</strong></div>
-    <div>Win Rate: <strong>${learning.win_rate}%</strong></div>
-    <div>Avg Risk/Trade: <strong>${learning.avg_risk_per_trade}%</strong></div>
-    <div>Expectancy: <strong>${learning.expectancy}R</strong></div>
+    <div>Trades Analyzed: <strong>${Number.isSafeInteger(tradesAnalyzed) && tradesAnalyzed >= 0 ? tradesAnalyzed : 'unavailable'}</strong></div>
+    <div>Win Rate: <strong>${hasTradeEvidence ? `${Number(learning.win_rate).toFixed(2)}%` : 'Insufficient evidence'}</strong></div>
+    <div>Avg Risk/Trade: <strong>${finiteNumber(learning.avg_risk_per_trade) ? `${Number(learning.avg_risk_per_trade).toFixed(2)}%` : 'unavailable'}</strong></div>
+    <div>Expectancy: <strong>${hasTradeEvidence ? `${Number(learning.expectancy).toFixed(3)}R` : 'Insufficient evidence'}</strong></div>
     <div>History mode: <strong>Evidence only — Kimi decides; fixed risk gates enforce</strong></div>
-    <div>Recent history: <strong>${learning.recent_trades || 0} trades · ${learning.recent_win_rate || 0}% win rate</strong></div>
-    ${learning.train && learning.train.trades ? `<div style="margin-top:8px;font-size:12px;">Alpaca study: ${learning.train.trades} trades, WR ${learning.train.win_rate}%, EV ${learning.train.expectancy}R · historical threshold ${learning.train.min_score ?? '-'} (not applied)</div>` : ''}
+    <div>Recent history: <strong>${hasRecentEvidence ? `${recentTrades} trades · ${Number(learning.recent_win_rate).toFixed(2)}% win rate` : 'Insufficient evidence'}</strong></div>
+    ${learning.train && Number(learning.train.trades) > 0 && finiteNumber(learning.train.win_rate) && finiteNumber(learning.train.expectancy) ? `<div style="margin-top:8px;font-size:12px;">Alpaca study: ${learning.train.trades} trades, WR ${Number(learning.train.win_rate).toFixed(2)}%, EV ${Number(learning.train.expectancy).toFixed(3)}R · historical threshold ${learning.train.min_score ?? '-'} (not applied; not proof of profitability)</div>` : ''}
     ${Object.entries(learning.chart_book || {}).map(([tag, row]) => {
       const n = row.n || 0;
       if (!n) return '';

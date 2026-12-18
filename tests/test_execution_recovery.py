@@ -1,0 +1,330 @@
+from datetime import UTC, datetime
+
+import pytest
+
+from src.agents.execute import ExecuteAgent
+from src.bus.events import EventBus
+from src.markets.alpaca.adapter import AlpacaAdapter
+from src.markets.registry import MarketRegistry
+from src.models.db import AgentMemo, ExecutionIntent, TradeRecord
+from src.models.schemas import (
+    EventType,
+    MarketType,
+    OrderRequest,
+    OrderResult,
+    PipelineStage,
+    TradeDirection,
+    TradeEvent,
+)
+
+
+class _Result:
+    def __init__(self, values):
+        self.values = list(values)
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self.values[0] if self.values else None
+
+    def all(self):
+        return self.values
+
+
+class _MemoryDatabase:
+    def __init__(self):
+        self.intents = {}
+        self.trades = {}
+        self.memos = []
+
+    def session(self):
+        return _MemorySession(self)
+
+
+class _MemorySession:
+    def __init__(self, database):
+        self.database = database
+        self.pending = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        self.pending.clear()
+
+    def add(self, item):
+        self.pending.append(item)
+
+    async def commit(self):
+        for item in self.pending:
+            if isinstance(item, ExecutionIntent):
+                self.database.intents[item.trace_id] = item
+            elif isinstance(item, TradeRecord):
+                self.database.trades[item.trace_id] = item
+            elif isinstance(item, AgentMemo):
+                self.database.memos.append(item)
+        self.pending.clear()
+
+    async def execute(self, query):
+        descriptions = getattr(query, "column_descriptions", [])
+        entity = descriptions[0].get("entity") if descriptions else None
+        if entity is ExecutionIntent:
+            return _Result(self.database.intents.values())
+        if entity is TradeRecord:
+            return _Result(self.database.trades.values())
+        return _Result([])
+
+
+class _Broker:
+    _entry_result = AlpacaAdapter._entry_result
+
+    def __init__(self, entry_result=None, recovered_order=None, protection=True):
+        self.entry_result = entry_result
+        self.recovered_order = recovered_order
+        self.protection = protection
+        self.submissions = []
+        self.closed = []
+        self.stop_reconciliations = []
+        self.recovery_ids = []
+
+    async def get_positions(self):
+        return []
+
+    async def place_order(self, order):
+        self.submissions.append(order)
+        if self.entry_result is None:
+            raise AssertionError("recovery must never blindly resubmit")
+        return self.entry_result
+
+    async def close_position(self, symbol):
+        self.closed.append(symbol)
+        return OrderResult(order_id="cleanup-1", symbol=symbol, status="filled")
+
+    async def reconcile_protective_stop(self, symbol, direction, quantity, stop):
+        self.stop_reconciliations.append((symbol, direction, quantity, stop))
+        return self.protection
+
+    async def get_order_by_client_order_id(self, client_order_id):
+        self.recovery_ids.append(client_order_id)
+        return self.recovered_order
+
+    async def _cancel_and_fetch(self, _order_id, data):
+        return data
+
+
+def _event(trace_id="trace-1"):
+    return TradeEvent(
+        trace_id=trace_id,
+        event_type=EventType.COMMITTEE_GO,
+        stage=PipelineStage.EXECUTE,
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        payload={
+            "setup": {
+                "direction": "LONG",
+                "levels": {"entry": 100, "stop": 95, "target": 110},
+            },
+            "risk": {"approved": True, "position_size": 10},
+            "capital_allocation_pct": 1.0,
+        },
+    )
+
+
+def _intent(trace_id="trace-1", status="submitting"):
+    event = _event(trace_id)
+    order = OrderRequest(
+        symbol=event.symbol,
+        market=event.market,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        stop_price=95,
+        reference_price=100,
+        client_order_id=ExecuteAgent._client_order_id(trace_id),
+    )
+    return ExecutionIntent(
+        trace_id=trace_id,
+        client_order_id=order.client_order_id,
+        symbol=event.symbol,
+        market=event.market.value,
+        direction="LONG",
+        quantity=10,
+        request={
+            "event": event.model_dump(mode="json"),
+            "order": order.model_dump(mode="json"),
+            "session": "regular",
+        },
+        status=status,
+    )
+
+
+def _filled(filled_at=datetime(2026, 8, 17, 15, 0, tzinfo=UTC)):
+    return OrderResult(
+        order_id="broker-entry-1",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=filled_at,
+        client_order_id=ExecuteAgent._client_order_id("trace-1"),
+    )
+
+
+def _agent(broker, database, monkeypatch):
+    agent = ExecuteAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(agent.registry, "get", lambda _market: broker)
+    monkeypatch.setattr("src.agents.execute.async_session", database.session)
+
+    async def publish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr("src.agents.execute.publish_stage_event", publish)
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_duplicate_committee_event_submits_only_once(monkeypatch):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+
+    await agent.handle(_event())
+    await agent.handle(_event())
+
+    assert len(broker.submissions) == 1
+    assert broker.submissions[0].client_order_id == ExecuteAgent._client_order_id("trace-1")
+    assert len(database.intents) == 1
+    assert len(database.trades) == 1
+    assert database.trades["trace-1"].opened_at == datetime(2026, 8, 17, 15, 0)
+
+
+@pytest.mark.asyncio
+async def test_reduced_committee_allocation_downsizes_persistent_risk(monkeypatch):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", False)
+    event = _event("risk-reduced")
+    event.payload["risk"].update(risk_pct=0.01, risk_amount=1000)
+    event.payload["capital_allocation_pct"] = 0.4
+    resized = []
+
+    async def resize(trace_id, risk_pct, risk_amount, _session_factory):
+        resized.append((trace_id, risk_pct, risk_amount))
+        return True
+
+    monkeypatch.setattr("src.agents.execute.resize_daily_risk", resize)
+    await agent.handle(event)
+
+    assert resized == [("risk-reduced", pytest.approx(0.004), pytest.approx(400))]
+    assert database.intents["risk-reduced"].quantity == 4
+    assert database.intents["risk-reduced"].status == "shadow"
+    assert broker.submissions == []
+
+
+@pytest.mark.asyncio
+async def test_clean_broker_rejection_releases_unused_reservation(monkeypatch):
+    database = _MemoryDatabase()
+    rejected = OrderResult(order_id="rejected-entry", symbol="AAPL", status="rejected")
+    broker = _Broker(entry_result=rejected)
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    released = []
+
+    async def release(trace_id, _session_factory):
+        released.append(trace_id)
+        return True
+
+    monkeypatch.setattr("src.agents.execute.release_daily_risk", release)
+    await agent.handle(_event())
+
+    assert released == ["trace-1"]
+    assert database.intents["trace-1"].status == "rejected"
+    assert broker.closed == []
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_terminal_fill_by_client_id_without_resubmission(monkeypatch):
+    database = _MemoryDatabase()
+    database.intents["trace-1"] = _intent()
+    broker = _Broker(
+        recovered_order={
+            "id": "broker-entry-1",
+            "status": "filled",
+            "filled_avg_price": "100.25",
+            "filled_qty": "10",
+            "filled_at": "2026-08-17T15:00:00Z",
+        }
+    )
+    agent = _agent(broker, database, monkeypatch)
+
+    recovered = await agent.recover()
+
+    assert recovered == 1
+    assert broker.submissions == []
+    assert broker.recovery_ids == [ExecuteAgent._client_order_id("trace-1")]
+    assert database.trades["trace-1"].entry_price == 100.25
+    assert database.trades["trace-1"].status == "open"
+
+
+@pytest.mark.asyncio
+async def test_restart_cleans_up_malformed_terminal_fill_instead_of_rejecting(monkeypatch):
+    database = _MemoryDatabase()
+    database.intents["trace-1"] = _intent()
+    broker = _Broker(
+        recovered_order={
+            "id": "broker-entry-1",
+            "status": "filled",
+            "filled_avg_price": "not-a-number",
+            "filled_qty": "10",
+            "filled_at": "2026-08-17T15:00:00Z",
+        }
+    )
+    agent = _agent(broker, database, monkeypatch)
+
+    assert await agent.recover() == 0
+    assert broker.closed == ["AAPL"]
+    assert database.intents["trace-1"].status == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_restart_cleans_up_fill_missing_timestamp(monkeypatch):
+    database = _MemoryDatabase()
+    database.intents["trace-1"] = _intent()
+    broker = _Broker(
+        recovered_order={
+            "id": "broker-entry-1",
+            "status": "filled",
+            "filled_avg_price": "100.25",
+            "filled_qty": "10",
+            "filled_at": None,
+        }
+    )
+    agent = _agent(broker, database, monkeypatch)
+
+    recovered = await agent.recover()
+
+    assert recovered == 0
+    assert broker.submissions == []
+    assert broker.closed == ["AAPL"]
+    assert database.trades == {}
+    assert database.intents["trace-1"].status == "uncertain"
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_reconciliation_persists_reconcile_and_flattens(monkeypatch):
+    database = _MemoryDatabase()
+    database.intents["trace-1"] = _intent(status="fill_received")
+    broker = _Broker(protection=False)
+    agent = _agent(broker, database, monkeypatch)
+
+    recorded = await agent._record_fill(database.intents["trace-1"], _filled())
+
+    assert recorded is False
+    assert broker.closed == ["AAPL"]
+    trade = database.trades["trace-1"]
+    assert trade.status == "reconcile"
+    assert trade.protection == "unresolved"
+    assert trade.reconciliation_status == "protection_cleanup_filled"
+    assert database.intents["trace-1"].status == "protection_failed"

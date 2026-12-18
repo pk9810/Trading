@@ -61,3 +61,7 @@ async def test_overnight_eligibility_uses_attributes_and_halt_flag(monkeypatch):
     assert {meta.symbol for meta in eligible} == {"AAPL", "NVDA"}
     assert await manager.is_overnight_tradable("AAPL") is True
     assert await manager.is_overnight_tradable("MSFT") is False
+    sectors = {meta.symbol: meta.sector for meta in await manager.get_symbols()}
+    assert sectors["AAPL"] == "Technology"
+    assert sectors["MSFT"] == "Technology"
+    assert sectors["NVDA"] == "Technology"

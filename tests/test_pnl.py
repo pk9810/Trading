@@ -1,139 +1,79 @@
-from datetime import datetime, timezone
-from types import SimpleNamespace
+from datetime import UTC, datetime
 
-from src.api.pnl import (
-    align_net,
-    apply_unrealized,
-    coalesce_symbol_pnls,
-    dollar_pnl,
-    ny_period_starts,
-    round_trip_pnls,
-    split_profit_loss,
-    summarize_fill_pnls,
-    summarize_pnl,
-)
+from src.accounting import reconstruct
+from src.api.pnl import ny_period_starts, summarize_ledger_pnls
 
 
-def test_long_profit_and_short_loss():
-    assert dollar_pnl(100, 110, 10, "LONG") == 100.0
-    assert dollar_pnl(100, 90, 10, "SHORT") == 100.0
-    assert dollar_pnl(100, 110, 10, "SHORT") == -100.0
+def fill(activity_id, symbol, side, qty, price, timestamp):
+    return {
+        "activity_type": "FILL",
+        "id": activity_id,
+        "symbol": symbol,
+        "side": side,
+        "qty": str(qty),
+        "price": str(price),
+        "transaction_time": timestamp,
+    }
 
 
-def test_falls_back_to_pnl_pct():
-    assert dollar_pnl(50, None, 20, "LONG", pnl_pct=2.0) == 20.0
+def test_period_boundaries_use_new_york_calendar():
+    now = datetime(2026, 8, 17, 15, 0, tzinfo=UTC)
 
-
-def test_split_profit_loss():
-    out = split_profit_loss([120.0, -40.0, 10.0, 0.0])
-    assert out["profit"] == 130.0
-    assert out["loss"] == 40.0
-    assert out["net"] == 90.0
-    assert out["wins"] == 2
-    assert out["losses"] == 1
-
-
-def test_summarize_daily_and_monthly():
-    now = datetime(2026, 8, 17, 15, 0, tzinfo=timezone.utc)
     day_start, month_start = ny_period_starts(now)
-    assert month_start < day_start
 
-    trades = [
-        SimpleNamespace(
-            symbol="WIN",
-            direction="LONG",
-            entry_price=10.0,
-            quantity=5.0,
-            status="closed",
-            exit_price=12.0,
-            pnl_pct=20.0,
-            closed_at=datetime(2026, 8, 17, 14, 0),
-        ),
-        SimpleNamespace(
-            symbol="LOSS",
-            direction="LONG",
-            entry_price=20.0,
-            quantity=2.0,
-            status="closed",
-            exit_price=15.0,
-            pnl_pct=-25.0,
-            closed_at=datetime(2026, 8, 3, 12, 0),
-        ),
-        SimpleNamespace(
-            symbol="OPEN",
-            direction="LONG",
-            entry_price=30.0,
-            quantity=3.0,
-            status="open",
-            exit_price=None,
-            pnl_pct=None,
-            closed_at=None,
-        ),
+    assert day_start == datetime(2026, 8, 17, 4, 0)
+    assert month_start == datetime(2026, 8, 1, 4, 0)
+
+
+def test_daily_and_monthly_pnl_uses_actual_exits_and_dated_fees():
+    rows = [
+        fill("ty-entry", "TY", "buy", 104, "36.25", "2026-08-17T15:15:00Z"),
+        fill("ty-exit", "TY", "sell", 104, "35.92", "2026-08-17T15:16:00Z"),
+        fill("tg-entry", "TG", "buy", 100, "8.06", "2026-08-17T15:40:00Z"),
+        fill("tg-exit", "TG", "sell", 100, "7.99", "2026-08-17T15:50:00Z"),
+        fill("old-entry", "OLD", "buy", 2, 20, "2026-08-03T14:00:00Z"),
+        fill("old-exit", "OLD", "sell", 2, 15, "2026-08-03T15:00:00Z"),
     ]
-    result = summarize_pnl(trades, quotes={"OPEN": 32.0}, now=now)
-    assert result["daily"]["profit"] == 10.0 + 6.0  # closed win today + open
-    assert result["daily"]["loss"] == 0.0
-    assert result["monthly"]["profit"] == 16.0
-    assert result["monthly"]["loss"] == 10.0  # Aug 3 loser
-    assert result["unrealized"] == 6.0
-
-
-def test_round_trip_matches_alpaca_ty_loss():
-    fills = [
-        {"symbol": "TY", "side": "buy", "qty": 104, "price": 36.25, "time": datetime(2026, 8, 17, 15, 15)},
-        {"symbol": "TY", "side": "sell", "qty": 104, "price": 35.92, "time": datetime(2026, 8, 17, 15, 16)},
+    fees = [
+        {
+            "activity_type": "FEE",
+            "id": "daily-fee",
+            "net_amount": "-0.10",
+            "transaction_time": "2026-08-17T15:51:00Z",
+        }
     ]
-    trips = round_trip_pnls(fills)
-    assert round(sum(t[1] for t in trips), 2) == -34.32
-    now = datetime(2026, 8, 17, 16, 0, tzinfo=timezone.utc)
+    ledger = reconstruct(rows, fees)
+    now = datetime(2026, 8, 17, 16, 0, tzinfo=UTC)
     day_start, month_start = ny_period_starts(now)
-    out = summarize_fill_pnls(trips, day_start, month_start)
-    assert out["daily"]["profit"] == 0
-    assert out["daily"]["loss"] == 34.32
-    assert out["daily"]["net"] == -34.32
+
+    result = summarize_ledger_pnls(ledger, day_start, month_start, unrealized=-27.09)
+
+    assert result["daily"]["gross_realized"] == -41.32
+    assert result["daily"]["fees"] == 0.10
+    assert result["daily"]["net"] == -41.42
+    assert result["daily"]["losses"] == 2
+    assert result["monthly"]["gross_realized"] == -51.32
+    assert result["monthly"]["net"] == -51.42
+    assert result["monthly"]["losses"] == 3
+    # Open-position marks remain explicit and never change realized buckets.
+    assert result["unrealized"] == -27.09
+    assert result["accounting"] == "actual_exit_fills_and_dated_fees"
 
 
-def test_align_net_uses_broker_daily_change():
-    aligned = align_net(
-        {"profit": 0, "loss": 0, "net": 0, "wins": 0, "losses": 0, "trades": 0},
-        -34.32,
+def test_broker_equity_change_is_not_used_to_align_trade_pnl():
+    ledger = reconstruct(
+        [
+            fill("entry", "ABC", "buy", 1, 100, "2026-08-17T15:00:00Z"),
+            fill("exit", "ABC", "sell", 1, 101, "2026-08-17T15:01:00Z"),
+        ]
     )
-    assert aligned["net"] == -34.32
-    assert aligned["loss"] == 34.32
-    assert aligned["profit"] == 0
-    assert aligned["losses"] == 1
+    day_start, month_start = ny_period_starts(
+        datetime(2026, 8, 17, 16, 0, tzinfo=UTC)
+    )
 
+    result = summarize_ledger_pnls(ledger, day_start, month_start, unrealized=250)
 
-def test_coalesce_keeps_separate_round_trips():
-    ts1 = datetime(2026, 8, 17, 15, 16)
-    ts2 = datetime(2026, 8, 17, 15, 50)
-    trips = [(ts1, -34.32, "TY"), (ts2, -12.10, "TY"), (ts2, -1.02, "TY")]
-    out = coalesce_symbol_pnls(trips)
-    assert len(out) == 2
-    by_minute = {t[0].minute: t[1] for t in out}
-    assert by_minute[16] == -34.32
-    assert by_minute[50] == -13.12
-
-
-def test_monthly_includes_unrealized_so_nets_match_on_same_day():
-    fills = [
-        {"symbol": "TY", "side": "buy", "qty": 104, "price": 36.25, "time": datetime(2026, 8, 17, 15, 15)},
-        {"symbol": "TY", "side": "sell", "qty": 104, "price": 35.92, "time": datetime(2026, 8, 17, 15, 16)},
-        {"symbol": "TG", "side": "buy", "qty": 100, "price": 8.06, "time": datetime(2026, 8, 17, 15, 40)},
-        {"symbol": "TG", "side": "sell", "qty": 100, "price": 7.99, "time": datetime(2026, 8, 17, 15, 50)},
-    ]
-    trips = round_trip_pnls(fills)
-    now = datetime(2026, 8, 17, 16, 0, tzinfo=timezone.utc)
-    day_start, month_start = ny_period_starts(now)
-    out = summarize_fill_pnls(trips, day_start, month_start, unrealized=-27.09)
-    assert out["daily"]["net"] == out["monthly"]["net"]
-    assert out["daily"]["losses"] == 2
-    assert out["unrealized"] == -27.09
-    assert out["monthly"]["net"] == round(-34.32 + -7.0 + -27.09, 2)
-
-
-def test_apply_unrealized_adds_open_loss():
-    out = apply_unrealized({"profit": 0, "loss": 279.07, "net": -279.07, "wins": 0, "losses": 4, "trades": 4}, -27.09)
-    assert out["loss"] == 306.16
-    assert out["net"] == -306.16
-    assert out["losses"] == 4
+    assert result["daily"]["net"] == 1.0
+    assert result["monthly"]["net"] == 1.0
+    assert result["unrealized"] == 250.0
+    assert "broker_daily_change" not in result

@@ -1,6 +1,7 @@
 import json
 import math
 
+from src.agents.risk import release_daily_risk
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
@@ -55,6 +56,9 @@ class InvestmentCommittee:
                 memo=decision.thesis,
             )
         else:
+            # Risk is reserved before deliberation to serialize the daily budget.
+            # A decision not to enter must not consume that budget for the day.
+            await release_daily_risk(event.trace_id, async_session)
             await publish_stage_event(
                 self.bus,
                 trace_id=event.trace_id,
@@ -110,7 +114,7 @@ class InvestmentCommittee:
 
         try:
             decision = await self._llm_deliberate(event, setup, risk, memos)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("kimi_committee_failed", symbol=event.symbol, error=str(exc)[:500])
             decision = None
         if decision is None:
@@ -260,6 +264,6 @@ Use 1-6 concise strings per case. Set allocation to 0 for NO_GO or DEFER. Never 
             if len(decision.bull_case) > 8 or len(decision.bear_case) > 8:
                 raise ValueError("Too many committee case points")
             return decision
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("kimi_committee_validation_failed", error=str(exc)[:500])
             return None

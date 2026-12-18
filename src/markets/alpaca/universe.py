@@ -1,21 +1,22 @@
 """US equity universe — liquid common stocks only."""
 
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
 from src.config import settings
 from src.logging_config import logger
+from src.markets.errors import MarketDataUnavailable
 from src.models.schemas import MarketType, SymbolMeta
 
 MAJOR_EXCHANGES = {"NYSE", "NASDAQ", "ARCA", "AMEX", "BATS"}
 JUNK_NAME = ("warrant", "right", "unit", "preferred", "note", "bond", "depositary")
-FUND_NAME_RE = re.compile(r"\b(etf|etn|closed-end|closed end|index fund)\b", re.I)
+FUND_NAME_RE = re.compile(r"\b(etf|etn|closed-end|closed end|index fund)\b", re.IGNORECASE)
 COMMON_SYMBOL_RE = re.compile(r"^[A-Z]{1,4}(\.[A-Z])?$")
 
-# Expanded fallback when Alpaca assets API unavailable (~120 liquid names)
-FALLBACK_UNIVERSE: list[tuple[str, str]] = [
+# Display/scan priority only; these symbols are never injected when broker data fails.
+LIQUID_PRIORITY_UNIVERSE: list[tuple[str, str]] = [
     ("AAPL", "Technology"), ("MSFT", "Technology"), ("NVDA", "Technology"), ("GOOGL", "Technology"),
     ("GOOG", "Technology"), ("META", "Technology"), ("AMZN", "Consumer"), ("TSLA", "Automotive"),
     ("BRK.B", "Financial"), ("UNH", "Healthcare"), ("JNJ", "Healthcare"), ("V", "Financial"),
@@ -51,6 +52,11 @@ FALLBACK_UNIVERSE: list[tuple[str, str]] = [
     ("ENPH", "Technology"), ("FSLR", "Technology"), ("SEDG", "Technology"), ("RUN", "Technology"),
 ]
 
+# Hand-maintained supplementary metadata for the display-priority names. This is
+# not a broker fallback: all other names require explicit name evidence or stay
+# unknown, which makes the risk concentration gate fail closed.
+_PRIORITY_SECTORS = dict(LIQUID_PRIORITY_UNIVERSE)
+
 SECTOR_KEYWORDS = {
     "Technology": ("tech", "software", "semiconductor", "computer", "internet", "cloud"),
     "Healthcare": ("health", "pharma", "biotech", "medical", "drug"),
@@ -61,12 +67,13 @@ SECTOR_KEYWORDS = {
 }
 
 
-def _guess_sector(name: str) -> str:
+def _guess_sector(name: str) -> str | None:
+    """Classify only explicit name evidence; an unknown sector stays unknown."""
     lower = name.lower()
     for sector, keywords in SECTOR_KEYWORDS.items():
         if any(k in lower for k in keywords):
             return sector
-    return "Other"
+    return None
 
 
 def _is_liquid_common(asset: dict) -> bool:
@@ -82,9 +89,7 @@ def _is_liquid_common(asset: dict) -> bool:
     name = (asset.get("name") or "").lower()
     if any(token in name for token in JUNK_NAME):
         return False
-    if FUND_NAME_RE.search(name):
-        return False
-    return True
+    return not FUND_NAME_RE.search(name)
 
 
 def apply_scan_limit(symbols: list, limit: int) -> list:
@@ -129,12 +134,12 @@ class UniverseManager:
     def _is_stale(self) -> bool:
         if not self._fetched_at:
             return True
-        return datetime.utcnow() - self._fetched_at > timedelta(hours=24)
+        return datetime.now(UTC).replace(tzinfo=None) - self._fetched_at > timedelta(hours=24)
 
     def _overnight_stale(self) -> bool:
         if not self._overnight_fetched_at:
             return True
-        return datetime.utcnow() - self._overnight_fetched_at > timedelta(minutes=10)
+        return datetime.now(UTC).replace(tzinfo=None) - self._overnight_fetched_at > timedelta(minutes=10)
 
     async def is_overnight_tradable(self, symbol: str) -> bool:
         if not self._symbols or self._is_stale() or self._overnight_stale():
@@ -150,59 +155,47 @@ class UniverseManager:
                 f"{self._base_url}/v2/assets",
                 params={"status": "active", "asset_class": "us_equity"},
             )
-            if resp.status_code == 200:
-                assets = resp.json()
-                by_symbol: dict[str, SymbolMeta] = {}
-                for a in assets:
-                    if not _is_liquid_common(a):
-                        continue
-                    sym = a["symbol"].upper()
-                    attributes = set(a.get("attributes") or [])
-                    overnight_tradable = (
-                        a.get("overnight_tradable") is True or "overnight_tradable" in attributes
-                    )
-                    overnight_halted = (
-                        a.get("overnight_halted") is True or "overnight_halted" in attributes
-                    )
-                    by_symbol[sym] = SymbolMeta(
-                        symbol=sym,
-                        market=MarketType.US_EQUITY,
-                        sector=_guess_sector(a.get("name", "")),
-                        overnight_tradable=overnight_tradable,
-                        overnight_halted=overnight_halted,
-                    )
-                if by_symbol:
-                    priority = {sym: i for i, (sym, _) in enumerate(FALLBACK_UNIVERSE)}
-                    for sym, sector in FALLBACK_UNIVERSE:
-                        if sym not in by_symbol:
-                            by_symbol[sym] = SymbolMeta(
-                                symbol=sym,
-                                market=MarketType.US_EQUITY,
-                                sector=sector,
-                            )
-                    self._symbols = sorted(
-                        by_symbol.values(),
-                        key=lambda s: (priority.get(s.symbol, 10_000), len(s.symbol), s.symbol),
-                    )
-                    self._fetched_at = datetime.utcnow()
-                    self._overnight_fetched_at = self._fetched_at
-                    logger.info(
-                        "universe_loaded",
-                        count=len(self._symbols),
-                        source="alpaca",
-                        liquid_first=len(priority),
-                        overnight_tradable=sum(
-                            meta.overnight_tradable and not meta.overnight_halted
-                            for meta in self._symbols
-                        ),
-                    )
-                    return
-        except Exception as e:
-            logger.warning("universe_fetch_failed", error=str(e))
-
-        self._symbols = [
-            SymbolMeta(symbol=s, market=MarketType.US_EQUITY, sector=sector)
-            for s, sector in FALLBACK_UNIVERSE
-        ]
-        self._fetched_at = datetime.utcnow()
-        logger.info("universe_loaded", count=len(self._symbols), source="fallback")
+        except Exception as exc:
+            raise MarketDataUnavailable(f"Universe request failed: {exc}") from exc
+        if resp.status_code != 200:
+            raise MarketDataUnavailable(f"Universe returned HTTP {resp.status_code}")
+        assets = resp.json() or []
+        if not isinstance(assets, list):
+            raise MarketDataUnavailable("Universe response is not a list")
+        by_symbol: dict[str, SymbolMeta] = {}
+        for asset in assets:
+            if not _is_liquid_common(asset):
+                continue
+            symbol = asset["symbol"].upper()
+            attributes = set(asset.get("attributes") or [])
+            overnight_tradable = (
+                asset.get("overnight_tradable") is True or "overnight_tradable" in attributes
+            )
+            overnight_halted = (
+                asset.get("overnight_halted") is True or "overnight_halted" in attributes
+            )
+            by_symbol[symbol] = SymbolMeta(
+                symbol=symbol,
+                market=MarketType.US_EQUITY,
+                sector=_PRIORITY_SECTORS.get(symbol) or _guess_sector(asset.get("name", "")),
+                overnight_tradable=overnight_tradable,
+                overnight_halted=overnight_halted,
+            )
+        if not by_symbol:
+            raise MarketDataUnavailable("Universe contains no eligible broker assets")
+        priority = {sym: i for i, (sym, _) in enumerate(LIQUID_PRIORITY_UNIVERSE)}
+        self._symbols = sorted(
+            by_symbol.values(),
+            key=lambda item: (priority.get(item.symbol, 10_000), len(item.symbol), item.symbol),
+        )
+        self._fetched_at = datetime.now(UTC).replace(tzinfo=None)
+        self._overnight_fetched_at = self._fetched_at
+        logger.info(
+            "universe_loaded",
+            count=len(self._symbols),
+            source="alpaca",
+            liquid_first=len(priority),
+            overnight_tradable=sum(
+                meta.overnight_tradable and not meta.overnight_halted for meta in self._symbols
+            ),
+        )

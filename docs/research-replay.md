@@ -1,0 +1,205 @@
+# Offline research replay
+
+`src/research/` is an isolated, deterministic US-equity event replay. It is not
+connected to the application runtime. It has no network client, broker adapter,
+order endpoint, database access, or live `ExecuteAgent`/`AlpacaAdapter` import.
+Calling `replay()` only reads immutable local records and returns immutable
+results; it never submits an order.
+
+The package does **not** include a market dataset or performance claim. Small
+price fixtures in `tests/test_research_replay.py` test execution mechanics only
+and are not research evidence. Experiments require authentic local data with
+explicit non-synthetic source metadata. A checksum establishes integrity, not
+the truth or completeness of a source.
+
+## Local data and manifests
+
+The immutable record types are:
+
+- `Quote`: timestamped bid, ask, bid size, and ask size;
+- `Bar`: start/end timestamps, OHLCV, and timeframe (a bar is visible only at
+  its end);
+- `TradingSession`: regular open/close and `known_at`;
+- `CorporateAction`: point-in-time `SPLIT` or `CASH_DIVIDEND` records;
+- `UniverseRecord`: effective membership intervals and `known_at`.
+
+All timestamps must be timezone-aware. Prices and quantities are `Decimal`.
+Duplicate quotes, bars, or sessions are rejected. Quotes, bars, sessions, and
+universe records are required; corporate actions may be an explicitly
+checksummed empty collection. Quote/bar symbols must have session and universe
+records.
+
+`load_market_data()` accepts a JSON manifest whose record files are local JSON
+or CSV. Every listed file is hashed before parsing. Paths cannot leave the
+manifest directory or use HTTP(S).
+
+```json
+{
+  "dataset_id": "us-equities-2024-v1",
+  "created_at": "2025-01-02T00:00:00+00:00",
+  "synthetic": false,
+  "files": {
+    "quotes": {"path": "quotes.csv", "sha256": "<64 hex chars>", "record_count": 123},
+    "bars": {"path": "bars.json", "sha256": "<64 hex chars>", "record_count": 20},
+    "sessions": {"path": "sessions.json", "sha256": "<64 hex chars>", "record_count": 2},
+    "corporate_actions": {"path": "actions.json", "sha256": "<64 hex chars>", "record_count": 0},
+    "universe": {"path": "universe.json", "sha256": "<64 hex chars>", "record_count": 2}
+  }
+}
+```
+
+After file verification, the loader also creates a canonical record checksum.
+`in_memory_manifest()` provides the same canonical integrity checks for local
+record tuples. Any manifest or record declaring `synthetic: true` is rejected.
+Missing manifest collections, malformed records, checksum changes, and missing
+required collections fail loudly. A merely absent later executable quote does
+not invent a fill: the intent remains open or expires and the result records an
+issue.
+
+## Event and execution semantics
+
+Events are ordered deterministically by timestamp, then corporate action,
+completed bar, quote, and session close. `ReplayConfig` requires explicit
+`start`, `end`, and `as_of` timestamps; `end > as_of` is rejected and records
+after the cutoff cannot execute.
+
+1. A strategy sees only bars with `end <= event timestamp`.
+2. Ordinary entry and exit intents fill on a quote strictly later than the
+   signal, and at/after the intent's `not_before`. A signal bar's close and a
+   quote at the signal timestamp are never entry fills.
+3. Buys execute from the quoted ask; sells execute from the quoted bid. Optional
+   adverse slippage is `ask * (1 + bps/10000)` for buys and
+   `bid * (1 - bps/10000)` for sells. Every fill retains the original quote bid
+   and ask for audit.
+4. Fill size is capped by quoted ask/bid size. A buy is additionally capped by
+   available cash after its per-fill fee. Unfilled quantity carries to later
+   eligible quotes. Entry remainders expire at the signal session close; stop
+   remainders can carry into the next regular session. Fees apply to every
+   actual partial fill.
+5. The portfolio is long-only and cannot leverage. Entries outside the
+   point-in-time universe do not execute. There is no same-bar forced liquidation
+   or fabricated end-of-test price.
+6. For a long stop, the current quote's **bid** triggers the exit. The exit then
+   fills at the next executable quote's bid (less configured slippage), never at
+   the stop price or trigger price. This preserves overnight and intraday gap
+   losses.
+7. Only regular-session quotes are executable. Longs are marked at bid. The
+   `mark_price()` utility defines the symmetric short mark at ask, although the
+   baseline engine deliberately rejects short execution.
+
+Splits adjust open quantity and per-share levels; cash dividends accrue to the
+open round trip and cash. Closed-trade net PnL includes entry/exit fees and
+dividends. Daily equity uses same-session closing bids, not stale marks. Missing
+position marks or required close quotes produce `invalid_data`, not a fabricated
+equity value.
+
+### Scheduled regular-close exits
+
+A strategy can request `exit_at_session_close` when it enters. This is a
+pre-scheduled market-on-close-style intention, not a decision made after seeing
+the closing price. At the known session close the engine uses the last eligible
+regular quote at/before 16:00 ET and sells at its bid. If there is no eligible
+quote after entry, or quoted bid size cannot complete the exit, the residual is
+not filled and the result is marked `invalid_data`. A stop exit supersedes this
+scheduled close and follows the normal next-quote rule.
+
+## Frozen strategies
+
+### A. Completed-bar technical core
+
+`TechnicalCoreStrategy` accepts two fixed callables:
+
+- `entry(current_completed_bar, completed_history) -> EntryDecision | None`;
+- optionally, a pure monitor-compatible `decide_exit(**kwargs)`.
+
+The entry callback receives no quotes and no incomplete/future bars. Stop and
+target levels are fixed in `EntryDecision`; actual fills validate their ordering
+against the execution price. The exit callback receives the current bid, actual
+volume-weighted entry, running peak bid, actual open time, and current timestamp.
+
+The application's actual `src.agents.monitor.decide_exit` is pure, but its module
+is **not** safely importable here because module import also imports the live
+Alpaca adapter. Consequently this package does not import it. A caller that has
+a safely isolated reference to that pure function can inject it without changing
+replay code. With no exit callable, the adapter implements only a long stop.
+There is no parameter search.
+
+### B. SPY first/last-half-hour momentum
+
+`SPYIntradayMomentumStrategy` is a frozen long-only implementation of the
+published first/last-half-hour intraday-momentum family (see Gao, Han, Li, and
+Zhou, *Market Intraday Momentum*, 2018), using the exact signal variant required
+for this replay:
+
+- require an exact completed daily bar for the previous regular session and a
+  completed 09:30-10:00 ET 30-minute bar;
+- compute the return from previous regular close to the 10:00 bar close;
+- if and only if that return is positive, create a one-share-long intent;
+- enter at the first executable SPY ask at/after **15:30:01 ET**, never the
+  10:00 signal close or a 15:30:00 quote;
+- schedule the regular-close exit at entry and use the last eligible bid at or
+  before 16:00 ET.
+
+Negative and zero signals do not become shorts. Quantity controls sizing only;
+there is no optimized lookback, threshold, entry offset, or parameter sweep.
+
+## Results and benchmarks
+
+`ReplayResult` includes every fill, closed round trip, daily equity point, open
+position, issue, data error, benchmark, and dataset/strategy identifiers.
+
+Summary fields are:
+
+- CAGR only when at least 365 elapsed days and positive equity make it meaningful;
+- annualized Sharpe from daily returns (`sqrt(252)`), otherwise `None`;
+- profit factor from net closed-trade PnL, `None` when there are no losses;
+- maximum drawdown from complete daily equity observations;
+- closed-trade count and total fees.
+
+The default minimum sample is 30 closed trades and 252 complete daily
+observations. Small samples return `status: "insufficient_sample"` with reasons;
+there is no automatic pass flag. Missing marks/required exits return
+`invalid_data`. `"ok"` means only that minimum data/sample checks were met, not
+that a strategy is profitable or deployable.
+
+`benchmark="CASH"` reports unchanged initial cash. `benchmark="SPY"` models an
+offline buy-and-hold allocation using actual SPY asks, quoted capacity, costs,
+cash residual, and daily bids. Missing SPY marks make the benchmark sample
+insufficient. `benchmark="NONE"` disables benchmarks.
+
+## Walk-forward and lineage
+
+`generate_walk_forward_folds()` creates rolling half-open windows:
+
+- 12 months train;
+- a configurable calendar-day purge gap (default one day);
+- 3 months validation;
+- a configurable calendar-day embargo gap (default one day);
+- 3 months test;
+- roll forward by 3 months and repeat within the development interval.
+
+Each fold is chronological and carries its purge/embargo values. The separately
+sealed terminal holdout can never appear in any generated fold. `seal_holdout()`
+binds holdout dates, seal time, and the data-manifest fingerprint into immutable
+metadata. This is a tamper-evident research convention, not an access-control
+boundary.
+
+`create_experiment_lineage()` records deterministic experiment ID, optional
+parent ID, strategy name/version, explicit creation time, code revision, data
+manifest fingerprint, frozen config digest, fold digest, and holdout seal. No
+wall-clock defaults or random IDs are used.
+
+## Focused verification
+
+Run only the isolated tests:
+
+```bash
+python -m pytest tests/test_research_replay.py -q
+```
+
+The tests cover completed-bar visibility, future-cutoff rejection, next-quote
+entries, bid/ask and adverse slippage, gap stops, partial remainders and costs,
+missing quotes, universe membership, corporate actions, immutable checksums,
+JSON/CSV tampering, SPY timing and signal rules, benchmarks, insufficient-sample
+status, summary statistics, fold purge/embargo and sealed holdouts, and static
+absence of live order/network imports.

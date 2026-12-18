@@ -1,0 +1,580 @@
+"""Offline event-driven portfolio replay with quote-only execution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+from .data import MarketData
+from .metrics import BenchmarkResult, Summary, summarize, summarize_benchmark
+from .models import (
+    Bar,
+    ClosedTrade,
+    CorporateAction,
+    DailyEquity,
+    Direction,
+    EntrySignal,
+    Fill,
+    FillSide,
+    LookaheadError,
+    MissingDataError,
+    PositionView,
+    Quote,
+    ReplayConfig,
+    ResearchDataError,
+    mark_price,
+)
+from .strategies import ReplayStrategy, StrategyContext
+
+
+@dataclass(slots=True)
+class _Position:
+    symbol: str
+    direction: Direction
+    quantity: Decimal
+    entry_quantity: Decimal
+    entry_notional: Decimal
+    entry_fees: Decimal
+    opened_at: datetime
+    stop: Decimal | None
+    target: Decimal | None
+    peak_price: Decimal
+    exit_at_session_close: bool
+    exit_notional: Decimal = Decimal(0)
+    exit_fees: Decimal = Decimal(0)
+    dividends: Decimal = Decimal(0)
+    exit_reason: str = ""
+
+    @property
+    def entry_price(self) -> Decimal:
+        return self.entry_notional / self.entry_quantity
+
+    def view(self) -> PositionView:
+        return PositionView(
+            symbol=self.symbol,
+            direction=self.direction,
+            quantity=self.quantity,
+            entry_price=self.entry_price,
+            stop=self.stop,
+            target=self.target,
+            opened_at=self.opened_at,
+            peak_price=self.peak_price,
+        )
+
+
+@dataclass(slots=True)
+class _Pending:
+    order_id: str
+    symbol: str
+    side: FillSide
+    remaining: Decimal
+    signal_at: datetime
+    not_before: datetime
+    expires_at: datetime | None
+    reason: str
+    stop: Decimal | None = None
+    target: Decimal | None = None
+    exit_at_session_close: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayResult:
+    dataset_id: str
+    strategy_name: str
+    strategy_version: str
+    config: ReplayConfig
+    fills: tuple[Fill, ...]
+    closed_trades: tuple[ClosedTrade, ...]
+    daily_equity: tuple[DailyEquity, ...]
+    open_positions: tuple[PositionView, ...]
+    benchmarks: tuple[BenchmarkResult, ...]
+    summary: Summary
+    issues: tuple[str, ...]
+    data_errors: tuple[str, ...]
+
+
+class _Replay:
+    def __init__(self, data: MarketData, strategy: ReplayStrategy, config: ReplayConfig) -> None:
+        self.data = data
+        self.strategy = strategy
+        self.config = config
+        self.cash = config.initial_cash
+        self.positions: dict[str, _Position] = {}
+        self.pending: dict[str, _Pending] = {}
+        self.fills: list[Fill] = []
+        self.trades: list[ClosedTrade] = []
+        self.daily: list[DailyEquity] = []
+        self.last_quotes: dict[tuple[str, date], Quote] = {}
+        self.issues: list[str] = []
+        self.data_errors: list[str] = []
+        self.clock = config.start
+        self._fill_sequence = 0
+        self._order_sequence = 0
+        self._trade_sequence = 0
+
+    def _id(self, prefix: str, sequence: int) -> str:
+        return f"{prefix}{sequence:06d}"
+
+    def _execution_price(self, side: FillSide, quote: Quote) -> Decimal:
+        slip = self.config.slippage_bps / Decimal(10000)
+        if side is FillSide.BUY:
+            return quote.ask * (Decimal(1) + slip)
+        return quote.bid * (Decimal(1) - slip)
+
+    def _new_fill(
+        self,
+        pending: _Pending,
+        quote: Quote,
+        quantity: Decimal,
+        price: Decimal,
+    ) -> Fill:
+        if quote.timestamp > self.config.as_of or quote.timestamp > self.config.end:
+            raise LookaheadError("future-dated execution is forbidden")
+        if quote.timestamp <= pending.signal_at:
+            raise LookaheadError("a fill must occur after its signal timestamp")
+        self._fill_sequence += 1
+        fill = Fill(
+            fill_id=self._id("F", self._fill_sequence),
+            symbol=pending.symbol,
+            side=pending.side,
+            quantity=quantity,
+            price=price,
+            fee=self.config.fee_per_fill,
+            timestamp=quote.timestamp,
+            signal_at=pending.signal_at,
+            quote_bid=quote.bid,
+            quote_ask=quote.ask,
+            reason=pending.reason,
+        )
+        self.fills.append(fill)
+        return fill
+
+    def _close_trade_if_done(self, position: _Position, timestamp: datetime) -> None:
+        if position.quantity != 0:
+            return
+        if position.exit_notional <= 0 or position.entry_quantity <= 0:
+            raise ResearchDataError("cannot close a trade without actual entry and exit fills")
+        self._trade_sequence += 1
+        gross = position.exit_notional - position.entry_notional
+        fees = position.entry_fees + position.exit_fees
+        net = gross - fees + position.dividends
+        self.trades.append(
+            ClosedTrade(
+                trade_id=self._id("T", self._trade_sequence),
+                symbol=position.symbol,
+                direction=position.direction,
+                quantity=position.entry_quantity,
+                entry_price=position.entry_price,
+                exit_price=position.exit_notional / position.entry_quantity,
+                opened_at=position.opened_at,
+                closed_at=timestamp,
+                gross_pnl=gross,
+                fees=fees,
+                dividends=position.dividends,
+                net_pnl=net,
+                exit_reason=position.exit_reason,
+            )
+        )
+        del self.positions[position.symbol]
+
+    def _execute_pending(
+        self,
+        pending: _Pending,
+        quote: Quote,
+        *,
+        scheduled_close: bool = False,
+    ) -> None:
+        if quote.symbol != pending.symbol:
+            return
+        if not scheduled_close and (
+            quote.timestamp <= pending.signal_at or quote.timestamp < pending.not_before
+        ):
+            return
+        if pending.expires_at is not None and quote.timestamp > pending.expires_at:
+            return
+        if pending.side is FillSide.BUY and not self.data.is_universe_member(
+            pending.symbol, quote.timestamp
+        ):
+            self.issues.append(
+                f"{pending.order_id}: inactive universe membership at {quote.timestamp}"
+            )
+            return
+
+        price = self._execution_price(pending.side, quote)
+        fee = self.config.fee_per_fill
+        if pending.side is FillSide.BUY:
+            if pending.stop is not None and pending.stop >= price:
+                raise ResearchDataError("long stop must be below every actual entry fill")
+            if pending.target is not None and pending.target <= price:
+                raise ResearchDataError("long target must be above every actual entry fill")
+            cash_capacity = (self.cash - fee) / price if self.cash > fee else Decimal(0)
+            quantity = min(pending.remaining, quote.ask_size, cash_capacity)
+        else:
+            position = self.positions.get(pending.symbol)
+            if position is None:
+                self.pending.pop(pending.order_id, None)
+                return
+            quantity = min(pending.remaining, position.quantity, quote.bid_size)
+        if quantity <= 0 or price <= 0:
+            return
+
+        self._new_fill(pending, quote, quantity, price)
+        if pending.side is FillSide.BUY:
+            self.cash -= quantity * price + fee
+            position = self.positions.get(pending.symbol)
+            if position is None:
+                position = _Position(
+                    symbol=pending.symbol,
+                    direction=Direction.LONG,
+                    quantity=Decimal(0),
+                    entry_quantity=Decimal(0),
+                    entry_notional=Decimal(0),
+                    entry_fees=Decimal(0),
+                    opened_at=quote.timestamp,
+                    stop=pending.stop,
+                    target=pending.target,
+                    peak_price=quote.bid,
+                    exit_at_session_close=pending.exit_at_session_close,
+                )
+                self.positions[pending.symbol] = position
+            position.quantity += quantity
+            position.entry_quantity += quantity
+            position.entry_notional += quantity * price
+            position.entry_fees += fee
+            position.peak_price = max(position.peak_price, quote.bid)
+        else:
+            position = self.positions[pending.symbol]
+            self.cash += quantity * price - fee
+            position.quantity -= quantity
+            position.exit_notional += quantity * price
+            position.exit_fees += fee
+            position.exit_reason = pending.reason
+            self._close_trade_if_done(position, quote.timestamp)
+
+        pending.remaining -= quantity
+        if pending.remaining == 0:
+            self.pending.pop(pending.order_id, None)
+
+    def _entry(self, signal: EntrySignal) -> None:
+        if signal.signal_at != self.clock:
+            raise LookaheadError("entry signals must be created at the current event timestamp")
+        if signal.direction is not Direction.LONG:
+            raise ResearchDataError("the baseline portfolio is long-only")
+        if signal.symbol in self.positions or any(
+            order.symbol == signal.symbol for order in self.pending.values()
+        ):
+            self.issues.append(f"ignored duplicate entry for {signal.symbol} at {self.clock}")
+            return
+        session = self.data.session_for(signal.symbol, self.clock)
+        if session is None:
+            raise MissingDataError(f"no regular session for entry signal {signal.symbol}")
+        if signal.expires_at > session.close_at:
+            raise ResearchDataError("entry intents cannot remain valid beyond their signal session")
+        if not self.data.is_universe_member(signal.symbol, self.clock):
+            self.issues.append(f"ignored {signal.symbol}: outside point-in-time universe")
+            return
+        self._order_sequence += 1
+        order_id = self._id("E", self._order_sequence)
+        self.pending[order_id] = _Pending(
+            order_id=order_id,
+            symbol=signal.symbol,
+            side=FillSide.BUY,
+            remaining=signal.quantity,
+            signal_at=signal.signal_at,
+            not_before=signal.not_before,
+            expires_at=signal.expires_at,
+            reason=signal.reason,
+            stop=signal.stop,
+            target=signal.target,
+            exit_at_session_close=signal.exit_at_session_close,
+        )
+
+    def _exit(self, signal: Any) -> None:
+        if signal.signal_at != self.clock or signal.symbol not in self.positions:
+            raise LookaheadError("exit signal timestamp or symbol is invalid")
+        if any(
+            order.symbol == signal.symbol and order.side is FillSide.SELL
+            for order in self.pending.values()
+        ):
+            return
+        for order_id, order in list(self.pending.items()):
+            if order.symbol == signal.symbol and order.side is FillSide.BUY:
+                del self.pending[order_id]
+                self.issues.append(f"cancelled remaining entry {order_id} after exit signal")
+        position = self.positions[signal.symbol]
+        position.exit_at_session_close = False
+        self._order_sequence += 1
+        order_id = self._id("X", self._order_sequence)
+        self.pending[order_id] = _Pending(
+            order_id=order_id,
+            symbol=signal.symbol,
+            side=FillSide.SELL,
+            remaining=position.quantity,
+            signal_at=signal.signal_at,
+            not_before=signal.signal_at,
+            expires_at=signal.expires_at,
+            reason=signal.reason,
+        )
+
+    def _on_bar(self, bar: Bar) -> None:
+        session = self.data.session_for(bar.symbol, bar.end)
+        if session is None:
+            return
+        context = StrategyContext(self.data, self.clock)
+        signal = self.strategy.on_bar(bar, context)
+        if signal is not None:
+            self._entry(signal)
+
+    def _on_quote(self, quote: Quote) -> None:
+        session = self.data.session_for(quote.symbol, quote.timestamp)
+        if session is None:
+            return
+        self.last_quotes[(quote.symbol, session.session_date)] = quote
+        for order in sorted(self.pending.values(), key=lambda item: item.order_id):
+            if order.symbol == quote.symbol:
+                self._execute_pending(order, quote)
+        position = self.positions.get(quote.symbol)
+        if position is None:
+            return
+        position.peak_price = max(position.peak_price, quote.bid)
+        has_exit = any(
+            order.symbol == quote.symbol and order.side is FillSide.SELL
+            for order in self.pending.values()
+        )
+        if has_exit:
+            return
+        context = StrategyContext(self.data, self.clock)
+        signal = self.strategy.on_quote(quote, position.view(), context)
+        if signal is not None:
+            self._exit(signal)
+
+    def _corporate_action(self, action: CorporateAction) -> None:
+        position = self.positions.get(action.symbol)
+        if position is None or action.known_at > action.effective_at:
+            return
+        if action.kind == "CASH_DIVIDEND":
+            amount = position.quantity * action.value
+            self.cash += amount
+            position.dividends += amount
+            return
+        position.quantity *= action.value
+        position.entry_quantity *= action.value
+        if position.stop is not None:
+            position.stop /= action.value
+        if position.target is not None:
+            position.target /= action.value
+        position.peak_price /= action.value
+        for order in self.pending.values():
+            if order.symbol == action.symbol and order.side is FillSide.SELL:
+                order.remaining *= action.value
+
+    def _regular_close(self, session_date: date, close_at: datetime) -> None:
+        for symbol, position in sorted(self.positions.items()):
+            session = self.data.session_on(symbol, session_date)
+            if (
+                not position.exit_at_session_close
+                or session is None
+                or session.close_at != close_at
+                or session.known_at > self.clock
+            ):
+                continue
+            quote = self.last_quotes.get((symbol, session_date))
+            if quote is None or quote.timestamp <= position.opened_at:
+                self.data_errors.append(
+                    f"{symbol} {session_date}: no eligible post-entry bid/ask for scheduled regular-close exit"
+                )
+                continue
+            self._order_sequence += 1
+            order_id = self._id("C", self._order_sequence)
+            pending = _Pending(
+                order_id=order_id,
+                symbol=symbol,
+                side=FillSide.SELL,
+                remaining=position.quantity,
+                signal_at=position.opened_at,
+                not_before=position.opened_at,
+                expires_at=close_at,
+                reason="regular_session_close",
+            )
+            self._execute_pending(pending, quote, scheduled_close=True)
+            if pending.remaining > 0:
+                self.data_errors.append(
+                    f"{symbol} {session_date}: insufficient quoted bid size for regular-close exit"
+                )
+
+        for order_id, order in list(self.pending.items()):
+            if (
+                order.side is FillSide.BUY
+                and order.expires_at is not None
+                and order.expires_at <= close_at
+            ):
+                self.issues.append(f"expired unfilled entry {order_id} without a fabricated fill")
+                del self.pending[order_id]
+
+        marked: list[str] = []
+        missing: list[str] = []
+        equity = self.cash
+        for symbol, position in sorted(self.positions.items()):
+            quote = self.last_quotes.get((symbol, session_date))
+            if quote is None:
+                missing.append(symbol)
+                continue
+            marked.append(symbol)
+            equity += position.quantity * mark_price(position.direction, quote)
+        if missing:
+            self.data_errors.append(
+                f"{session_date}: missing same-session marks for {', '.join(missing)}"
+            )
+        self.daily.append(
+            DailyEquity(
+                session_date=session_date,
+                timestamp=close_at,
+                cash=self.cash,
+                equity=None if missing else equity,
+                marked_symbols=tuple(marked),
+                missing_symbols=tuple(missing),
+            )
+        )
+
+    def run(self) -> ReplayResult:
+        cutoff = min(self.config.end, self.config.as_of)
+        events: list[tuple[datetime, int, int, str, Any]] = []
+        sequence = 0
+
+        def add(timestamp: datetime, priority: int, kind: str, payload: Any) -> None:
+            nonlocal sequence
+            if self.config.start <= timestamp <= cutoff:
+                events.append((timestamp, priority, sequence, kind, payload))
+                sequence += 1
+
+        for action in self.data.corporate_actions:
+            add(action.effective_at, 0, "action", action)
+        for bar in self.data.bars:
+            add(bar.end, 1, "bar", bar)
+        for quote in self.data.quotes:
+            add(quote.timestamp, 2, "quote", quote)
+        closes = {
+            (session.session_date, session.close_at)
+            for session in self.data.sessions
+            if self.config.start <= session.close_at <= cutoff
+        }
+        for session_date, close_at in sorted(closes):
+            add(close_at, 3, "close", (session_date, close_at))
+
+        for timestamp, _, _, kind, payload in sorted(events, key=lambda item: item[:4]):
+            self.clock = timestamp
+            if kind == "action":
+                self._corporate_action(payload)
+            elif kind == "bar":
+                self._on_bar(payload)
+            elif kind == "quote":
+                self._on_quote(payload)
+            else:
+                self._regular_close(*payload)
+
+        data_errors = tuple(self.data_errors)
+        daily = tuple(self.daily)
+        summary = summarize(
+            self.config,
+            daily,
+            tuple(self.trades),
+            data_errors,
+            fills=tuple(self.fills),
+        )
+        benchmarks = _build_benchmarks(self.data, self.config, daily)
+        return ReplayResult(
+            dataset_id=self.data.manifest.dataset_id,
+            strategy_name=self.strategy.name,
+            strategy_version=self.strategy.version,
+            config=self.config,
+            fills=tuple(self.fills),
+            closed_trades=tuple(self.trades),
+            daily_equity=daily,
+            open_positions=tuple(
+                self.positions[symbol].view() for symbol in sorted(self.positions)
+            ),
+            benchmarks=benchmarks,
+            summary=summary,
+            issues=tuple(self.issues),
+            data_errors=data_errors,
+        )
+
+
+def _build_benchmarks(
+    data: MarketData,
+    config: ReplayConfig,
+    strategy_daily: tuple[DailyEquity, ...],
+) -> tuple[BenchmarkResult, ...]:
+    if config.benchmark == "NONE":
+        return ()
+    if config.benchmark == "CASH":
+        daily = tuple(
+            DailyEquity(
+                session_date=point.session_date,
+                timestamp=point.timestamp,
+                cash=config.initial_cash,
+                equity=config.initial_cash,
+                marked_symbols=(),
+                missing_symbols=(),
+            )
+            for point in strategy_daily
+        )
+        return (summarize_benchmark("CASH", daily, config.initial_cash),)
+
+    cash = config.initial_cash
+    shares = Decimal(0)
+    fee = config.fee_per_fill
+    slip = config.slippage_bps / Decimal(10000)
+    daily_points = []
+    for point in strategy_daily:
+        session = data.session_on("SPY", point.session_date)
+        quotes = (
+            [
+                quote
+                for quote in data.quotes
+                if quote.symbol == "SPY"
+                and session is not None
+                and session.open_at <= quote.timestamp <= session.close_at
+            ]
+            if session is not None
+            else []
+        )
+        if shares == 0:
+            for quote in quotes:
+                price = quote.ask * (Decimal(1) + slip)
+                capacity = (cash - fee) / price if cash > fee else Decimal(0)
+                quantity = min(capacity, quote.ask_size)
+                if quantity > 0:
+                    cash -= quantity * price + fee
+                    shares = quantity
+                    break
+        last_quote = quotes[-1] if quotes else None
+        if shares > 0 and last_quote is None:
+            equity = None
+            missing = ("SPY",)
+            marked = ()
+        else:
+            equity = cash + (shares * last_quote.bid if last_quote is not None else Decimal(0))
+            missing = ()
+            marked = ("SPY",) if last_quote is not None else ()
+        daily_points.append(
+            DailyEquity(
+                session_date=point.session_date,
+                timestamp=point.timestamp,
+                cash=cash,
+                equity=equity,
+                marked_symbols=marked,
+                missing_symbols=missing,
+            )
+        )
+    return (summarize_benchmark("SPY", tuple(daily_points), config.initial_cash),)
+
+
+def replay(data: MarketData, strategy: ReplayStrategy, config: ReplayConfig) -> ReplayResult:
+    """Run a deterministic replay; this function has no live side effects."""
+    return _Replay(data, strategy, config).run()
+
+
+__all__ = ["ReplayResult", "replay"]

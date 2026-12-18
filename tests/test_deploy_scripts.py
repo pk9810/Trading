@@ -4,6 +4,17 @@ import subprocess
 from pathlib import Path
 
 
+def test_deployer_explicitly_preserves_shadow_paper_mode():
+    script = (
+        Path(__file__).resolve().parents[1] / "deploy" / "deploy.sh"
+    ).read_text()
+
+    assert "TRADING_MODE=paper" in script
+    assert "ALPACA_PAPER=true" in script
+    assert "ORDER_SUBMISSION_ENABLED=false" in script
+    assert "ORDER_SUBMISSION_ENABLED=true" not in script
+
+
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():
     script = (
         Path(__file__).resolve().parents[1] / "deploy" / "backup-postgres.sh"

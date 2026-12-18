@@ -1,4 +1,5 @@
 import json
+from datetime import UTC
 
 import pytest
 
@@ -35,6 +36,7 @@ def filled(order_id="order-1", qty=10, price=100.01, status="filled"):
         "status": status,
         "filled_qty": str(qty),
         "filled_avg_price": str(price),
+        "filled_at": "2026-08-17T15:00:00Z",
     }
 
 
@@ -376,10 +378,10 @@ async def test_filled_close_with_short_quantity_is_not_reported_as_closed(monkey
 
 @pytest.mark.asyncio
 async def test_extended_order_rejects_stale_quote(monkeypatch):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     adapter = AlpacaAdapter()
-    stale = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    stale = (datetime.now(UTC) - timedelta(minutes=30)).isoformat()
 
     async def get(_url, **kwargs):
         return FakeResponse(

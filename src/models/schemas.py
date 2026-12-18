@@ -58,7 +58,10 @@ class Quote(BaseModel):
     symbol: str
     price: float
     volume: float | None = None
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime | None = None
+    bid: float | None = None
+    ask: float | None = None
+    feed: str | None = None
 
 
 class Bar(BaseModel):
@@ -79,6 +82,7 @@ class OrderRequest(BaseModel):
     limit_price: float | None = None
     stop_price: float | None = None
     reference_price: float | None = None
+    client_order_id: str | None = None
 
 
 class OrderResult(BaseModel):
@@ -87,6 +91,8 @@ class OrderResult(BaseModel):
     status: str
     filled_price: float | None = None
     filled_qty: float | None = None
+    filled_at: datetime | None = None
+    client_order_id: str | None = None
 
 
 class Position(BaseModel):
@@ -96,8 +102,10 @@ class Position(BaseModel):
     quantity: float
     entry_price: float
     current_price: float
-    stop_loss: float
-    target_price: float
+    # Alpaca's position endpoint does not report this application's exit levels.
+    stop_loss: float | None = None
+    target_price: float | None = None
+    sector: str | None = None
     unrealized_pnl_pct: float = 0.0
 
 
@@ -140,11 +148,13 @@ class TradeSetup(BaseModel):
 
 class BacktestResult(BaseModel):
     passed: bool
-    win_rate: float
-    expectancy: float
-    max_drawdown: float
+    # This production gate checks data integrity only. Performance fields stay
+    # unavailable rather than masquerading as measured zeroes; use offline replay.
+    win_rate: float | None = None
+    expectancy: float | None = None
+    max_drawdown: float | None = None
     sample_size: int
-    avg_r: float
+    avg_r: float | None = None
     memo: str = ""
 
 

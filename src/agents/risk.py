@@ -1,13 +1,80 @@
+import math
 from collections import defaultdict
+from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text, update
 
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
+from src.markets.alpaca.sessions import NY_TZ
 from src.markets.registry import MarketRegistry
-from src.models.db import AgentMemo, TradeRecord, async_session
+from src.models.db import AgentMemo, RiskReservation, async_session
 from src.models.schemas import EventType, PipelineStage, RiskAssessment, TradeEvent
+
+_UNKNOWN_SECTORS = {"other", "unknown", "unavailable"}
+
+
+def _sector_key(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or cleaned.casefold() in _UNKNOWN_SECTORS:
+        return None
+    return cleaned.casefold()
+
+
+async def release_daily_risk(trace_id: str, session_factory) -> bool:
+    """Release an unused reservation; filled/ambiguous executions never call this."""
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                update(RiskReservation)
+                .where(
+                    RiskReservation.trace_id == trace_id,
+                    RiskReservation.status == "reserved",
+                )
+                .values(status="released")
+            )
+            await session.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001
+        # Failure leaves the reservation consuming risk, which is conservative.
+        logger.error("daily_risk_release_failed", trace_id=trace_id, error=str(exc))
+        return False
+
+
+async def resize_daily_risk(
+    trace_id: str,
+    risk_pct: float,
+    risk_amount: float,
+    session_factory,
+) -> bool:
+    """Atomically reduce a reservation to the committee's quantized allocation."""
+    if (
+        not math.isfinite(risk_pct)
+        or not math.isfinite(risk_amount)
+        or risk_pct <= 0
+        or risk_amount < 0
+    ):
+        return False
+    try:
+        async with session_factory() as session:
+            result = await session.execute(
+                update(RiskReservation)
+                .where(
+                    RiskReservation.trace_id == trace_id,
+                    RiskReservation.status == "reserved",
+                    RiskReservation.risk_pct + 1e-12 >= risk_pct,
+                    RiskReservation.risk_amount + 1e-9 >= risk_amount,
+                )
+                .values(risk_pct=risk_pct, risk_amount=risk_amount)
+            )
+            await session.commit()
+        return result.rowcount == 1
+    except Exception as exc:  # noqa: BLE001
+        logger.error("daily_risk_resize_failed", trace_id=trace_id, error=str(exc))
+        return False
 
 
 class RiskAgent:
@@ -30,8 +97,23 @@ class RiskAgent:
         sector = setup.get("sector")
 
         adapter = self.registry.get(event.market)
-        equity = await adapter.get_equity()
-        positions = await adapter.get_positions()
+        try:
+            equity = await adapter.get_equity()
+            positions = await adapter.get_positions()
+            self.daily_risk_used = await self._load_daily_risk_used()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("risk_state_unavailable", symbol=event.symbol, error=str(exc))
+            await publish_stage_event(
+                self.bus,
+                trace_id=event.trace_id,
+                event_type=EventType.RISK_REJECTED,
+                stage=PipelineStage.RISK.value,
+                symbol=event.symbol,
+                market=event.market.value,
+                payload={"violations": ["Authoritative broker/risk state unavailable"]},
+                memo="Risk Engine: REJECTED. Authoritative broker/risk state unavailable.",
+            )
+            return
 
         assessment = await self._assess(
             equity=equity,
@@ -43,6 +125,14 @@ class RiskAgent:
             market=event.market.value,
             symbol=event.symbol,
         )
+        if assessment.approved:
+            reserved = await self._reserve_daily_risk(event, assessment)
+            if not reserved:
+                assessment.approved = False
+                assessment.violations.append("Daily risk reservation could not be committed")
+                assessment.memo = (
+                    "Risk Engine: REJECTED. Daily risk reservation could not be committed."
+                )
 
         async with async_session() as session:
             memo = AgentMemo(
@@ -93,6 +183,71 @@ class RiskAgent:
             violations=assessment.violations,
         )
 
+    @staticmethod
+    def _trade_date(now: datetime | None = None) -> str:
+        stamp = now or datetime.now(UTC)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=UTC)
+        return stamp.astimezone(NY_TZ).date().isoformat()
+
+    async def _load_daily_risk_used(self) -> float:
+        async with async_session() as session:
+            value = await session.scalar(
+                select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
+                    RiskReservation.trade_date == self._trade_date(),
+                    RiskReservation.status == "reserved",
+                )
+            )
+            return float(value or 0.0)
+
+    async def _reserve_daily_risk(self, event: TradeEvent, assessment: RiskAssessment) -> bool:
+        try:
+            async with async_session() as session, session.begin():
+                if session.bind and session.bind.dialect.name == "postgresql":
+                    # Serializes reservations across processes without exposing
+                    # the database or relying on an in-memory worker singleton.
+                    await session.execute(text("SELECT pg_advisory_xact_lock(741852963)"))
+                existing = await session.scalar(
+                    select(RiskReservation).where(RiskReservation.trace_id == event.trace_id)
+                )
+                if existing:
+                    self.daily_risk_used = float(
+                        await session.scalar(
+                            select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
+                                RiskReservation.trade_date == self._trade_date(),
+                                RiskReservation.status == "reserved",
+                            )
+                        )
+                        or 0.0
+                    )
+                    return existing.status == "reserved"
+                used = float(
+                    await session.scalar(
+                        select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
+                            RiskReservation.trade_date == self._trade_date(),
+                            RiskReservation.status == "reserved",
+                        )
+                    )
+                    or 0.0
+                )
+                if used + assessment.risk_pct > settings.daily_risk_limit + 1e-12:
+                    self.daily_risk_used = used
+                    return False
+                session.add(
+                    RiskReservation(
+                        trace_id=event.trace_id,
+                        symbol=event.symbol,
+                        trade_date=self._trade_date(),
+                        risk_pct=assessment.risk_pct,
+                        risk_amount=assessment.risk_amount,
+                    )
+                )
+                self.daily_risk_used = used + assessment.risk_pct
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error("daily_risk_reservation_failed", symbol=event.symbol, error=str(exc))
+            return False
+
     async def _assess(
         self,
         equity: float,
@@ -105,6 +260,18 @@ class RiskAgent:
         symbol: str = "",
     ) -> RiskAssessment:
         violations: list[str] = []
+        numeric = (equity, entry, stop, target)
+        if (
+            any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in numeric)
+            or not all(math.isfinite(float(value)) for value in numeric)
+            or equity <= 0
+            or entry <= 0
+        ):
+            violations.append("Equity and price levels must be positive and finite")
+            equity = equity if isinstance(equity, (int, float)) and math.isfinite(equity) else 0.0
+            entry = entry if isinstance(entry, (int, float)) and math.isfinite(entry) else 0.0
+            stop = stop if isinstance(stop, (int, float)) and math.isfinite(stop) else 0.0
+            target = target if isinstance(target, (int, float)) and math.isfinite(target) else 0.0
         risk_distance = abs(entry - stop)
         reward_distance = abs(target - entry)
         rr = reward_distance / risk_distance if risk_distance > 0 else 0
@@ -119,16 +286,18 @@ class RiskAgent:
 
         risk_amount = equity * settings.risk_per_trade
         position_size = risk_amount / risk_distance if risk_distance > 0 else 0
-        risk_pct = settings.risk_per_trade
 
         exposure_value = sum(p.quantity * p.current_price for p in positions)
         remaining_book = max(0.0, equity * settings.max_exposure - exposure_value)
         per_name_cap = max(0.0, equity * settings.max_position_exposure)
         cap_notional = min(remaining_book, per_name_cap)
-        if entry > 0 and position_size * entry > cap_notional:
-            position_size = cap_notional / entry
-            risk_amount = position_size * risk_distance
-            risk_pct = risk_amount / equity if equity else 0
+        if entry > 0:
+            position_size = min(position_size, cap_notional / entry)
+        # Alpaca protective/extended orders are whole-share only in this release.
+        # Quantize before approval and never round a sub-one-share intent up.
+        position_size = float(max(0, math.floor(position_size + 1e-9)))
+        risk_amount = position_size * risk_distance
+        risk_pct = risk_amount / equity if equity > 0 else 0.0
 
         new_exposure = position_size * entry
         total_exposure_pct = (exposure_value + new_exposure) / equity if equity > 0 else 0
@@ -154,10 +323,23 @@ class RiskAgent:
                 f"Daily risk budget exhausted ({self.daily_risk_used:.2%} + {risk_pct:.2%})"
             )
 
+        candidate_sector = _sector_key(sector)
+        if candidate_sector is None:
+            violations.append("Candidate sector unavailable; concentration cannot be evaluated")
+
         sector_counts: dict[str, int] = defaultdict(int)
+        unknown_sectors: list[str] = []
         for p in positions:
-            sector_counts[getattr(p, "sector", "unknown")] += 1
-        if sector and sector_counts.get(sector, 0) >= settings.max_sector_positions:
+            position_sector = _sector_key(getattr(p, "sector", None))
+            if position_sector:
+                sector_counts[position_sector] += 1
+            else:
+                unknown_sectors.append(getattr(p, "symbol", "unknown"))
+        if unknown_sectors:
+            violations.append(
+                "Sector unavailable for open positions: " + ", ".join(sorted(unknown_sectors))
+            )
+        if candidate_sector and sector_counts.get(candidate_sector, 0) >= settings.max_sector_positions:
             violations.append(f"Max sector positions ({settings.max_sector_positions}) in {sector}")
 
         approved = len(violations) == 0
@@ -179,6 +361,7 @@ class RiskAgent:
         )
 
     async def get_risk_overview(self) -> dict:
+        self.daily_risk_used = await self._load_daily_risk_used()
         total_equity = 0.0
         total_exposure = 0.0
         open_count = 0

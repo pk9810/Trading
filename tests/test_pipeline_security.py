@@ -129,23 +129,31 @@ class TestConfigSafetyDefaults:
 
 
 class TestBacktestGate:
-    def test_failing_backtest_metrics(self):
-        from src.agents.backtest import BacktestAgent
+    def test_non_chronological_history_fails_without_performance_estimates(self):
+        from datetime import UTC, datetime
 
-        agent = BacktestAgent(None, None)
-        from datetime import datetime, timezone
+        from src.agents.backtest import BacktestAgent
         from src.models.schemas import Bar
 
-        flat_bars = [
+        agent = BacktestAgent(None, None)
+        duplicate_timestamps = [
             Bar(
-                timestamp=datetime.now(timezone.utc),
-                open=100, high=100.1, low=99.9, close=100, volume=1_000_000,
+                timestamp=datetime(2026, 8, 17, 15, 0, tzinfo=UTC),
+                open=100,
+                high=100.1,
+                low=99.9,
+                close=100,
+                volume=1_000_000,
             )
             for _ in range(100)
         ]
-        result = agent._run_backtest(flat_bars, 100, 95, 110, "LONG")
-        if result.sample_size >= 15:
-            assert result.passed is False or result.expectancy <= 0 or result.win_rate < 30
+
+        result = agent._run_backtest(duplicate_timestamps, 100, 95, 110, "LONG")
+
+        assert result.passed is False
+        assert result.expectancy is None
+        assert result.win_rate is None
+        assert "non-chronological" in result.memo
 
 
 class _NoDbSession:

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Float, Integer, String, Text, Boolean
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -53,13 +53,66 @@ class TradeRecord(Base):
     entry_price: Mapped[float] = mapped_column(Float)
     stop_loss: Mapped[float] = mapped_column(Float)
     target_price: Mapped[float] = mapped_column(Float)
+    # Quantity is the remaining broker quantity. Initial quantity is immutable.
     quantity: Mapped[float] = mapped_column(Float)
+    initial_quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="open")
     exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     r_multiple: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realized_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fees: Mapped[float | None] = mapped_column(Float, nullable=True)
+    broker_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    last_fill_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sector: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    protection: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    reconciliation_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    close_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    peak_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    strategy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    config_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ExecutionIntent(Base):
+    """Durable pre-submission record used for idempotency and crash recovery."""
+
+    __tablename__ = "execution_intents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trace_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    client_order_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    broker_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    market: Mapped[str] = mapped_column(String(32))
+    direction: Mapped[str] = mapped_column(String(8))
+    quantity: Mapped[float] = mapped_column(Float)
+    request: Mapped[dict] = mapped_column(JSON, default=dict)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="approved", index=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
+class RiskReservation(Base):
+    """Persistent daily risk consumption; approvals are not reset by a restart."""
+
+    __tablename__ = "risk_reservations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trace_id: Mapped[str] = mapped_column(String(36), unique=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    trade_date: Mapped[str] = mapped_column(String(10), index=True)
+    risk_pct: Mapped[float] = mapped_column(Float)
+    risk_amount: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(16), default="reserved")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class ScanResult(Base):
@@ -136,9 +189,41 @@ engine = create_async_engine(settings.database_url, echo=False)
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
+# Additive-only upgrades for existing paper databases. Destructive schema changes
+# require a separately reviewed backup/restore migration; create_all alone cannot
+# add these columns to an existing table.
+_TRADE_ADDITIONS = {
+    "initial_quantity": "FLOAT",
+    "realized_pnl": "FLOAT",
+    "fees": "FLOAT",
+    "broker_order_id": "VARCHAR(64)",
+    "client_order_id": "VARCHAR(64)",
+    "last_fill_id": "VARCHAR(64)",
+    "sector": "VARCHAR(64)",
+    "protection": "VARCHAR(24)",
+    "reconciliation_status": "VARCHAR(32)",
+    "close_reason": "VARCHAR(32)",
+    "peak_price": "FLOAT",
+    "strategy_version": "VARCHAR(64)",
+    "config_fingerprint": "VARCHAR(64)",
+}
+
+
+def _migrate_columns(sync_conn) -> None:
+    inspector = inspect(sync_conn)
+    if "trades" not in inspector.get_table_names():
+        return
+    existing = {column["name"] for column in inspector.get_columns("trades")}
+    for name, sql_type in _TRADE_ADDITIONS.items():
+        if name in existing:
+            continue
+        sync_conn.execute(text(f"ALTER TABLE trades ADD COLUMN {name} {sql_type}"))
+
+
 async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_migrate_columns)
 
 
 async def get_session() -> AsyncSession:

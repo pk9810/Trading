@@ -1,11 +1,12 @@
 import asyncio
+import math
 
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
 from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, async_session
-from src.models.schemas import BacktestResult, EventType, PipelineStage, TradeDirection, TradeEvent
+from src.models.schemas import BacktestResult, EventType, PipelineStage, TradeEvent
 
 
 class BacktestAgent:
@@ -40,7 +41,7 @@ class BacktestAgent:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=120),
                 timeout=20,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning("backtest_bars_timeout", symbol=event.symbol, error=str(e))
             bars = []
 
@@ -88,74 +89,38 @@ class BacktestAgent:
     def _run_backtest(
         self, bars: list, entry: float, stop: float, target: float, direction: str
     ) -> BacktestResult:
+        """Validate history only; this is deliberately not an expectancy test."""
+        invalid_reason = None
         if len(bars) < 30:
-            return BacktestResult(
-                passed=False,
-                win_rate=0,
-                expectancy=0,
-                max_drawdown=0,
-                sample_size=0,
-                avg_r=0,
-                memo="Insufficient historical data for backtest",
-            )
+            invalid_reason = "Insufficient real historical bars"
+        else:
+            previous = None
+            for bar in bars:
+                values = (bar.open, bar.high, bar.low, bar.close, bar.volume)
+                if (
+                    not all(math.isfinite(float(value)) for value in values)
+                    or min(bar.open, bar.high, bar.low, bar.close) <= 0
+                    or bar.volume < 0
+                    or bar.high < max(bar.open, bar.close)
+                    or bar.low > min(bar.open, bar.close)
+                    or bar.high < bar.low
+                    or bar.timestamp.tzinfo is None
+                    or bar.timestamp.utcoffset() is None
+                    or (previous is not None and bar.timestamp <= previous)
+                ):
+                    invalid_reason = "Malformed or non-chronological historical bars"
+                    break
+                previous = bar.timestamp
 
-        trades = []
-        if not entry or entry <= 0:
-            entry = bars[-1].close
-        stop_pct = abs(entry - stop) / entry if stop else 0.02
-        target_pct = abs(target - entry) / entry if target else 0.03
-        r_ratio = target_pct / stop_pct if stop_pct else 0
-
-        for i in range(20, len(bars) - 5):
-            price = bars[i].close
-            future = bars[i + 5].close
-            risk = price * stop_pct
-            if risk <= 0:
-                continue
-            if direction == TradeDirection.LONG.value:
-                pnl = (future - price) / risk
-            else:
-                pnl = (price - future) / risk
-            trades.append(max(min(pnl, r_ratio if r_ratio else 3.0), -1.0))
-
-        if not trades:
-            return BacktestResult(
-                passed=False,
-                win_rate=0,
-                expectancy=0,
-                max_drawdown=0,
-                sample_size=0,
-                avg_r=0,
-                memo="No trades generated in backtest window",
-            )
-
-        wins = [t for t in trades if t > 0]
-        win_rate = len(wins) / len(trades) * 100
-        avg_r = sum(trades) / len(trades)
-        expectancy = avg_r
-
-        cumulative = 0
-        peak = 0
-        max_dd = 0
-        for t in trades:
-            cumulative += t
-            peak = max(peak, cumulative)
-            max_dd = max(max_dd, peak - cumulative)
-
-        passed = expectancy > 0 and win_rate >= settings.backtest_min_win_rate and len(trades) >= 15
-
+        passed = invalid_reason is None
         memo = (
-            f"Backtest: {len(trades)} trades, win_rate={win_rate:.1f}%, "
-            f"expectancy={expectancy:.2f}R, max_dd={max_dd:.2f}R. "
-            f"{'PASSED' if passed else 'FAILED'}"
+            "Historical data integrity PASSED. No win rate or expectancy is inferred; "
+            "use the immutable offline event-driven replay for performance evidence."
+            if passed
+            else f"Historical data integrity FAILED: {invalid_reason}"
         )
-
         return BacktestResult(
             passed=passed,
-            win_rate=round(win_rate, 2),
-            expectancy=round(expectancy, 2),
-            max_drawdown=round(max_dd, 2),
-            sample_size=len(trades),
-            avg_r=round(avg_r, 2),
+            sample_size=len(bars),
             memo=memo,
         )

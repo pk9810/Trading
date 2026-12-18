@@ -1,8 +1,8 @@
 """Monitor agent protection — stops and targets must trigger exits."""
 
-import pytest
-
 from datetime import datetime
+
+import pytest
 
 from src.agents.monitor import evaluate_exit, should_software_exit
 from src.models.schemas import TradeDirection
@@ -28,7 +28,7 @@ class TestStopLossProtection:
         assert r > 0
 
     def test_short_stop_hit_when_price_rises(self):
-        hit_stop, hit_target, pnl, r = evaluate_exit(
+        hit_stop, hit_target, pnl, _r = evaluate_exit(
             entry=100, stop=105, target=90, current=106, direction=TradeDirection.SHORT.value
         )
         assert hit_stop is True
@@ -36,7 +36,7 @@ class TestStopLossProtection:
         assert pnl < 0
 
     def test_short_target_hit_when_price_falls(self):
-        hit_stop, hit_target, pnl, r = evaluate_exit(
+        hit_stop, hit_target, pnl, _r = evaluate_exit(
             entry=100, stop=105, target=90, current=89, direction=TradeDirection.SHORT.value
         )
         assert hit_stop is False
@@ -51,7 +51,7 @@ class TestStopLossProtection:
         assert hit_target is False
 
     def test_stop_takes_priority_at_exact_stop_price(self):
-        hit_stop, hit_target, _, _ = evaluate_exit(
+        hit_stop, _hit_target, _, _ = evaluate_exit(
             entry=100, stop=95, target=110, current=95, direction=TradeDirection.LONG.value
         )
         assert hit_stop is True
@@ -81,7 +81,7 @@ class TestStopLossProtection:
         assert should_software_exit(opened, now, hit_stop=True, hit_target=False, min_hold_seconds=600) is True
 
     def test_target_below_entry_is_not_a_hit_on_long(self):
-        hit_stop, hit_target, pnl, _ = evaluate_exit(
+        _hit_stop, hit_target, pnl, _ = evaluate_exit(
             entry=36.25, stop=35.90, target=36.19, current=36.22, direction=TradeDirection.LONG.value
         )
         assert hit_target is False
@@ -176,3 +176,29 @@ class TestActiveProfitBooking:
 
         opened, now = _now(20)
         assert decide_exit("LONG", 100, 97, 104.5, 99.8, 100.2, opened, now, 600) is None
+
+    def test_missing_opened_at_does_not_invent_target_hold_time(self):
+        from src.agents.monitor import decide_exit
+
+        now = datetime(2026, 8, 17, 15, 20)
+        assert should_software_exit(None, now, False, True, 600, pnl_pct=1.0) is False
+        assert decide_exit("LONG", 100, 97, 104.5, 103.2, 103.2, None, now, 600) is None
+
+
+class TestExecutableQuotes:
+    def test_exit_uses_bid_for_long_and_ask_for_short(self):
+        from src.agents.monitor import executable_quote_price
+        from src.models.schemas import Quote
+
+        quote = Quote(symbol="AAPL", price=100.05, bid=100, ask=100.10)
+        assert executable_quote_price(quote, "LONG") == 100
+        assert executable_quote_price(quote, "SHORT") == 100.10
+
+    @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+    def test_missing_executable_side_fails_closed(self, direction):
+        from src.agents.monitor import executable_quote_price
+        from src.models.schemas import Quote
+
+        quote = Quote(symbol="AAPL", price=100.05)
+        with pytest.raises(ValueError, match="unavailable"):
+            executable_quote_price(quote, direction)

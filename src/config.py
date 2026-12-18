@@ -17,6 +17,11 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/ai_trader"
     redis_url: str = "redis://localhost:6379/0"
     trading_mode: str = "paper"
+    # Shadow mode is the safe default. Enabling submissions requires a separate,
+    # reviewed deployment change after replay and broker-parity validation.
+    order_submission_enabled: bool = False
+    strategy_version: str = "integrity-v1"
+    quote_max_age_seconds: int = Field(default=900, gt=0, le=900)
     risk_per_trade: float = 0.01
     daily_risk_limit: float = 0.03
     max_exposure: float = 0.05
@@ -29,7 +34,6 @@ class Settings(BaseSettings):
     max_sector_positions: int = 2
     flag_score_threshold: int = 60
     top_setup_score_threshold: int = 70
-    backtest_min_win_rate: float = 45.0
     max_concurrent_setups: int = 12
     scan_interval: int = 60
     monitor_interval: int = 60

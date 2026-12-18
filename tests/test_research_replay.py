@@ -1,0 +1,733 @@
+import ast
+import csv
+import hashlib
+import json
+from dataclasses import FrozenInstanceError, replace
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from src.research.data import (
+    MarketData,
+    in_memory_manifest,
+    load_market_data,
+    with_source_checksum,
+)
+from src.research.engine import replay
+from src.research.metrics import summarize
+from src.research.models import (
+    Bar,
+    ChecksumError,
+    ClosedTrade,
+    CorporateAction,
+    DailyEquity,
+    Direction,
+    EntryDecision,
+    FillSide,
+    LookaheadError,
+    MissingDataError,
+    Quote,
+    ReplayConfig,
+    ResearchDataError,
+    SyntheticDataError,
+    TradingSession,
+    UniverseRecord,
+    mark_price,
+)
+from src.research.strategies import SPYIntradayMomentumStrategy, TechnicalCoreStrategy
+from src.research.walkforward import (
+    add_months,
+    create_experiment_lineage,
+    generate_walk_forward_folds,
+    seal_holdout,
+)
+
+ET = ZoneInfo("America/New_York")
+DAY = date(2024, 1, 2)
+PREVIOUS_DAY = date(2023, 12, 29)
+MANIFEST_TIME = datetime(2020, 1, 1, tzinfo=UTC)
+
+
+def at(day, hour, minute=0, second=0):
+    return datetime.combine(day, time(hour, minute, second), tzinfo=ET)
+
+
+def session(day=DAY, symbol="AAA"):
+    open_at = at(day, 9, 30)
+    return TradingSession(
+        symbol=symbol,
+        session_date=day,
+        open_at=open_at,
+        close_at=at(day, 16),
+        known_at=open_at - timedelta(days=7),
+    )
+
+
+def quote(
+    timestamp,
+    bid="99",
+    ask="100",
+    bid_size="1000",
+    ask_size="1000",
+    symbol="AAA",
+):
+    return Quote(
+        symbol=symbol,
+        timestamp=timestamp,
+        bid=Decimal(bid),
+        ask=Decimal(ask),
+        bid_size=Decimal(bid_size),
+        ask_size=Decimal(ask_size),
+    )
+
+
+def completed_bar(end, close="100", symbol="AAA", start=None, timeframe="1m"):
+    start = start or (end - timedelta(minutes=30))
+    close = Decimal(close)
+    return Bar(
+        symbol=symbol,
+        start=start,
+        end=end,
+        open=close,
+        high=close + Decimal(1),
+        low=close - Decimal(1),
+        close=close,
+        volume=Decimal(10000),
+        timeframe=timeframe,
+    )
+
+
+def make_data(
+    quotes,
+    bars,
+    *,
+    sessions=None,
+    actions=(),
+    universe=None,
+    dataset_id="offline-fixture",
+):
+    quotes = tuple(quotes)
+    bars = tuple(bars)
+    symbols = sorted({item.symbol for item in quotes + bars})
+    sessions = (
+        tuple(sessions)
+        if sessions is not None
+        else tuple(session(symbol=symbol) for symbol in symbols)
+    )
+    universe = (
+        tuple(universe)
+        if universe is not None
+        else tuple(
+            UniverseRecord(
+                symbol=symbol,
+                effective_from=datetime(2020, 1, 1, tzinfo=UTC),
+                known_at=datetime(2020, 1, 1, tzinfo=UTC),
+            )
+            for symbol in symbols
+        )
+    )
+    actions = tuple(actions)
+    manifest = in_memory_manifest(
+        dataset_id,
+        MANIFEST_TIME,
+        quotes=quotes,
+        bars=bars,
+        sessions=sessions,
+        corporate_actions=actions,
+        universe=universe,
+    )
+    return MarketData(
+        quotes=quotes,
+        bars=bars,
+        sessions=sessions,
+        corporate_actions=actions,
+        universe=universe,
+        manifest=manifest,
+    )
+
+
+def config(*, start=None, end=None, initial="10000", fee="0", slippage="0", benchmark="CASH"):
+    start = start or at(DAY, 9)
+    end = end or at(DAY, 16)
+    return ReplayConfig(
+        start=start,
+        end=end,
+        as_of=end,
+        initial_cash=Decimal(initial),
+        fee_per_fill=Decimal(fee),
+        slippage_bps=Decimal(slippage),
+        benchmark=benchmark,
+    )
+
+
+def technical(decision=None, decide_exit=None, entry=None):
+    decision = decision or EntryDecision(Decimal(1), Decimal(95), Decimal(110))
+    return TechnicalCoreStrategy(
+        entry=entry or (lambda bar, history: decision),
+        decide_exit=decide_exit,
+    )
+
+
+def target_exit(**kwargs):
+    if kwargs["current"] >= kwargs["target"]:
+        return "target_hit"
+    if kwargs["current"] <= kwargs["stop"]:
+        return "stop_hit"
+    return None
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+def test_research_records_reject_non_finite_decimals(value):
+    with pytest.raises(ResearchDataError, match="finite Decimal"):
+        quote(at(DAY, 10), bid=value)
+
+
+def test_next_quote_entry_never_signal_close_and_completed_bars_only():
+    first_bar = completed_bar(at(DAY, 10), close="98")
+    later_bar = completed_bar(at(DAY, 11), close="200")
+    history_sizes = []
+
+    def entry(bar, history):
+        history_sizes.append(len(history))
+        assert all(item.end <= bar.end for item in history)
+        if len(history) == 1:
+            return EntryDecision(Decimal(1), Decimal(90), Decimal(300))
+        return None
+
+    data = make_data(
+        [
+            quote(at(DAY, 10), bid="99", ask="101"),
+            quote(at(DAY, 10, 1), bid="100.9", ask="102"),
+            quote(at(DAY, 16), bid="103", ask="104"),
+        ],
+        [first_bar, later_bar],
+    )
+    result = replay(data, technical(entry=entry), config())
+
+    assert history_sizes == [1, 2]
+    assert len(result.fills) == 1
+    fill = result.fills[0]
+    assert fill.timestamp == at(DAY, 10, 1)
+    assert fill.price == Decimal(102)
+    assert fill.price != first_bar.close
+    assert fill.signal_at == at(DAY, 10)
+    # The open long is valued at the final bid, not its ask or mid.
+    assert result.daily_equity[-1].equity == Decimal(10000) - Decimal(102) + Decimal(103)
+
+
+def test_future_dated_quote_cannot_execute():
+    data = make_data(
+        [quote(at(DAY, 10), ask="101"), quote(at(DAY, 10, 1), ask="102")],
+        [completed_bar(at(DAY, 10))],
+    )
+    cutoff = at(DAY, 10)
+    result = replay(
+        data,
+        technical(),
+        config(start=at(DAY, 9), end=cutoff),
+    )
+    assert result.fills == ()
+    assert result.closed_trades == ()
+    assert result.summary.status == "insufficient_sample"
+
+
+def test_gap_stop_triggers_on_quote_but_fills_next_bid_not_stop():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99.5", ask="100"),
+            quote(at(DAY, 10, 2), bid="96", ask="96.2"),
+            quote(at(DAY, 10, 3), bid="90", ask="90.2"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    strategy = technical(
+        EntryDecision(Decimal(10), Decimal(97), Decimal(110)),
+        decide_exit=target_exit,
+    )
+    result = replay(data, strategy, config())
+
+    assert [fill.side for fill in result.fills] == [FillSide.BUY, FillSide.SELL]
+    entry, exit_fill = result.fills
+    assert entry.price == Decimal(100)
+    assert exit_fill.timestamp == at(DAY, 10, 3)
+    assert exit_fill.signal_at == at(DAY, 10, 2)
+    assert exit_fill.price == Decimal(90)
+    assert exit_fill.price not in {Decimal(96), Decimal(97)}
+    assert result.closed_trades[0].gross_pnl == Decimal("-100.0")
+
+
+def test_partial_fills_carry_remainder_and_charge_every_fill():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99", ask="100", ask_size="5"),
+            quote(at(DAY, 10, 2), bid="99", ask="100", ask_size="5"),
+            quote(at(DAY, 10, 3), bid="110", ask="111"),
+            quote(at(DAY, 10, 4), bid="110", ask="111", bid_size="4"),
+            quote(at(DAY, 10, 5), bid="110", ask="111", bid_size="6"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    strategy = technical(
+        EntryDecision(Decimal(10), Decimal(95), Decimal(105)),
+        decide_exit=target_exit,
+    )
+    result = replay(data, strategy, config(initial="1002", fee="1"))
+
+    assert [fill.quantity for fill in result.fills] == [
+        Decimal(5),
+        Decimal(5),
+        Decimal(4),
+        Decimal(6),
+    ]
+    assert len(result.fills) == 4
+    assert sum((fill.fee for fill in result.fills), Decimal(0)) == Decimal(4)
+    trade = result.closed_trades[0]
+    assert trade.gross_pnl == Decimal(1000) - Decimal(1000) + Decimal(100)
+    assert trade.fees == Decimal(4)
+    assert trade.net_pnl == Decimal(96)
+    assert result.daily_equity[-1].cash == Decimal(1098)
+    assert result.daily_equity[-1].equity == Decimal(1098)
+
+
+def test_cash_capacity_prevents_leverage_and_open_fill_fees_are_counted():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99", ask="100"),
+            quote(at(DAY, 10, 2), bid="99", ask="100"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    result = replay(
+        data,
+        technical(EntryDecision(Decimal(10), Decimal(95), Decimal(110))),
+        config(initial="501", fee="1"),
+    )
+    assert len(result.fills) == 1
+    assert result.fills[0].quantity == Decimal(5)
+    assert result.open_positions[0].quantity == Decimal(5)
+    assert result.daily_equity[-1].cash == Decimal(0)
+    assert result.daily_equity[-1].cash >= 0
+    assert result.summary.total_fees == Decimal(1)
+
+
+def test_bid_ask_and_adverse_slippage_are_used():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99", ask="100"),
+            quote(at(DAY, 10, 2), bid="110", ask="112"),
+            quote(at(DAY, 10, 3), bid="110", ask="112"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    result = replay(
+        data,
+        technical(EntryDecision(Decimal(1), Decimal(90), Decimal(105)), target_exit),
+        config(slippage="100"),
+    )
+    assert result.fills[0].price == Decimal("101.00")
+    assert result.fills[1].price == Decimal("108.900")
+    assert result.closed_trades[0].net_pnl == Decimal("7.900")
+
+
+def test_missing_executable_quote_means_no_fill():
+    data = make_data(
+        [quote(at(DAY, 10), bid="99", ask="101", ask_size="0")],
+        [completed_bar(at(DAY, 10))],
+    )
+    result = replay(data, technical(), config())
+    assert result.fills == ()
+    assert result.open_positions == ()
+    assert any("without a fabricated fill" in issue for issue in result.issues)
+
+
+def test_inactive_point_in_time_universe_blocks_entry():
+    inactive = UniverseRecord(
+        symbol="AAA",
+        effective_from=datetime(2020, 1, 1, tzinfo=UTC),
+        known_at=datetime(2020, 1, 1, tzinfo=UTC),
+        active=False,
+    )
+    data = make_data(
+        [quote(at(DAY, 10, 1))],
+        [completed_bar(at(DAY, 10))],
+        universe=[inactive],
+    )
+    result = replay(data, technical(), config())
+    assert result.fills == ()
+    assert any("outside point-in-time universe" in issue for issue in result.issues)
+
+
+def test_marks_use_bid_for_longs_and_ask_for_shorts():
+    sample = quote(at(DAY, 10), bid="99", ask="101")
+    assert mark_price(Direction.LONG, sample) == Decimal(99)
+    assert mark_price(Direction.SHORT, sample) == Decimal(101)
+
+
+def test_manifest_checksum_immutability_and_synthetic_rejection():
+    original = quote(at(DAY, 10))
+    data = make_data([original], [completed_bar(at(DAY, 10))])
+    bad_manifest = with_source_checksum(data.manifest, "quotes", "0" * 64)
+    with pytest.raises(ChecksumError):
+        replace(data, manifest=bad_manifest)
+    with pytest.raises(FrozenInstanceError):
+        original.bid = Decimal(1)
+    with pytest.raises(SyntheticDataError):
+        replace(data.manifest, synthetic=True)
+
+
+def spy_data(current_close="101"):
+    previous_session = session(PREVIOUS_DAY, "SPY")
+    current_session = session(DAY, "SPY")
+    daily = completed_bar(
+        previous_session.close_at,
+        close="100",
+        symbol="SPY",
+        start=previous_session.open_at,
+        timeframe="1d",
+    )
+    first_half = completed_bar(
+        at(DAY, 10),
+        close=current_close,
+        symbol="SPY",
+        start=at(DAY, 9, 30),
+        timeframe="30m",
+    )
+    quotes = [
+        quote(at(DAY, 15, 30), bid="199", ask="200", symbol="SPY"),
+        quote(at(DAY, 15, 30, 1), bid="200.5", ask="201", symbol="SPY"),
+        quote(at(DAY, 15, 59), bid="202", ask="203", symbol="SPY"),
+        quote(at(DAY, 16), bid="204", ask="205", symbol="SPY"),
+    ]
+    return make_data(
+        quotes,
+        [daily, first_half],
+        sessions=[previous_session, current_session],
+    )
+
+
+def test_spy_signal_entry_delay_close_exit_and_benchmark():
+    result = replay(
+        spy_data("101"),
+        SPYIntradayMomentumStrategy(),
+        config(benchmark="SPY"),
+    )
+    assert [fill.side for fill in result.fills] == [FillSide.BUY, FillSide.SELL]
+    entry, exit_fill = result.fills
+    assert entry.signal_at == at(DAY, 10)
+    assert entry.timestamp == at(DAY, 15, 30, 1)
+    assert entry.price == Decimal(201)
+    assert entry.price != Decimal(200)
+    assert exit_fill.reason == "regular_session_close"
+    assert exit_fill.timestamp == at(DAY, 16)
+    assert exit_fill.price == Decimal(204)
+    assert result.closed_trades[0].net_pnl == Decimal(3)
+    assert result.summary.status == "insufficient_sample"
+    assert any("insufficient closed trades" in reason for reason in result.summary.reasons)
+    assert not hasattr(result.summary, "passed")
+    assert result.benchmarks[0].name == "SPY"
+    assert result.benchmarks[0].daily[-1].equity > result.benchmarks[0].daily[0].cash
+    repeated = replay(spy_data("101"), SPYIntradayMomentumStrategy(), config(benchmark="SPY"))
+    assert repeated == result
+
+
+def test_spy_non_positive_signal_does_not_enter():
+    result = replay(spy_data("100"), SPYIntradayMomentumStrategy(), config())
+    assert result.fills == ()
+    assert result.closed_trades == ()
+
+
+def test_spy_missing_post_entry_close_quote_is_invalid_not_fabricated():
+    data = spy_data("101")
+    quotes = tuple(item for item in data.quotes if item.timestamp <= at(DAY, 15, 30, 1))
+    manifest = in_memory_manifest(
+        "missing-close-quote",
+        MANIFEST_TIME,
+        quotes=quotes,
+        bars=data.bars,
+        sessions=data.sessions,
+        corporate_actions=(),
+        universe=data.universe,
+    )
+    broken = MarketData(
+        quotes=quotes,
+        bars=data.bars,
+        sessions=data.sessions,
+        corporate_actions=(),
+        universe=data.universe,
+        manifest=manifest,
+    )
+    result = replay(broken, SPYIntradayMomentumStrategy(), config())
+    assert [fill.side for fill in result.fills] == [FillSide.BUY]
+    assert result.closed_trades == ()
+    assert result.summary.status == "invalid_data"
+    assert any("no eligible post-entry bid/ask" in error for error in result.data_errors)
+
+
+def test_spy_requires_actual_previous_regular_close():
+    data = spy_data("101")
+    previous_daily = data.bars[0]
+    wrong_daily = replace(previous_daily, end=previous_daily.end - timedelta(minutes=1))
+    bars = (wrong_daily, data.bars[1])
+    sessions = data.sessions
+    manifest = in_memory_manifest(
+        "missing-previous-close",
+        MANIFEST_TIME,
+        quotes=data.quotes,
+        bars=bars,
+        sessions=sessions,
+        corporate_actions=(),
+        universe=data.universe,
+    )
+    broken = MarketData(
+        quotes=data.quotes,
+        bars=bars,
+        sessions=sessions,
+        corporate_actions=(),
+        universe=data.universe,
+        manifest=manifest,
+    )
+    with pytest.raises(MissingDataError, match="previous regular session"):
+        replay(broken, SPYIntradayMomentumStrategy(), config())
+
+
+def test_corporate_actions_adjust_position_and_credit_dividend():
+    next_day = date(2024, 1, 3)
+    actions = [
+        CorporateAction(
+            symbol="AAA",
+            kind="SPLIT",
+            effective_at=at(next_day, 9),
+            known_at=at(DAY, 8),
+            value=Decimal(2),
+        ),
+        CorporateAction(
+            symbol="AAA",
+            kind="CASH_DIVIDEND",
+            effective_at=at(next_day, 9, 1),
+            known_at=at(DAY, 8),
+            value=Decimal("0.5"),
+        ),
+    ]
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99.5", ask="100"),
+            quote(at(DAY, 16), bid="100", ask="101"),
+            quote(at(next_day, 16), bid="50", ask="51"),
+        ],
+        [completed_bar(at(DAY, 10))],
+        sessions=[session(DAY), session(next_day)],
+        actions=actions,
+    )
+    result = replay(
+        data,
+        technical(EntryDecision(Decimal(10), Decimal(95), Decimal(110))),
+        config(end=at(next_day, 16)),
+    )
+    position = result.open_positions[0]
+    assert position.quantity == Decimal(20)
+    assert position.entry_price == Decimal(50)
+    assert position.stop == Decimal("47.5")
+    assert result.daily_equity[-1].cash == Decimal(9010)
+    assert result.daily_equity[-1].equity == Decimal(10010)
+
+
+def test_walk_forward_purge_embargo_sealed_holdout_and_lineage():
+    data = make_data([quote(at(DAY, 10))], [completed_bar(at(DAY, 10))])
+    holdout = seal_holdout(
+        date(2022, 1, 1),
+        date(2023, 1, 1),
+        datetime(2021, 12, 1, tzinfo=UTC),
+        data.manifest,
+    )
+    folds = generate_walk_forward_folds(
+        date(2020, 1, 1),
+        date(2022, 1, 1),
+        holdout,
+        purge_days=2,
+        embargo_days=3,
+    )
+    assert folds
+    first = folds[0]
+    assert first.train_end == add_months(first.train_start, 12)
+    assert first.validation_end == add_months(first.validation_start, 3)
+    assert first.test_end == add_months(first.test_start, 3)
+    assert (first.validation_start - first.train_end).days == 2
+    assert (first.test_start - first.validation_end).days == 3
+    assert all(fold.test_end <= holdout.start for fold in folds)
+    assert holdout.verify()
+
+    lineage = create_experiment_lineage(
+        strategy_name="technical-core",
+        strategy_version="1.0.0",
+        created_at=datetime(2021, 12, 2, tzinfo=UTC),
+        code_revision="deadbeef",
+        manifest=data.manifest,
+        config={"slippage_bps": "5", "fee_per_fill": "1"},
+        folds=folds,
+        holdout=holdout,
+    )
+    assert lineage.parent_experiment_id is None
+    assert lineage.holdout_seal_sha256 == holdout.seal_sha256
+    assert len(lineage.experiment_id) == 64
+
+    contaminated = replace(holdout, start=first.test_end - timedelta(days=1))
+    with pytest.raises(ResearchDataError):
+        generate_walk_forward_folds(date(2020, 1, 1), date(2022, 1, 1), contaminated)
+
+
+def test_summary_reports_metrics_and_meaningful_cagr():
+    cfg = ReplayConfig(
+        start=datetime(2023, 1, 1, tzinfo=UTC),
+        end=datetime(2024, 1, 2, tzinfo=UTC),
+        as_of=datetime(2024, 1, 2, tzinfo=UTC),
+        minimum_trades=2,
+        minimum_days=2,
+    )
+
+    def equity(day, value):
+        return DailyEquity(
+            session_date=day,
+            timestamp=datetime.combine(day, time(16), tzinfo=UTC),
+            cash=Decimal(value),
+            equity=Decimal(value),
+            marked_symbols=(),
+            missing_symbols=(),
+        )
+
+    def trade(trade_id, net):
+        net = Decimal(net)
+        return ClosedTrade(
+            trade_id=trade_id,
+            symbol="AAA",
+            direction=Direction.LONG,
+            quantity=Decimal(1),
+            entry_price=Decimal(100),
+            exit_price=Decimal(100) + net,
+            opened_at=datetime(2023, 1, 2, tzinfo=UTC),
+            closed_at=datetime(2023, 1, 3, tzinfo=UTC),
+            gross_pnl=net,
+            fees=Decimal(0),
+            dividends=Decimal(0),
+            net_pnl=net,
+            exit_reason="test",
+        )
+
+    daily = (
+        equity(date(2023, 1, 1), "100000"),
+        equity(date(2023, 6, 1), "101000"),
+        equity(date(2024, 1, 2), "99000"),
+    )
+    summary = summarize(cfg, daily, (trade("T1", "100"), trade("T2", "-50")))
+    assert summary.status == "ok"
+    assert summary.cagr is not None
+    assert summary.sharpe is not None
+    assert summary.profit_factor == 2.0
+    assert summary.max_drawdown == pytest.approx(2000 / 101000)
+    assert summary.trade_count == 2
+
+
+def _json_value(value):
+    if isinstance(value, (Decimal, datetime, date)):
+        return value.isoformat() if hasattr(value, "isoformat") else str(value)
+    raise TypeError(type(value))
+
+
+def test_local_json_csv_manifest_loader_and_tamper_detection(tmp_path):
+    data = make_data([quote(at(DAY, 10, 1))], [completed_bar(at(DAY, 10))])
+    collections = {
+        "quotes": data.quotes,
+        "bars": data.bars,
+        "sessions": data.sessions,
+        "corporate_actions": data.corporate_actions,
+        "universe": data.universe,
+    }
+    files = {}
+    for kind, records in collections.items():
+        if kind == "quotes":
+            path = tmp_path / "quotes.csv"
+            names = ["symbol", "timestamp", "bid", "ask", "bid_size", "ask_size"]
+            with path.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.DictWriter(handle, fieldnames=names)
+                writer.writeheader()
+                for record in records:
+                    writer.writerow({name: getattr(record, name) for name in names})
+        else:
+            path = tmp_path / f"{kind}.json"
+            rows = []
+            for record in records:
+                rows.append(
+                    {field: getattr(record, field) for field in record.__dataclass_fields__}
+                )
+            path.write_text(json.dumps(rows, default=_json_value), encoding="utf-8")
+        files[kind] = {
+            "path": path.name,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "record_count": len(records),
+        }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "dataset_id": "local-loader-fixture",
+                "created_at": MANIFEST_TIME,
+                "synthetic": False,
+                "files": files,
+            },
+            default=_json_value,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_market_data(manifest_path)
+    assert loaded.quotes == data.quotes
+    assert loaded.bars == data.bars
+    assert (
+        loaded.manifest.source_manifest_sha256
+        == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    )
+
+    (tmp_path / "quotes.csv").write_text("tampered", encoding="utf-8")
+    with pytest.raises(ChecksumError):
+        load_market_data(manifest_path)
+
+
+def test_research_package_has_no_live_order_or_network_imports():
+    banned_roots = {
+        "alpaca",
+        "httpx",
+        "requests",
+        "socket",
+        "urllib",
+        "src.agents",
+        "src.markets",
+    }
+    for path in Path("src/research").rglob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        assert "ExecuteAgent" not in source
+        assert "AlpacaAdapter" not in source
+        assert "submit_order" not in source
+        tree = ast.parse(source)
+        imported = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported.append(node.module)
+        for module in imported:
+            assert not any(
+                module == root or module.startswith(root + ".") for root in banned_roots
+            ), (
+                path,
+                module,
+            )
+
+
+def test_replay_rejects_end_after_as_of():
+    with pytest.raises(LookaheadError):
+        ReplayConfig(
+            start=at(DAY, 9),
+            end=at(DAY, 16),
+            as_of=at(DAY, 15),
+        )

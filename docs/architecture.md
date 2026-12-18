@@ -5,12 +5,14 @@ This document describes the analysis, decision, execution, and learning architec
 ## Design invariants
 
 - Kimi enriches specialist analyst reports, makes the investment-committee decision, and writes post-trade journals.
-- A committee `GO` is possible only after the fixed setup, backtest, and risk gates have passed.
+- A committee `GO` is possible only after the fixed setup, historical-integrity, and risk gates have passed.
+- The production historical gate validates real OHLCV data and chronology only. It does not infer win rate, expectancy, drawdown, or R-multiples; performance research belongs in the isolated offline replay.
+- Execution defaults to shadow mode. Durable intents and deterministic client order IDs are created without new entry submission unless a separately reviewed paper-parity release explicitly enables submission. Recovery may cancel stale entries, and monitoring may still reconcile or protectively exit pre-existing paper positions.
 - Committee approval requires valid Kimi output. Missing credentials, spend-cap stops, transport failures, exceptions, malformed JSON, and schema violations produce `NO_GO`.
 - Analyst and journal failures retain factual deterministic drafts or journals; they do not block unrelated pipeline operation.
 - Kimi returns an allocation **fraction of the already risk-approved size**, never a new dollar amount, leverage limit, stop, or target.
 - Closed-trade history, training reports, chart statistics, and loss streaks are non-binding evidence. They do not mutate score floors, cooldowns, candle requirements, stop distances, hold times, or position size.
-- The per-candidate backtest is a separate deterministic validation gate with fixed configuration. It is not a rule learned from post-trade history.
+- The per-candidate historical-integrity gate is deterministic and separate from post-trade learning. Strategy expectancy is evaluated only through versioned offline experiments, never inferred from overlapping returns in the worker.
 - Model calls are non-streaming, are not automatically retried, and share the monthly usage ledger and spend cap.
 
 ## Component architecture
@@ -215,13 +217,15 @@ sequenceDiagram
 
 ### Deterministic controls own
 
-- Fixed score and backtest thresholds.
+- Fixed score thresholds and historical-data integrity requirements.
 - Minimum stop distance and valid LONG/SHORT entry-stop-target geometry.
 - Minimum reward-to-risk ratio.
 - Risk-per-trade, daily risk, total exposure, per-name exposure, minimum notional, open-position, duplicate-symbol, and sector limits.
 - Initial position-size calculation and finite-number checks.
-- Execution validation, duplicate-position/database checks, order submission, and fill-based level rebasing.
+- Execution validation, duplicate-position/database checks, durable pre-submission intents, deterministic client order IDs, restart recovery without blind resubmission, and actual-fill level rebasing. Post-submission timeouts, server errors, conflicts, and rate limits remain ambiguous; only definitive broker rejections release unused risk.
+- Persistent daily-risk reservations and fail-closed handling when broker state, sector concentration, or reservation persistence cannot be evaluated. Missing and catch-all `Other`/`unknown` sectors are not treated as real concentration buckets. `NO_GO` and clean pre-fill rejection release unused risk; reduced allocations downsize it, while shadow entries, fills, and ambiguous recovery retain it for the day.
 - Stop, target, profit-booking, trailing, stall, and time-based exits with fixed configured hold behavior.
+- Broker-fill/fee reconstruction for partial, external, and broker-initiated exits; unavailable accounting data remains unavailable. Account PnL also requires signed reconstructed residuals to match current broker positions.
 
 ## Shared Kimi call and budget path
 
@@ -268,10 +272,11 @@ Prompt content from headlines, memos, chart labels, and historical observations 
 
 ```mermaid
 flowchart LR
-    Open[(Open trade and actual fill)] --> Poll[Monitor polls current price]
+    Open[(Open trade and actual fill)] --> Reconcile[Reconcile broker fills,<br/>partial exits, residuals, and fees]
+    Reconcile --> Poll[Monitor polls fresh executable-side quote]
     Poll --> Evaluate[Evaluate fixed stop, target,<br/>R-multiple, trailing, stall, and time rules]
-    Evaluate -->|No exit condition| Poll
-    Evaluate -->|Exit condition and fixed hold policy satisfied| Close[Close through adapter<br/>record actual PnL and reason]
+    Evaluate -->|No exit condition| Reconcile
+    Evaluate -->|Exit condition and fixed hold policy satisfied| Close[Request close through adapter<br/>then reconcile actual fills and reason]
     Close --> Factual[Build factual structured journal]
     Factual --> Configured{Callosum key present?}
     Configured -->|No| Store
@@ -303,7 +308,7 @@ Model access is configured with:
 
 Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`, but a tenant catalogue can omit models accepted by the completion endpoint. Trading calls use non-streaming `POST {CALLOSUM_BASE_URL}/chat/completions`; deployment validation makes one minimal streaming request per distinct configured model. Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
 
-Fixed safeguards are configured independently, including `TOP_SETUP_SCORE_THRESHOLD`, `MIN_STOP_PCT`, `MIN_RISK_REWARD`, `TARGET_MIN_HOLD_SECONDS`, risk budgets, exposure limits, and position-count limits. Changing a Kimi model does not change these safeguards.
+Fixed safeguards are configured independently, including `ORDER_SUBMISSION_ENABLED=false`, `STRATEGY_VERSION`, `TOP_SETUP_SCORE_THRESHOLD`, `MIN_STOP_PCT`, `MIN_RISK_REWARD`, `TARGET_MIN_HOLD_SECONDS`, risk budgets, exposure limits, and position-count limits. Changing a Kimi model does not change these safeguards. The historical gate has no win-rate threshold.
 
 ## Source map
 
@@ -317,8 +322,10 @@ Fixed safeguards are configured independently, including `TOP_SETUP_SCORE_THRESH
 - `src/learning/adaptive.py` — backward-compatible persistence name for the evidence-only store; legacy gate fields are ignored on restore.
 - `src/learning/playbook.py` and `src/learning/chart.py` — factual historical display and chart aggregates without executable rules.
 - `src/config.py` — Kimi settings and fixed safeguard defaults.
-- `src/agents/risk.py`, `src/agents/execute.py`, and `src/agents/monitor.py` — deterministic risk, execution, and exit controls.
-- `src/agents/research.py`, `src/agents/backtest.py`, and `src/scoring/engine.py` — fixed candidate, validation, scoring, and stop-distance behavior without learned gates.
+- `src/agents/risk.py`, `src/agents/execute.py`, and `src/agents/monitor.py` — deterministic risk, durable execution, recovery, and exit controls.
+- `src/accounting/` — immutable broker-fill/fee reconstruction and realized exit accounting.
+- `src/research/` — isolated point-in-time offline replay, benchmarks, metrics, and walk-forward lineage; no live order or network path.
+- `src/agents/research.py`, `src/agents/backtest.py`, and `src/scoring/engine.py` — fixed candidate, historical-integrity, scoring, and stop-distance behavior without learned gates.
 - `src/bus/events.py` and `src/main.py` — Redis transport and event routing.
 
 ## Test architecture
@@ -330,4 +337,5 @@ Model transport and agent behavior are tested without live Callosum access:
 - `tests/test_committee_protection.py` verifies fail-closed decisions, deterministic vetoes, allocation bounds, and immunity from learned history.
 - `tests/test_evidence.py` and `tests/test_adaptive_learning.py` verify that persisted history cannot restore adaptive controls.
 - Existing risk, execution, monitor, pipeline, and spend-protection suites continue to test the deterministic boundaries.
+- Fill-accounting, restart-recovery, risk-reservation, partial-exit, unavailable-PnL, and offline-replay suites use local fixtures and test doubles; they submit no orders and require no live provider calls.
 - The test fixture clears inherited cloud-model credentials. Development and CI do not require a live model call.

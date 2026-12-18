@@ -2,6 +2,12 @@
 
 Multi-agent US-equity trading system with Kimi analysis, an investment committee, deterministic risk controls, and evidence-only post-trade learning.
 
+> **Safe execution default:** `ORDER_SUBMISSION_ENABLED=false`. The worker persists
+> shadow execution intents but submits no new entry orders. `TRADING_MODE=paper` and
+> `ALPACA_PAPER=true` remain mandatory; this release never enables live trading.
+> Reconciliation and risk-reducing exits for pre-existing paper positions remain active.
+> Order submission requires a separately reviewed paper-parity release.
+
 ## Architecture
 
 See [docs/architecture.md](docs/architecture.md) for component, sequence, model-boundary, budget, and learning diagrams.
@@ -17,11 +23,11 @@ SCAN → ANALYZE → ANALYSTS → BACKTEST → RISK → COMMITTEE → EXECUTE �
 | **Research** | Scans eligible US equities through Alpaca's holiday-aware 24/5 sessions |
 | **Analyze** | Fixed five-factor scoring and stop/target construction |
 | **Analyst panel** | Deterministic desk drafts with optional Kimi enrichment |
-| **Backtest** | Deterministic historical validation gate |
-| **Risk** | Hard risk, exposure, sizing, and position-count gates |
+| **Backtest** | Real historical OHLCV/chronology integrity only; no performance estimate |
+| **Risk** | Persistent daily-risk reservations plus hard exposure, sizing, and position-count gates |
 | **Committee** | Kimi GO / NO-GO decision within the approved risk envelope |
-| **Execute** | Session-aware, validated paper orders through Alpaca |
-| **Monitor** | Deterministic stop, target, trailing, and time-based exits with fresh session data |
+| **Execute** | Durable shadow intents by default; recoverable paper execution only when separately enabled |
+| **Monitor** | Actual-fill reconciliation plus deterministic exits using fresh executable-side quotes |
 | **Learn** | Kimi trade journals, KPI updates, and non-binding history |
 
 ## Quick Start
@@ -48,7 +54,7 @@ Never commit `.env`. The committee requires working Kimi access; missing credent
 docker compose up --build
 ```
 
-This starts the trading worker, dashboard, PostgreSQL, and Redis. The dashboard is available at <http://localhost:8000/dashboard>.
+This starts the trading worker, dashboard, PostgreSQL, and Redis. The dashboard is available at <http://localhost:8000/dashboard>. With the default shadow configuration, the worker submits no new entries; `/health` reports `"execution_mode":"shadow"` and `"order_submission_enabled":false`. Existing-position reconciliation and protective exits remain active.
 
 ### Local development
 
@@ -79,6 +85,9 @@ uvicorn src.api.app:app --reload
 | `DATABASE_URL` | local PostgreSQL | Async SQLAlchemy database URL |
 | `REDIS_URL` | local Redis | Redis event-bus URL |
 | `TRADING_MODE` | `paper` | Documented deployments are paper-only; the worker launcher refuses live mode |
+| `ORDER_SUBMISSION_ENABLED` | `false` | Persist shadow intents without new entries; separate review required before paper submission |
+| `STRATEGY_VERSION` | `integrity-v1` | Lineage recorded with execution/trade configuration |
+| `QUOTE_MAX_AGE_SECONDS` | `900` | Maximum quote age, additionally capped at 15 minutes |
 | `RISK_PER_TRADE` | `0.01` | Maximum risk per trade |
 | `DAILY_RISK_LIMIT` | `0.03` | Daily risk budget |
 | `MAX_EXPOSURE` | `0.05` | Maximum total exposure |
@@ -99,11 +108,20 @@ The Alpaca adapter uses Alpaca's actual trading calendar rather than a weekday-o
 - **After-hours:** regular close until 20:00 ET on full trading days only. Half-days have no after-hours session. Alpaca's documented half-day exception still runs the full overnight session, including the Friday after US Thanksgiving; an ordinary Friday night and the rest of the weekend remain closed.
 - **Market data:** latest quotes and snapshots use `feed=overnight` overnight and `feed=iex` otherwise. Historical bars remain on IEX. The free overnight feed provides real-time indicative quotes and delayed trades, so extended-session decisions use bid/ask rather than the delayed last trade. Quotes older than 15 minutes, materially future-dated quotes, crossed markets, and invalid prices are rejected.
 
-Regular-session entries retain market execution with an Alpaca-attached protective stop. Overnight, pre-market, and after-hours entries are limit-only with `extended_hours=true`; overnight entries must also pass current `overnight_tradable` and `overnight_halted` asset checks. The limit is derived from the current ask for longs or bid for shorts and is rejected if it exceeds `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT` adversely from the approved setup entry. Spread and liquidity scan filters still apply.
+When paper submission is separately enabled, regular-session entries retain market execution with an Alpaca-attached protective stop. Overnight, pre-market, and after-hours entries are limit-only with `extended_hours=true`; overnight entries must also pass current `overnight_tradable` and `overnight_halted` asset checks. The limit is derived from the current ask for longs or bid for shorts and is rejected if it exceeds `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT` adversely from the approved setup entry. Spread and liquidity scan filters still apply.
 
-Entries are polled briefly and unfilled remainders are explicitly canceled because Alpaca overnight `day` orders otherwise carry into later sessions. A terminal partial fill creates a trade only for its actual filled quantity and average price. If submission or cancellation is ambiguous, execution attempts to cancel and flatten the symbol instead of recording a normal fill; failure logs require broker reconciliation.
+Entries are polled briefly and unfilled remainders are explicitly canceled because Alpaca overnight `day` orders otherwise carry into later sessions. A terminal partial fill creates a trade only for its actual filled quantity and average price. If submission or cancellation is ambiguous, execution attempts to cancel and flatten the symbol instead of recording a normal fill; failure logs require broker reconciliation. Post-submission timeouts, server errors, conflicts, and rate limits are ambiguous rather than clean rejections: their risk remains reserved until client-order-ID recovery establishes the outcome.
 
 **Extended-hours positions do not have broker-attached stops.** The monitor supplies software-side protection using fresh quotes and limit exits. Regular-session positions keep their broker-attached stop. A 60-second monitoring loop, halt, wide spread, gap, closed session, stale feed, or unfilled limit can delay or prevent an exit, so extended-hours protection is not equivalent to a guaranteed broker stop.
+
+## Integrity, accounting, and research evidence
+
+- The production backtest stage is a historical-data integrity gate, not a strategy backtest. Unsupported win rate, expectancy, drawdown, and R-multiple fields are `null`; there is no win-rate approval threshold.
+- `src/accounting/` reconstructs weighted-average realized PnL from immutable broker `FILL` and dated fee activities using `Decimal`. Partial and external exits are reconciled from actual fills, not latest quotes. See [docs/fill-accounting.md](docs/fill-accounting.md).
+- `/api/pnl` requires the Alpaca ledger since account creation and current broker positions. Reconstructed residual quantities and sides must match those positions; mismatches fail closed. The endpoint returns HTTP 503 when authoritative data is unavailable, and the dashboard reports **PnL unavailable** instead of substituting database estimates or zeroes.
+- Dashboard learning statistics require actual nonzero samples. Empty or malformed history displays **Insufficient evidence**, not a 0% win rate or 0R expectancy.
+- `src/research/` is an offline, point-in-time, next-quote bid/ask replay with costs, gap-aware stops, immutable dataset checksums, benchmarks, walk-forward controls, and explicit insufficient-evidence outcomes. It has no broker/network/order path. See [docs/research-replay.md](docs/research-replay.md).
+- Passing tests or replay data-integrity checks is not evidence of profitability. A credible strategy decision still requires authentic immutable datasets, adequate out-of-sample samples, and controlled paper parity.
 
 ## Callosum and Kimi
 
@@ -128,13 +146,15 @@ Every trade must pass the configured hard gates; Kimi cannot override them:
 - Minimum position notional, open-position, duplicate-symbol, and sector limits
 - Execution-time size, allocation, level, and finite-number validation
 
+Daily-risk reservations survive restarts. `NO_GO` and clean pre-fill rejections release unused reservations, while a reduced committee allocation atomically downsizes its reservation. Shadow entries, actual fills, and ambiguous executions retain their daily allocation; closing a trade does not refund same-day risk.
+
 Rejected broker orders retain their failure status. The adapter never removes protective stop/target attachments and retries an unprotected order.
 
 ## Deployment
 
 The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose, Tailscale Serve/SSH, Backblaze B2 backups, and GitHub Actions. Follow [docs/deployment-digitalocean.md](docs/deployment-digitalocean.md) for setup, private dashboard access, validation, backups, restart recovery, and rollback.
 
-- One continuous worker runs 24/5 with `TRADING_MODE=paper` and `ALPACA_PAPER=true`, using the holiday-aware sessions and execution safeguards above.
+- One continuous worker runs 24/5 with `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=false`, using the holiday-aware sessions and execution safeguards above without submitting new entries.
 - The web container binds only to `127.0.0.1:8000`; Tailscale Serve provides tailnet-only HTTPS. Funnel is not used.
 - PostgreSQL and Redis have no host port mappings and use persistent volumes.
 - DigitalOcean, Backblaze, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.
@@ -146,7 +166,7 @@ The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose
 DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/ai_trader_test pytest tests/ -v
 ```
 
-The suite covers risk gates, fail-closed committee behavior, analyst/journal schemas, execution validation, monitoring, model spend caps, pipeline event gating, calendar/holiday boundaries, overnight eligibility, stale quotes, session-specific order payloads, partial fills, and cancellation reconciliation. Model and broker HTTP access are mocked; tests do not require live provider calls or place orders.
+The suite covers risk gates and reservations, fail-closed committee behavior, analyst/journal schemas, durable execution and restart recovery, broker-stop reconciliation, partial/external exits, immutable fill accounting, unavailable PnL, model spend caps, calendar/holiday boundaries, overnight eligibility, stale quotes, session-specific order payloads, cancellation reconciliation, and offline replay. Model and broker HTTP access are mocked; tests do not require live provider calls or place orders.
 
 ## License
 
