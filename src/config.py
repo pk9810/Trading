@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     flag_score_threshold: int = 60
     top_setup_score_threshold: int = 70
     max_concurrent_setups: int = 12
-    scan_interval: int = 60
+    scan_interval: int = 30
     monitor_interval: int = 60
     scan_universe_size: int = 0
     scan_batch_size: int = 0

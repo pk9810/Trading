@@ -23,6 +23,16 @@ def test_deployer_explicitly_enables_paper_submission_without_live_trading():
     assert 'data.get("order_submission_enabled") is True' in launcher
 
 
+def test_deployer_sets_thirty_second_full_market_scans():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy" / "deploy.sh").read_text()
+    paper_env = (root / "deploy" / "paper.env.example").read_text()
+
+    assert "SCAN_INTERVAL=30" in script
+    assert "SCAN_INTERVAL=60" not in script
+    assert "SCAN_INTERVAL=30" in paper_env
+
+
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():
     script = (
         Path(__file__).resolve().parents[1] / "deploy" / "backup-postgres.sh"

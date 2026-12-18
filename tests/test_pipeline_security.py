@@ -127,6 +127,15 @@ class TestConfigSafetyDefaults:
         s = Settings(_env_file=None)
         assert s.llm_monthly_cap_usd == 5.0
 
+    def test_scan_interval_defaults_to_thirty_seconds(self, monkeypatch):
+        monkeypatch.delenv("SCAN_INTERVAL", raising=False)
+        from src.config import Settings
+
+        s = Settings(_env_file=None)
+        assert s.scan_interval == 30
+        assert s.scan_batch_size == 0
+        assert s.scan_universe_size == 0
+
 
 class TestBacktestGate:
     def test_non_chronological_history_fails_without_performance_estimates(self):

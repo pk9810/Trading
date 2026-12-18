@@ -88,6 +88,7 @@ uvicorn src.api.app:app --reload
 | `ORDER_SUBMISSION_ENABLED` | `false` | Persist shadow intents without new entries; separate review required before paper submission |
 | `STRATEGY_VERSION` | `integrity-v1` | Lineage recorded with execution/trade configuration |
 | `QUOTE_MAX_AGE_SECONDS` | `900` | Maximum quote age, additionally capped at 15 minutes |
+| `SCAN_INTERVAL` | `30` | Delay between full-universe snapshot scans; snapshots use 100-symbol batches |
 | `RISK_PER_TRADE` | `0.01` | Maximum risk per trade |
 | `DAILY_RISK_LIMIT` | `0.03` | Daily risk budget |
 | `MAX_EXPOSURE` | `0.05` | Maximum total exposure |
