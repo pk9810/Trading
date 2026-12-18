@@ -9,6 +9,10 @@ from src.models.db import AgentMemo, async_session
 from src.models.schemas import CommitteeDecision, EventType, PipelineStage, TradeEvent
 from src.scoring.levels import levels_are_sane
 
+# Reasoning models can consume the entire completion allowance before emitting
+# the final JSON. This is a provider budget, not a trading or risk threshold.
+COMMITTEE_MAX_COMPLETION_TOKENS = 2400
+
 
 class InvestmentCommittee:
     """Kimi makes the judgment; deterministic controls constrain and execute it."""
@@ -119,7 +123,8 @@ class InvestmentCommittee:
             decision = None
         if decision is None:
             return self._closed_decision(
-                "Kimi was unavailable, capped, or returned invalid output. The trade is rejected fail-closed.",
+                "Kimi was unavailable, capped, returned empty content, or returned invalid output. "
+                "The trade is rejected fail-closed.",
                 "No valid Kimi committee decision",
             )
         return decision
@@ -233,12 +238,18 @@ Use 1-6 concise strings per case. Set allocation to 0 for NO_GO or DEFER. Never 
             prompt,
             purpose="committee",
             model=settings.llm_committee_model or KIMI,
-            max_tokens=900,
+            max_tokens=COMMITTEE_MAX_COMPLETION_TOKENS,
             system_prompt=system_prompt,
         )
         if not result or result.capped or not result.text:
             if result and result.capped:
                 logger.info("kimi_committee_cap_no_go", symbol=event.symbol)
+            elif result and not result.text:
+                logger.warning(
+                    "kimi_committee_empty",
+                    symbol=event.symbol,
+                    finish_reason=result.finish_reason,
+                )
             return None
         data = parse_json_object(result.text)
         if not data:

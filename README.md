@@ -46,7 +46,7 @@ cp .env.example .env
 # Add ALPACA_API_KEY, ALPACA_SECRET_KEY, and CALLOSUM_API_KEY to .env.
 ```
 
-Never commit `.env`. The committee requires working Kimi access; missing credentials, provider failures, invalid responses, and spend-cap stops all produce `NO_GO`.
+Never commit `.env`. The committee requires working Kimi access; missing credentials, provider failures, empty or invalid responses, and spend-cap stops all produce `NO_GO`.
 
 ### Run with Docker Compose
 
@@ -138,6 +138,8 @@ Entries are polled briefly and unfilled remainders are explicitly canceled becau
 The trading client sends non-streaming requests to `POST {CALLOSUM_BASE_URL}/chat/completions` with the tenant key in `Authorization: Bearer <key>`. Keys are never placed in query strings. Deployment validation sends one minimal streaming request per distinct configured model because Callosum's `GET /v1/models` catalogue can omit models that the completion endpoint accepts.
 
 The shared client uses JSON response mode, one HTTP attempt, and a configured timeout. Usage is recorded in PostgreSQL. A positive `LLM_MONTHLY_CAP_USD` enables application-side budget checks before and after calls; the production value of zero disables that application cap without disabling Callosum billing or provider limits. Token prices in `src/llm/kimi.py` are conservative internal budget estimates, not a statement of Callosum's actual gateway charges.
+
+The committee has a 2,400-token completion allowance so reasoning models have room to emit their final JSON decision. Empty content and truncated completions are logged with the provider `finish_reason`; reasoning text is never substituted for a decision, requests are not automatically retried, and any remaining empty or invalid response stays fail-closed as `NO_GO`. The dashboard reports committee decisions and execution events separately so reaching the committee is not presented as an executed paper trade.
 
 - **Analyst panel:** Kimi may rewrite all four specialist reports for setups above the fixed enrichment threshold. Factual deterministic drafts remain if enrichment fails.
 - **Committee:** Kimi chooses GO/NO-GO and a fraction of the already risk-approved size. Every model failure produces `NO_GO`; there is no deterministic approval fallback.

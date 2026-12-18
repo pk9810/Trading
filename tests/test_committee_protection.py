@@ -26,8 +26,16 @@ def _kimi_payload(decision="GO", allocation=0.75):
     )
 
 
-def _response(text, capped=False):
-    return LLMResponse(text, 100, 50, 0.001, "kimi-k3.1:nvidia-b300", capped=capped)
+def _response(text, capped=False, finish_reason=None):
+    return LLMResponse(
+        text,
+        100,
+        50,
+        0.001,
+        "kimi-k3.1:nvidia-b300",
+        capped=capped,
+        finish_reason=finish_reason,
+    )
 
 
 class TestCommitteeSanitization:
@@ -103,6 +111,19 @@ class TestKimiCommittee:
         assert "capped" in decision.thesis
 
     @pytest.mark.asyncio
+    async def test_empty_truncated_kimi_is_explicit_no_go(self, committee, trade_event, monkeypatch):
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
+
+        async def empty(*args, **kwargs):
+            return _response("", finish_reason="length")
+
+        monkeypatch.setattr("src.llm.kimi.complete", empty)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
+        assert decision.decision == "NO_GO"
+        assert decision.capital_allocation_pct == 0.0
+        assert "empty content" in decision.thesis
+
+    @pytest.mark.asyncio
     async def test_kimi_exception_is_no_go(self, committee, trade_event, monkeypatch):
         monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
 
@@ -129,9 +150,11 @@ class TestKimiCommittee:
     async def test_kimi_makes_go_and_allocation_decision(self, committee, trade_event, monkeypatch):
         monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
         prompts = []
+        completion_budgets = []
 
         async def valid(prompt, **kwargs):
             prompts.append(prompt)
+            completion_budgets.append(kwargs["max_tokens"])
             return _response(_kimi_payload("GO", 0.6))
 
         monkeypatch.setattr("src.llm.kimi.complete", valid)
@@ -139,6 +162,7 @@ class TestKimiCommittee:
         assert decision.decision == "GO"
         assert decision.capital_allocation_pct == 0.6
         assert "Historical results are observations only" in prompts[0]
+        assert completion_budgets == [2400]
 
     @pytest.mark.asyncio
     async def test_historical_rules_do_not_veto_or_resize_kimi(self, committee, trade_event, monkeypatch):
