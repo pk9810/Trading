@@ -90,6 +90,7 @@ async def funnel():
             "scan_batch_size": settings.scan_batch_size,
             "scan_universe_size": settings.scan_universe_size,
             "scan_interval_sec": settings.scan_interval,
+            "scan_max_flagged": settings.scan_max_flagged,
             "full_market": settings.scan_universe_size <= 0,
         }
 

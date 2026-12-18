@@ -31,6 +31,8 @@ def test_deployer_sets_thirty_second_full_market_scans():
     assert "SCAN_INTERVAL=30" in script
     assert "SCAN_INTERVAL=60" not in script
     assert "SCAN_INTERVAL=30" in paper_env
+    assert "SCAN_MAX_FLAGGED=200" in script
+    assert "SCAN_MAX_FLAGGED=200" in paper_env
 
 
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():
