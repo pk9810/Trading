@@ -45,6 +45,21 @@ def test_deployer_sets_thirty_second_full_market_scans():
     assert "LLM_MONTHLY_CAP_USD=5.0" not in paper_env
 
 
+def test_deployer_pins_approved_paper_risk_limits():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy" / "deploy.sh").read_text()
+    paper_env = (root / "deploy" / "paper.env.example").read_text()
+
+    for setting in (
+        "RISK_PER_TRADE=0.0125",
+        "DAILY_RISK_LIMIT=0.03",
+        "MAX_EXPOSURE=0.075",
+        "MAX_POSITION_EXPOSURE=0.03",
+    ):
+        assert setting in script
+        assert setting in paper_env
+
+
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():
     script = (
         Path(__file__).resolve().parents[1] / "deploy" / "backup-postgres.sh"

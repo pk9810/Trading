@@ -120,6 +120,11 @@ TRADING_MODE=paper
 # Submission-enabled paper release: eligible entries may go to Alpaca paper only.
 ORDER_SUBMISSION_ENABLED=true
 STRATEGY_VERSION=score-55-65-paper-v1
+# Approved paper-only risk limits; existing positions are never resized retroactively.
+RISK_PER_TRADE=0.0125
+DAILY_RISK_LIMIT=0.03
+MAX_EXPOSURE=0.075
+MAX_POSITION_EXPOSURE=0.03
 FLAG_SCORE_THRESHOLD=55
 TOP_SETUP_SCORE_THRESHOLD=65
 QUOTE_MAX_AGE_SECONDS=900
