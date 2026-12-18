@@ -15,7 +15,7 @@ from src.models.schemas import EventType, PipelineStage, RiskAssessment, TradeEv
 _UNKNOWN_SECTORS = {"other", "unknown", "unavailable"}
 
 
-def _sector_key(value: object) -> str | None:
+def sector_key(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     cleaned = value.strip()
@@ -326,14 +326,14 @@ class RiskAgent:
                 f"Daily risk budget exhausted ({self.daily_risk_used:.2%} + {risk_pct:.2%})"
             )
 
-        candidate_sector = _sector_key(sector)
+        candidate_sector = sector_key(sector)
         if candidate_sector is None:
             violations.append("Candidate sector unavailable; concentration cannot be evaluated")
 
         sector_counts: dict[str, int] = defaultdict(int)
         unknown_sectors: list[str] = []
         for p in positions:
-            position_sector = _sector_key(getattr(p, "sector", None))
+            position_sector = sector_key(getattr(p, "sector", None))
             if position_sector:
                 sector_counts[position_sector] += 1
             else:

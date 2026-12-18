@@ -8,6 +8,7 @@ from src.agents.analysts.fundamental import FundamentalAnalyst
 from src.agents.analysts.news import NewsAnalyst
 from src.agents.analysts.quant import QuantAnalyst
 from src.agents.analysts.technical import TechnicalAnalyst
+from src.agents.risk import sector_key
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
@@ -69,7 +70,17 @@ class AnalystPanel:
         deterministic_reports = None
         enriched = None
         analyst_llm_seconds = 0.0
-        if settings.callosum_api_key and total_score >= settings.top_setup_score_threshold:
+        analyst_llm_skipped = None
+        should_enrich = bool(
+            settings.callosum_api_key and total_score >= settings.top_setup_score_threshold
+        )
+        if should_enrich and sector_key(sector) is None:
+            # This candidate cannot pass the unchanged concentration gate. Keep
+            # deterministic evidence and historical validation, but do not spend
+            # a model call that can never lead to committee review or execution.
+            analyst_llm_skipped = "candidate_sector_unavailable"
+            should_enrich = False
+        if should_enrich:
             deterministic_reports = base + [
                 self.bull.analyze(event.symbol, base, setup),
                 self.bear.analyze(event.symbol, base, setup),
@@ -95,6 +106,8 @@ class AnalystPanel:
                     if r.role == "news":
                         payload["shadow_setup"] = setup
                         payload["shadow_analyst_llm_seconds"] = round(analyst_llm_seconds, 3)
+                if r.role == "news" and analyst_llm_skipped:
+                    payload["analyst_llm_skipped"] = analyst_llm_skipped
                 session.add(
                     AgentMemo(
                         trace_id=event.trace_id,
@@ -130,6 +143,7 @@ class AnalystPanel:
             technical=tech_r.stance,
             quant=quant_r.stance,
             analyst_llm_seconds=round(analyst_llm_seconds, 3),
+            analyst_llm_skipped=analyst_llm_skipped,
             shadow_captured=capture_shadow,
         )
 

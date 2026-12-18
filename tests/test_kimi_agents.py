@@ -87,7 +87,10 @@ async def test_kimi_analyst_enrichment_rejects_invalid_schema(monkeypatch, mutat
 
 
 @pytest.mark.asyncio
-async def test_panel_captures_deterministic_shadow_without_changing_live_event(monkeypatch):
+@pytest.mark.parametrize("sector", ["Technology", None])
+async def test_panel_enriches_only_sector_eligible_setups_without_changing_live_event(
+    monkeypatch, sector
+):
     now = datetime.now(UTC).replace(microsecond=0)
     bars = [
         Bar(
@@ -140,7 +143,10 @@ async def test_panel_captures_deterministic_shadow_without_changing_live_event(m
     panel = AnalystPanel(Registry(), None)
     monkeypatch.setattr(panel.news, "fetch", no_news)
 
+    enrich_calls = []
+
     async def enrich(_symbol, _setup, reports, _articles):
+        enrich_calls.append(True)
         return [
             AnalystReport(
                 role=report.role,
@@ -159,7 +165,7 @@ async def test_panel_captures_deterministic_shadow_without_changing_live_event(m
         "direction": "LONG",
         "scores": {"trend": 20, "momentum": 15, "volume": 12, "catalyst": 8, "risk": 11},
         "levels": {"entry": 103.45, "stop": 101.45, "target": 106.45, "timeframe": "1H"},
-        "sector": "Technology",
+        "sector": sector,
         "confidence": "high",
         "memo": "Scored 66/100.",
         "context": {"structure": "uptrend"},
@@ -176,16 +182,25 @@ async def test_panel_captures_deterministic_shadow_without_changing_live_event(m
     await panel.handle(event)
 
     assert len(session.added) == 6
-    assert all("shadow_deterministic" in memo.payload for memo in session.added)
     news = next(memo for memo in session.added if memo.stage == "news")
-    assert news.payload["summary"] == "Enriched news uses supplied evidence."
-    assert news.payload["shadow_deterministic"]["summary"] != news.payload["summary"]
-    assert news.payload["shadow_setup"] == setup
-    assert news.payload["shadow_analyst_llm_seconds"] >= 0
+    if sector == "Technology":
+        assert enrich_calls == [True]
+        assert all("shadow_deterministic" in memo.payload for memo in session.added)
+        assert news.payload["summary"] == "Enriched news uses supplied evidence."
+        assert news.payload["shadow_deterministic"]["summary"] != news.payload["summary"]
+        assert news.payload["shadow_setup"] == setup
+        assert news.payload["shadow_analyst_llm_seconds"] >= 0
+        assert "analyst_llm_skipped" not in news.payload
+    else:
+        assert enrich_calls == []
+        assert all("shadow_deterministic" not in memo.payload for memo in session.added)
+        assert news.payload["summary"] == "No recent news found for AAPL."
+        assert news.payload["analyst_llm_skipped"] == "candidate_sector_unavailable"
     live_analysts = published[0]["payload"]["analysts"]
+    assert published[0]["event_type"] == EventType.ANALYSTS_READY
     assert live_analysts["news"]["summary"] == news.payload["summary"]
     assert all(
-        not key.startswith("shadow_")
+        not key.startswith("shadow_") and key != "analyst_llm_skipped"
         for report in live_analysts.values()
         for key in report
     )
