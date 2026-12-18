@@ -39,6 +39,10 @@ def test_deployer_sets_thirty_second_full_market_scans():
     assert "TOP_SETUP_SCORE_THRESHOLD=65" in paper_env
     assert "STRATEGY_VERSION=score-55-65-paper-v1" in script
     assert "STRATEGY_VERSION=score-55-65-paper-v1" in paper_env
+    assert "LLM_MONTHLY_CAP_USD=0" in script
+    assert "LLM_MONTHLY_CAP_USD=0" in paper_env
+    assert "LLM_MONTHLY_CAP_USD=5.0" not in script
+    assert "LLM_MONTHLY_CAP_USD=5.0" not in paper_env
 
 
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():

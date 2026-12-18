@@ -1,7 +1,8 @@
-"""Kimi chat completions through Callosum with a shared monthly spend cap.
+"""Kimi chat completions through Callosum with optional estimate-cap checks.
 
 Calls use the OpenAI-compatible synchronous endpoint, are non-streaming, and are
-never retried automatically, so a timeout cannot duplicate model spend.
+never retried automatically, so a timeout cannot duplicate model spend. A zero
+cap disables application-side budgeting without disabling usage accounting.
 """
 
 import math
@@ -80,7 +81,7 @@ async def complete(
     max_tokens: int = 700,
     system_prompt: str = "Return only the requested JSON object.",
 ) -> LLMResponse | None:
-    """Call Kimi once, returning None on failure and a capped response on budget stop."""
+    """Call Kimi once, returning None on failure or a capped response on budget stop."""
     global _billing_blocked
     if not settings.callosum_api_key:
         return None
@@ -95,17 +96,18 @@ async def complete(
     except Exception as exc:
         logger.warning("kimi_usage_check_failed", purpose=purpose, error=str(exc)[:300])
         return None
-    remaining = max(0.0, cap - spent)
     combined_prompt = f"{system_prompt}\n{prompt}"
-    if remaining <= 0:
-        logger.warning("kimi_cap_reached", purpose=purpose, spent_usd=spent, cap_usd=cap)
-        return LLMResponse("", 0, 0, 0.0, model, capped=True)
-
-    if spent + _estimate_max_cost(model, combined_prompt, max_tokens) > cap:
-        max_tokens = _affordable_max_tokens(model, combined_prompt, remaining, max_tokens)
-        if max_tokens <= 0:
-            logger.warning("kimi_cap_insufficient_budget", purpose=purpose, cap_usd=cap)
+    if cap > 0:
+        remaining = max(0.0, cap - spent)
+        if remaining <= 0:
+            logger.warning("kimi_cap_reached", purpose=purpose, spent_usd=spent, cap_usd=cap)
             return LLMResponse("", 0, 0, 0.0, model, capped=True)
+
+        if spent + _estimate_max_cost(model, combined_prompt, max_tokens) > cap:
+            max_tokens = _affordable_max_tokens(model, combined_prompt, remaining, max_tokens)
+            if max_tokens <= 0:
+                logger.warning("kimi_cap_insufficient_budget", purpose=purpose, cap_usd=cap)
+                return LLMResponse("", 0, 0, 0.0, model, capped=True)
 
     body = {
         "model": model,
@@ -154,7 +156,7 @@ async def complete(
     except Exception as exc:
         logger.warning("kimi_usage_recheck_failed", purpose=purpose, error=str(exc)[:300])
         return None
-    if latest_spent + cost > cap:
+    if cap > 0 and latest_spent + cost > cap:
         logger.warning(
             "kimi_call_exceeded_cap_not_returned",
             purpose=purpose,
@@ -164,7 +166,7 @@ async def complete(
         )
         return LLMResponse("", 0, 0, 0.0, model, capped=True)
 
-    record_cost = min(cost, max(0.0, cap - latest_spent))
+    record_cost = min(cost, max(0.0, cap - latest_spent)) if cap > 0 else cost
     try:
         await record_usage(model, input_tokens, output_tokens, record_cost, purpose)
     except Exception as exc:

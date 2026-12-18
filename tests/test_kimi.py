@@ -103,6 +103,26 @@ async def test_missing_key_never_constructs_http_client(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_zero_cap_allows_call_and_records_full_estimated_cost(monkeypatch):
+    monkeypatch.setattr(kimi.settings, "llm_monthly_cap_usd", 0.0)
+    monkeypatch.setattr(kimi, "get_usage_snapshot", _snapshot(100.0))
+    monkeypatch.setattr(kimi.httpx, "AsyncClient", FakeHTTPClient)
+    recorded = []
+
+    async def record(*args):
+        recorded.append(args)
+
+    monkeypatch.setattr(kimi, "record_usage", record)
+    result = await kimi.complete("Analyze this", purpose="test", max_tokens=200)
+
+    assert result.capped is False
+    assert result.text == '{"ok":true}'
+    assert result.cost_usd == pytest.approx(0.008)
+    assert FakeHTTPClient.requests[0]["json"]["max_tokens"] == 200
+    assert recorded[0][3] == pytest.approx(0.008)
+
+
+@pytest.mark.asyncio
 async def test_cap_reached_blocks_http_call(monkeypatch):
     monkeypatch.setattr(kimi, "get_usage_snapshot", _snapshot(5.0))
     monkeypatch.setattr(kimi.httpx, "AsyncClient", FakeHTTPClient)

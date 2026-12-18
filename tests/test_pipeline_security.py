@@ -120,12 +120,19 @@ class TestConfigSafetyDefaults:
         assert s.min_risk_reward >= 1.5
         assert s.max_open_positions <= 5
 
-    def test_llm_cap_defaults_to_five_dollars(self, monkeypatch):
+    def test_llm_cap_defaults_to_disabled(self, monkeypatch):
         monkeypatch.delenv("LLM_MONTHLY_CAP_USD", raising=False)
         from src.config import Settings
 
         s = Settings(_env_file=None)
-        assert s.llm_monthly_cap_usd == 5.0
+        assert s.llm_monthly_cap_usd == 0.0
+
+    def test_llm_cap_accepts_an_optional_positive_budget(self, monkeypatch):
+        monkeypatch.setenv("LLM_MONTHLY_CAP_USD", "25")
+        from src.config import Settings
+
+        s = Settings(_env_file=None)
+        assert s.llm_monthly_cap_usd == 25.0
 
     def test_scan_interval_defaults_to_thirty_seconds(self, monkeypatch):
         monkeypatch.delenv("SCAN_INTERVAL", raising=False)

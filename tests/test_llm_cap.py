@@ -26,6 +26,36 @@ def test_bump_usage_tolerates_null_counters():
     assert rec.updated_at is not None
 
 
+def test_uncapped_usage_snapshot_never_reports_cap_reached(monkeypatch):
+    import asyncio
+
+    from src.llm import usage
+
+    class Result:
+        def scalar_one_or_none(self):
+            return None
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _query):
+            return Result()
+
+    monkeypatch.setattr(usage.settings, "llm_monthly_cap_usd", 0.0)
+    monkeypatch.setattr(usage, "async_session", Session)
+    snapshot = asyncio.run(usage.get_usage_snapshot())
+
+    assert snapshot["cap_usd"] == 0.0
+    assert snapshot["cap_reached"] is False
+    assert snapshot["hard_cap_enforced"] is False
+    assert snapshot["remaining_usd"] == 0.0
+    assert snapshot["usage_pct"] == 0.0
+
+
 def test_callosum_model_has_conservative_budget_rate():
     assert KIMI == "kimi-k3.1:nvidia-b300"
     assert KIMI in MODEL_PRICING

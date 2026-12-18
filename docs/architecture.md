@@ -304,7 +304,7 @@ Model access is configured with:
 - `CALLOSUM_BASE_URL`, defaulting to `https://api.callosum.ai/v1`
 - `LLM_ANALYST_MODEL`, `LLM_COMMITTEE_MODEL`, and `LLM_LEARN_MODEL`
 - `KIMI_TIMEOUT_SECONDS`
-- `LLM_MONTHLY_CAP_USD`, shared by all model calls and limited to the hard maximum
+- `LLM_MONTHLY_CAP_USD`, an optional application-side estimate cap shared by all model calls; `0` disables the cap and a positive value enables it, while usage accounting remains enabled
 
 Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`, but a tenant catalogue can omit models accepted by the completion endpoint. Trading calls use non-streaming `POST {CALLOSUM_BASE_URL}/chat/completions`; deployment validation makes one minimal streaming request per distinct configured model. Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
 

@@ -1,4 +1,4 @@
-"""Shared monthly model-usage ledger and hard-cap accounting."""
+"""Shared monthly model-usage ledger and optional estimate-cap accounting."""
 
 from datetime import datetime
 
@@ -24,8 +24,9 @@ async def get_usage_snapshot() -> dict:
     spent = (record.total_spend_usd if record else 0.0) or 0.0
     calls = (record.call_count if record else 0) or 0
     cap = settings.llm_monthly_cap_usd
-    remaining = max(0.0, cap - spent)
-    pct = min(100.0, spent / cap * 100) if cap > 0 else 0.0
+    cap_enabled = cap > 0
+    remaining = max(0.0, cap - spent) if cap_enabled else 0.0
+    pct = min(100.0, spent / cap * 100) if cap_enabled else 0.0
 
     return {
         "month": month,
@@ -36,8 +37,8 @@ async def get_usage_snapshot() -> dict:
         "call_count": calls,
         "input_tokens": (record.input_tokens if record else 0) or 0,
         "output_tokens": (record.output_tokens if record else 0) or 0,
-        "cap_reached": spent >= cap,
-        "hard_cap_enforced": True,
+        "cap_reached": cap_enabled and spent >= cap,
+        "hard_cap_enforced": cap_enabled,
     }
 
 

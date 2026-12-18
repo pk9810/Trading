@@ -77,6 +77,15 @@ def test_dashboard_does_not_turn_empty_learning_samples_into_performance():
     assert "${learning.recent_win_rate || 0}% win rate" not in html
 
 
+def test_dashboard_distinguishes_uncapped_llm_usage_from_a_zero_budget():
+    html = api.DASHBOARD_HTML
+
+    assert "const llmUncapped = !llm.hard_cap_enforced;" in html
+    assert "Unlimited by application" in html
+    assert "ACTIVE · NO APP CAP" in html
+    assert "!llmUncapped && llm.cap_reached" in html
+
+
 def test_dashboard_has_responsive_mobile_layout_and_scrollable_tables():
     html = api.DASHBOARD_HTML
 
