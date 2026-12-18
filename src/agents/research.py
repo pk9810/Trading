@@ -23,9 +23,11 @@ class ResearchAgent:
         self.scanned_count = 0
         self.flagged_count = 0
         self._cycle_scanned = 0
+        self._cycle_candidate_cap = 0
         self._cycle_raw_movers = 0
         self._cycle_eligible_movers = 0
         self._cycle_cooldown_skipped = 0
+        self._cycle_activity_deferred = 0
         self._cycle_exploration_eligible = 0
         self._cycle_exploration_selected = 0
         self._recent_flags: dict[str, float] = {}
@@ -33,9 +35,11 @@ class ResearchAgent:
     async def run_scan(self) -> int:
         flagged = 0
         self._cycle_scanned = 0
+        self._cycle_candidate_cap = 0
         self._cycle_raw_movers = 0
         self._cycle_eligible_movers = 0
         self._cycle_cooldown_skipped = 0
+        self._cycle_activity_deferred = 0
         self._cycle_exploration_eligible = 0
         self._cycle_exploration_selected = 0
 
@@ -65,10 +69,12 @@ class ResearchAgent:
             "scan_complete",
             scanned=self._cycle_scanned,
             total_scanned=self.scanned_count,
+            candidate_cap=self._cycle_candidate_cap,
             flagged=flagged,
             raw_movers=self._cycle_raw_movers,
             eligible_movers=self._cycle_eligible_movers,
             cooldown_skipped=self._cycle_cooldown_skipped,
+            activity_deferred=self._cycle_activity_deferred,
             exploration_eligible=self._cycle_exploration_eligible,
             exploration_selected=self._cycle_exploration_selected,
         )
@@ -84,10 +90,14 @@ class ResearchAgent:
         batch = await adapter.scan_market_batch(trading_session=trading_session)
         self._cycle_scanned += len(batch)
 
-        candidates, selection = self._select_candidates(batch, now=time())
+        candidates, selection = self._select_candidates(
+            batch, now=time(), limit=adapter.analysis_request_budget()
+        )
+        self._cycle_candidate_cap = selection["candidate_cap"]
         self._cycle_raw_movers += selection["raw_movers"]
         self._cycle_eligible_movers += selection["eligible_movers"]
         self._cycle_cooldown_skipped += selection["cooldown_skipped"]
+        self._cycle_activity_deferred += selection["activity_deferred"]
         self._cycle_exploration_eligible += selection["exploration_eligible"]
         self._cycle_exploration_selected += selection["exploration_selected"]
         mover_symbols = {
@@ -128,7 +138,10 @@ class ResearchAgent:
         self, batch: list[dict], now: float, limit: int | None = None
     ) -> tuple[list[dict], dict[str, int]]:
         """Fill deep-analysis slots with eligible movers, least recently published first."""
-        ranked = [item for item in batch if self._is_mover(item)]
+        raw = [item for item in batch if self._is_mover(item)]
+        # A current quote does not imply current bars. Defer only explicit stale
+        # snapshot activity; AnalyzeAgent still performs the authoritative check.
+        ranked = [item for item in raw if not item.get("snapshot_activity_stale", False)]
         ranked.sort(key=self._mover_strength, reverse=True)
 
         # Apply cooldown before the cap: recently published leaders must not consume
@@ -147,32 +160,54 @@ class ResearchAgent:
         cap = settings.scan_max_flagged if limit is None else max(0, limit)
         selected = eligible[:cap]
         return selected, {
-            "raw_movers": len(ranked),
+            "raw_movers": len(raw),
             "eligible_movers": len(eligible),
             "cooldown_skipped": len(ranked) - len(eligible),
+            "activity_deferred": len(raw) - len(ranked),
         }
 
     def _select_candidates(
-        self, batch: list[dict], now: float
+        self, batch: list[dict], now: float, limit: int | None = None
     ) -> tuple[list[tuple[dict, str]], dict[str, int]]:
         """Combine mover discovery with bounded full-universe exploration."""
-        exploration_limit = max(0, min(EXPLORATION_SLOTS, settings.scan_max_flagged))
-        mover_limit = max(0, settings.scan_max_flagged - exploration_limit)
+        cap = (
+            settings.scan_max_flagged
+            if limit is None
+            else min(settings.scan_max_flagged, max(0, limit))
+        )
+        reserved_exploration = max(0, min(EXPLORATION_SLOTS, cap))
+        mover_limit = max(0, cap - reserved_exploration)
         movers, stats = self._select_movers(batch, now, limit=mover_limit)
+        # Do not waste slots when too few movers are usable. Reserved exploration
+        # capacity remains intact, while unused mover capacity joins the rotation.
+        exploration_limit = max(0, cap - len(movers))
 
-        exploration = [
+        exploration_pool = [
             item for item in batch
             if not self._is_mover(item)
             and now - self._recent_flags.get(item["symbol"], 0) >= CANDIDATE_COOLDOWN_SECONDS
         ]
-        # Stable snapshot order is the rotation tie-breaker. A published symbol moves
-        # behind every never-published symbol and cannot re-enter until its cooldown.
-        exploration.sort(key=lambda item: self._recent_flags.get(item["symbol"], 0))
+        exploration = [
+            item for item in exploration_pool
+            if not item.get("snapshot_activity_stale", False)
+        ]
+        # Never-published and longest-waiting names retain priority. Within those
+        # groups, analyze near-movers before arbitrary flat snapshot order.
+        exploration.sort(
+            key=lambda item: (
+                self._recent_flags.get(item["symbol"], 0),
+                -self._mover_strength(item),
+            )
+        )
         selected_exploration = exploration[:exploration_limit]
         candidates = [(item, "mover") for item in movers]
         candidates.extend((item, "universe_rotation") for item in selected_exploration)
         stats.update(
             {
+                "activity_deferred": (
+                    stats["activity_deferred"] + len(exploration_pool) - len(exploration)
+                ),
+                "candidate_cap": cap,
                 "exploration_eligible": len(exploration),
                 "exploration_selected": len(selected_exploration),
             }

@@ -18,6 +18,7 @@ from src.markets.alpaca.sessions import (
 from src.markets.alpaca.universe import UniverseManager
 from src.markets.base import MarketAdapter
 from src.markets.errors import BrokerDataUnavailable, MarketDataUnavailable
+from src.markets.freshness import MAX_ANALYSIS_BAR_AGE
 from src.models.schemas import (
     Bar,
     MarketType,
@@ -30,6 +31,7 @@ from src.models.schemas import (
 )
 
 EXTENDED_QUOTE_MAX_AGE = timedelta(minutes=15)
+DOWNSTREAM_DATA_REQUEST_RESERVE = 20
 TERMINAL_ORDER_STATUSES = {"filled", "canceled", "rejected", "expired"}
 FEE_ACTIVITY_TYPES = {"FEE", "TAF", "CAT", "REG", "DIVFEE", "CFEE"}
 
@@ -52,6 +54,39 @@ class AlpacaAdapter(MarketAdapter):
         self._calendar_start: date | None = None
         self._calendar_end: date | None = None
         self._calendar_fetched_at: datetime | None = None
+        self._data_rate_limit = 200
+        self._data_rate_remaining = 200
+        self._data_rate_reset = 0
+        self._last_snapshot_request_count = 0
+
+    def _observe_data_rate_limit(self, headers) -> None:
+        """Track the conservative remaining budget reported by Alpaca data responses."""
+        try:
+            limit = int(headers.get("x-ratelimit-limit", self._data_rate_limit))
+            remaining = int(headers["x-ratelimit-remaining"])
+            reset = int(headers["x-ratelimit-reset"])
+        except (KeyError, TypeError, ValueError):
+            return
+        now = int(datetime.now(UTC).timestamp())
+        self._data_rate_limit = max(1, limit)
+        if reset > self._data_rate_reset or self._data_rate_reset <= now:
+            self._data_rate_reset = reset
+            self._data_rate_remaining = max(0, remaining)
+        elif reset == self._data_rate_reset:
+            self._data_rate_remaining = min(
+                self._data_rate_remaining, max(0, remaining)
+            )
+
+    def analysis_request_budget(self, now: datetime | None = None) -> int:
+        """Candidate bar budget after reserving the next scan and downstream requests."""
+        current = now or datetime.now(UTC)
+        remaining = (
+            self._data_rate_limit
+            if current.timestamp() >= self._data_rate_reset
+            else self._data_rate_remaining
+        )
+        reserved = self._last_snapshot_request_count + DOWNSTREAM_DATA_REQUEST_RESERVE
+        return max(0, remaining - reserved)
 
     def is_market_open(self) -> bool:
         return self._routing_session() is not MarketSession.CLOSED
@@ -121,6 +156,7 @@ class AlpacaAdapter(MarketAdapter):
             )
         except Exception as exc:
             raise MarketDataUnavailable(f"Quote request failed for {symbol}: {exc}") from exc
+        self._observe_data_rate_limit(getattr(resp, "headers", {}))
         if resp.status_code != 200:
             raise MarketDataUnavailable(f"{feed} quote returned HTTP {resp.status_code}")
         data = (resp.json() or {}).get("quote") or {}
@@ -142,6 +178,7 @@ class AlpacaAdapter(MarketAdapter):
             f"{self._data_base}/v2/stocks/{symbol}/quotes/latest",
             params={"feed": session.data_feed},
         )
+        self._observe_data_rate_limit(getattr(resp, "headers", {}))
         if resp.status_code != 200:
             raise RuntimeError(f"{session.data_feed} quote returned HTTP {resp.status_code}")
         data = resp.json().get("quote") or {}
@@ -177,6 +214,7 @@ class AlpacaAdapter(MarketAdapter):
                 params={"symbols": symbol, "limit": limit, "include_content": False},
                 timeout=8.0,
             )
+            self._observe_data_rate_limit(getattr(resp, "headers", {}))
             if resp.status_code != 200:
                 logger.warning("alpaca_news_http", symbol=symbol, status=resp.status_code)
                 return []
@@ -254,6 +292,7 @@ class AlpacaAdapter(MarketAdapter):
                 )
             except Exception as exc:
                 raise MarketDataUnavailable(f"Bar request failed for {symbol}: {exc}") from exc
+            self._observe_data_rate_limit(getattr(resp, "headers", {}))
             if resp.status_code != 200:
                 raise MarketDataUnavailable(
                     f"Bars for {symbol} returned HTTP {resp.status_code}"
@@ -311,6 +350,7 @@ class AlpacaAdapter(MarketAdapter):
         dropped_price = 0
         missing = 0
         chunks = [symbols[i : i + chunk_size] for i in range(0, len(symbols), chunk_size)]
+        self._last_snapshot_request_count = len(chunks)
         sem = asyncio.Semaphore(8)
 
         async def fetch_chunk(chunk: list[str]) -> tuple[list[dict], int, int]:
@@ -323,6 +363,7 @@ class AlpacaAdapter(MarketAdapter):
                         f"{self._data_base}/v2/stocks/snapshots",
                         params={"symbols": ",".join(chunk), "feed": session.data_feed},
                     )
+                    self._observe_data_rate_limit(getattr(resp, "headers", {}))
                     if resp.status_code != 200:
                         logger.warning("snapshot_http", status=resp.status_code, body=resp.text[:200])
                         return parsed, dropped, len(chunk)
@@ -364,6 +405,21 @@ class AlpacaAdapter(MarketAdapter):
             feed=session.data_feed,
         )
         return results
+
+    @staticmethod
+    def _snapshot_activity_stale(minute: dict) -> bool:
+        """Identify only explicit stale activity; bar freshness remains authoritative."""
+        raw_timestamp = minute.get("t")
+        if not raw_timestamp:
+            return False
+        try:
+            timestamp = datetime.fromisoformat(str(raw_timestamp))
+            if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                return False
+            age = datetime.now(UTC) - timestamp.astimezone(UTC)
+        except (TypeError, ValueError):
+            return False
+        return age > MAX_ANALYSIS_BAR_AGE["1H"]
 
     def _parse_snapshot(
         self,
@@ -449,6 +505,7 @@ class AlpacaAdapter(MarketAdapter):
             "momentum_pct": round(momentum_pct, 2),
             "volume_change_pct": round(volume_change_pct, 2),
             "volatility_pct": round(volatility_pct, 2),
+            "snapshot_activity_stale": self._snapshot_activity_stale(minute),
         }
 
     async def scan_market(self) -> list[Quote]:

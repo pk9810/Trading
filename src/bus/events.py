@@ -10,6 +10,8 @@ from src.models.schemas import EventType, TradeEvent
 
 STREAM_KEY = "trade_events"
 CONSUMER_GROUP = "ai_trader_workers"
+# A maximum-size candidate scan plus its downstream events must not trim pending work.
+EVENT_STREAM_MAXLEN = 2_000
 
 
 class EventBus:
@@ -35,7 +37,7 @@ class EventBus:
         assert self._redis
         data = event.model_dump(mode="json")
         msg_id = await self._redis.xadd(
-            STREAM_KEY, {"data": json.dumps(data)}, maxlen=200, approximate=True
+            STREAM_KEY, {"data": json.dumps(data)}, maxlen=EVENT_STREAM_MAXLEN, approximate=True
         )
         logger.info(
             "event_published",

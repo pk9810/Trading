@@ -135,6 +135,9 @@ class TestConfigSafetyDefaults:
         assert s.scan_interval == 30
         assert s.scan_batch_size == 0
         assert s.scan_universe_size == 0
+        assert s.scan_max_flagged == 200
+        assert s.flag_score_threshold == 60
+        assert s.top_setup_score_threshold == 70
 
 
 class TestBacktestGate:

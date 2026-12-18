@@ -71,3 +71,25 @@ def test_extended_snapshot_uses_midpoint_and_ignores_session_reset_volume_drop(m
     assert parsed is not None
     assert parsed["price"] == 51
     assert parsed["volume_change_pct"] == 0
+
+
+def test_snapshot_marks_only_explicitly_stale_minute_activity(monkeypatch):
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_min_daily_volume", 0)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_min_dollar_volume", 0)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_max_spread_pct", 5.0)
+    adapter = AlpacaAdapter()
+    meta = SymbolMeta(symbol="AAPL", market=MarketType.US_EQUITY, sector="Technology")
+    snap = _snap()
+
+    snap["minuteBar"]["t"] = (
+        datetime.now(timezone.utc) - timedelta(hours=3)
+    ).isoformat()
+    stale = adapter._parse_snapshot("AAPL", snap, meta)
+    snap["minuteBar"]["t"] = datetime.now(timezone.utc).isoformat()
+    fresh = adapter._parse_snapshot("AAPL", snap, meta)
+    snap["minuteBar"].pop("t")
+    unknown = adapter._parse_snapshot("AAPL", snap, meta)
+
+    assert stale is not None and stale["snapshot_activity_stale"] is True
+    assert fresh is not None and fresh["snapshot_activity_stale"] is False
+    assert unknown is not None and unknown["snapshot_activity_stale"] is False
