@@ -1,4 +1,5 @@
 import json
+import math
 from datetime import datetime
 
 from sqlalchemy import select
@@ -9,6 +10,15 @@ from src.learning.adaptive import is_canned_insight, lesson_from_close, persist_
 from src.logging_config import logger
 from src.models.db import AgentMemo, RuleProposal, SystemKPI, TradeJournal, TradeRecord, async_session
 from src.models.schemas import EventType, TradeEvent
+
+
+def performance_health(trade_count: int, expectancy_r: float) -> str:
+    """Describe evidence quality without equating a win rate with system health."""
+    if trade_count < 30 or not math.isfinite(expectancy_r):
+        return "INSUFFICIENT_EVIDENCE"
+    if expectancy_r <= 0:
+        return "NEEDS_REVIEW"
+    return "OBSERVING"
 
 
 class LearnAgent:
@@ -410,7 +420,7 @@ Both booleans must be JSON booleans. Do not include markdown or extra keys."""
         kpi.win_rate = round(win_rate, 2)
         kpi.avg_risk_per_trade = round(avg_risk, 2)
         kpi.expectancy = round(avg_r, 2)
-        kpi.system_health = "GOOD" if win_rate >= 50 else "NEEDS_REVIEW"
+        kpi.system_health = performance_health(len(closed), avg_r)
         kpi.updated_at = datetime.utcnow()
 
     async def get_snapshot(self) -> dict:
@@ -440,7 +450,7 @@ Both booleans must be JSON booleans. Do not include markdown or extra keys."""
                 "win_rate": 0.0,
                 "avg_risk_per_trade": settings.risk_per_trade * 100,
                 "expectancy": 0.0,
-                "system_health": "GOOD",
+                "system_health": performance_health(0, 0.0),
                 "journals": journal_rows,
                 **adaptive,
             }

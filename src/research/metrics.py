@@ -15,12 +15,22 @@ class Summary:
     status: str
     initial_cash: Decimal
     final_equity: Decimal | None
+    total_return: float | None
     cagr: float | None
     sharpe: float | None
+    sortino: float | None
     profit_factor: float | None
     max_drawdown: float | None
     trade_count: int
+    net_expectancy: Decimal | None
+    win_rate: float | None
+    average_win: Decimal | None
+    average_loss: Decimal | None
+    payoff_ratio: float | None
+    gross_pnl: Decimal
+    net_pnl: Decimal
     total_fees: Decimal
+    fees_to_gross_profit: float | None
     observed_days: int
     reasons: tuple[str, ...]
 
@@ -59,6 +69,16 @@ def _sharpe(daily: tuple[DailyEquity, ...]) -> float | None:
     return mean(returns) / deviation * math.sqrt(252)
 
 
+def _sortino(daily: tuple[DailyEquity, ...]) -> float | None:
+    returns = _returns(daily)
+    if len(returns) < 2:
+        return None
+    downside_deviation = math.sqrt(mean(min(value, 0.0) ** 2 for value in returns))
+    if downside_deviation == 0:
+        return None
+    return mean(returns) / downside_deviation * math.sqrt(252)
+
+
 def _cagr(daily: tuple[DailyEquity, ...], initial_cash: Decimal) -> float | None:
     complete = [point for point in daily if point.equity is not None]
     if len(complete) < 2 or initial_cash <= 0 or complete[-1].equity <= 0:
@@ -95,12 +115,28 @@ def summarize(
 ) -> Summary:
     complete = [point for point in daily if point.equity is not None]
     final_equity = complete[-1].equity if complete else None
-    wins = sum((trade.net_pnl for trade in trades if trade.net_pnl > 0), Decimal(0))
-    losses = sum((-trade.net_pnl for trade in trades if trade.net_pnl < 0), Decimal(0))
+    winning_trades = [trade for trade in trades if trade.net_pnl > 0]
+    losing_trades = [trade for trade in trades if trade.net_pnl < 0]
+    wins = sum((trade.net_pnl for trade in winning_trades), Decimal(0))
+    losses = sum((-trade.net_pnl for trade in losing_trades), Decimal(0))
     profit_factor = float(wins / losses) if losses > 0 else None
     sharpe = _sharpe(daily)
+    sortino = _sortino(daily)
     cagr = _cagr(daily, config.initial_cash)
     drawdown = _max_drawdown(daily, config.initial_cash)
+    gross_pnl = sum((trade.gross_pnl for trade in trades), Decimal(0))
+    net_pnl = sum((trade.net_pnl for trade in trades), Decimal(0))
+    gross_profit = sum(
+        (trade.gross_pnl for trade in trades if trade.gross_pnl > 0), Decimal(0)
+    )
+    closed_trade_fees = sum((trade.fees for trade in trades), Decimal(0))
+    total_fees = (
+        sum((fill.fee for fill in fills), Decimal(0))
+        if fills is not None
+        else closed_trade_fees
+    )
+    average_win = wins / len(winning_trades) if winning_trades else None
+    average_loss = losses / len(losing_trades) if losing_trades else None
 
     reasons = list(data_errors)
     if len(trades) < config.minimum_trades:
@@ -123,15 +159,31 @@ def summarize(
         status=status,
         initial_cash=config.initial_cash,
         final_equity=final_equity,
+        total_return=(
+            float((final_equity - config.initial_cash) / config.initial_cash)
+            if final_equity is not None
+            else None
+        ),
         cagr=cagr,
         sharpe=sharpe,
+        sortino=sortino,
         profit_factor=profit_factor,
         max_drawdown=drawdown,
         trade_count=len(trades),
-        total_fees=(
-            sum((fill.fee for fill in fills), Decimal(0))
-            if fills is not None
-            else sum((trade.fees for trade in trades), Decimal(0))
+        net_expectancy=net_pnl / len(trades) if trades else None,
+        win_rate=len(winning_trades) / len(trades) if trades else None,
+        average_win=average_win,
+        average_loss=average_loss,
+        payoff_ratio=(
+            float(average_win / average_loss)
+            if average_win is not None and average_loss is not None and average_loss > 0
+            else None
+        ),
+        gross_pnl=gross_pnl,
+        net_pnl=net_pnl,
+        total_fees=total_fees,
+        fees_to_gross_profit=(
+            float(closed_trade_fees / gross_profit) if gross_profit > 0 else None
         ),
         observed_days=len(complete),
         reasons=tuple(reasons),

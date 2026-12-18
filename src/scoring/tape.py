@@ -481,7 +481,10 @@ def read_tape(bars) -> dict:
     for i in range(1, len(close)):
         if close[i - 1]:
             ret.append((close[i] - close[i - 1]) / close[i - 1])
-    vol = (sum(r * r for r in ret[-20:]) / max(len(ret[-20:]), 1)) ** 0.5 * (252 ** 0.5) if ret else 0.0
+    bar_vol = (sum(r * r for r in ret[-20:]) / max(len(ret[-20:]), 1)) ** 0.5 if ret else 0.0
+    # Kept for deterministic stance compatibility. It is not a valid annualized
+    # volatility estimate unless the bar timeframe and session calendar are known.
+    legacy_vol_scale = bar_vol * (252 ** 0.5)
     last_range = (high[-1] - low[-1]) if high and low else 0.0
     streak = 0
     if len(close) >= 2:
@@ -512,7 +515,8 @@ def read_tape(bars) -> dict:
         "atr": atr,
         "atr_pct": atr / last * 100 if last else 0.0,
         "atr_wilder": atr_wilder(high, low, close),
-        "ann_vol": vol * 100,
+        "bar_vol": bar_vol * 100,
+        "ann_vol": legacy_vol_scale * 100,
         "hi20": hi20,
         "lo20": lo20,
         "donchian_pos": round(donchian_pos, 3),

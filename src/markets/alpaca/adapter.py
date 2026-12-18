@@ -1032,16 +1032,52 @@ class AlpacaAdapter(MarketAdapter):
     async def reconcile_protective_stop(
         self, symbol: str, direction: TradeDirection, quantity: float, stop_price: float
     ) -> bool:
-        """Ensure the actual filled quantity is protected at the rebased stop."""
+        """Reconcile an existing entry's attached stop; never create one here."""
+        return await self._reconcile_protective_stop(
+            symbol, direction, quantity, stop_price, create_missing=False
+        )
+
+    async def restore_protective_stop(
+        self, symbol: str, direction: TradeDirection, quantity: float, stop_price: float
+    ) -> bool:
+        """Restore protection for an existing position after cancellation or partial exit."""
+        return await self._reconcile_protective_stop(
+            symbol, direction, quantity, stop_price, create_missing=True
+        )
+
+    async def _reconcile_protective_stop(
+        self,
+        symbol: str,
+        direction: TradeDirection,
+        quantity: float,
+        stop_price: float,
+        *,
+        create_missing: bool,
+        order_type: str = "stop",
+        limit_price: float | None = None,
+        time_in_force: str = "day",
+    ) -> bool:
         if (
             not math.isfinite(quantity)
             or quantity < 1
             or abs(quantity - round(quantity)) > 1e-9
             or not math.isfinite(stop_price)
             or stop_price <= 0
+            or order_type not in {"stop", "stop_limit"}
+            or time_in_force not in {"day", "gtc"}
+            or (
+                order_type == "stop_limit"
+                and (
+                    limit_price is None
+                    or not math.isfinite(limit_price)
+                    or limit_price <= 0
+                )
+            )
         ):
             return False
         expected_side = "sell" if direction == TradeDirection.LONG else "buy"
+        rounded_quantity = str(round(quantity))
+        rounded_stop = str(round(float(stop_price), 2))
         try:
             resp = await self._client.get(
                 f"{self._base}/v2/orders",
@@ -1049,33 +1085,64 @@ class AlpacaAdapter(MarketAdapter):
             )
             if resp.status_code != 200:
                 return False
+            rows = resp.json() or []
+            if not isinstance(rows, list):
+                return False
             stops = [
                 row
-                for row in (resp.json() or [])
+                for row in rows
                 if row.get("side") == expected_side
                 and row.get("type") in {"stop", "stop_limit"}
                 and row.get("status") not in TERMINAL_ORDER_STATUSES
             ]
-            if len(stops) != 1:
+            if len(stops) > 1:
                 logger.error("broker_stop_requires_reconciliation", symbol=symbol, count=len(stops))
                 return False
-            stop = stops[0]
-            order_id = stop.get("id")
-            if not order_id:
+
+            if stops:
+                order_id = stops[0].get("id")
+                if not order_id:
+                    return False
+                existing_qty = float(stops[0].get("qty") or 0)
+                existing_stop = float(stops[0].get("stop_price") or 0)
+                if (
+                    abs(existing_qty - quantity) <= 1e-9
+                    and abs(existing_stop - round(float(stop_price), 2)) <= 1e-9
+                ):
+                    return True
+                payload = {"qty": rounded_quantity, "stop_price": rounded_stop}
+                response = await self._client.patch(
+                    f"{self._base}/v2/orders/{order_id}", json=payload
+                )
+            elif create_missing:
+                payload = {
+                    "symbol": symbol,
+                    "qty": rounded_quantity,
+                    "side": expected_side,
+                    "type": order_type,
+                    "stop_price": rounded_stop,
+                    "time_in_force": time_in_force,
+                }
+                if order_type == "stop_limit":
+                    payload["limit_price"] = str(round(float(limit_price), 2))
+                response = await self._client.post(f"{self._base}/v2/orders", json=payload)
+            else:
+                logger.error("broker_stop_requires_reconciliation", symbol=symbol, count=0)
                 return False
-            payload = {
-                "qty": str(round(quantity)),
-                "stop_price": str(round(float(stop_price), 2)),
-            }
-            patch = await self._client.patch(f"{self._base}/v2/orders/{order_id}", json=payload)
-            if patch.status_code != 200:
-                logger.warning("broker_stop_patch_http", symbol=symbol, status=patch.status_code)
+
+            if response.status_code not in (200, 201):
+                logger.warning(
+                    "broker_stop_reconcile_http", symbol=symbol, status=response.status_code
+                )
                 return False
-            latest = patch.json() or {}
+            latest = response.json() or {}
             actual_qty = float(latest.get("qty") or 0)
             actual_stop = float(latest.get("stop_price") or 0)
             return (
-                latest.get("status") not in TERMINAL_ORDER_STATUSES
+                bool(latest.get("id"))
+                and latest.get("status") not in TERMINAL_ORDER_STATUSES
+                and latest.get("side") == expected_side
+                and latest.get("type") in {"stop", "stop_limit"}
                 and abs(actual_qty - quantity) <= 1e-9
                 and abs(actual_stop - round(float(stop_price), 2)) <= 1e-9
             )
@@ -1140,9 +1207,21 @@ class AlpacaAdapter(MarketAdapter):
         return await self._close_extended_position(symbol, session)
 
     async def _close_regular_position(self, symbol: str) -> OrderResult:
+        orders = await self._open_symbol_orders(symbol)
+        if orders is None:
+            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+        stops = [
+            row
+            for row in orders
+            if row.get("type") in {"stop", "stop_limit"}
+            and row.get("status") not in TERMINAL_ORDER_STATUSES
+        ]
+        if not await self._cancel_symbol_orders(symbol, orders=orders):
+            await self._restore_regular_stops(symbol, stops)
+            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+
+        result = OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
         try:
-            if not await self._cancel_symbol_orders(symbol):
-                return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
             resp = await self._client.delete(
                 f"{self._base}/v2/positions/{symbol}",
                 params={"cancel_orders": "true"},
@@ -1152,25 +1231,90 @@ class AlpacaAdapter(MarketAdapter):
                 order_id = data.get("id") or f"close-{symbol}"
                 if order_id and not str(order_id).startswith("close-"):
                     data = await self._wait_for_fill(order_id, data)
-                return OrderResult(
+                result = OrderResult(
                     order_id=order_id,
                     symbol=symbol,
                     status=data.get("status", "closed"),
                     filled_price=float(data.get("filled_avg_price") or 0) or None,
                     filled_qty=float(data.get("filled_qty") or 0) or None,
                 )
-            if resp.status_code == 404:
+            elif resp.status_code == 404:
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="filled")
+            else:
+                logger.warning(
+                    "alpaca_close_failed",
+                    symbol=symbol,
+                    status=resp.status_code,
+                    body=resp.text[:300],
+                )
         except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_close_failed", symbol=symbol, error=str(e))
-            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-        logger.warning(
-            "alpaca_close_failed",
-            symbol=symbol,
-            status=resp.status_code,
-            body=resp.text[:300],
-        )
-        return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+
+        # A close may fail, remain ambiguous, or fill only part of the position.
+        # Restore the captured stop for whatever quantity actually remains.
+        if not await self._restore_regular_stops(symbol, stops) and result.status in {
+            "filled",
+            "closed",
+        }:
+            result = OrderResult(
+                order_id=result.order_id,
+                symbol=symbol,
+                status="failed",
+                filled_price=result.filled_price,
+                filled_qty=result.filled_qty,
+                filled_at=result.filled_at,
+                client_order_id=result.client_order_id,
+            )
+        return result
+
+    async def _restore_regular_stops(self, symbol: str, stops: list[dict]) -> bool:
+        if not stops:
+            return True
+        if len(stops) != 1:
+            logger.error("broker_stop_restore_ambiguous", symbol=symbol, count=len(stops))
+            return False
+        stop = stops[0]
+        try:
+            resp = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+            if resp.status_code == 404:
+                return True
+            if resp.status_code != 200:
+                logger.error("broker_stop_restore_position_http", symbol=symbol, status=resp.status_code)
+                return False
+            signed_qty = float((resp.json() or {}).get("qty") or 0)
+            if not math.isfinite(signed_qty):
+                return False
+            if signed_qty == 0:
+                return True
+            direction = TradeDirection.LONG if signed_qty > 0 else TradeDirection.SHORT
+            expected_side = "sell" if direction == TradeDirection.LONG else "buy"
+            if stop.get("side") != expected_side:
+                logger.error("broker_stop_restore_side_mismatch", symbol=symbol)
+                return False
+            restored = await self._reconcile_protective_stop(
+                symbol,
+                direction,
+                abs(signed_qty),
+                float(stop.get("stop_price") or 0),
+                create_missing=True,
+                order_type=str(stop.get("type") or "stop"),
+                limit_price=(
+                    float(stop["limit_price"])
+                    if stop.get("type") == "stop_limit" and stop.get("limit_price") is not None
+                    else None
+                ),
+                time_in_force=(
+                    stop.get("time_in_force")
+                    if stop.get("time_in_force") in {"day", "gtc"}
+                    else "day"
+                ),
+            )
+            if not restored:
+                logger.error("broker_stop_restore_failed", symbol=symbol)
+            return restored
+        except Exception as exc:  # noqa: BLE001
+            logger.error("broker_stop_restore_failed", symbol=symbol, error=str(exc))
+            return False
 
     async def _close_extended_position(
         self, symbol: str, session: MarketSession
@@ -1240,7 +1384,7 @@ class AlpacaAdapter(MarketAdapter):
             logger.warning("alpaca_close_failed", symbol=symbol, error=str(e))
         return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
 
-    async def _cancel_symbol_orders(self, symbol: str) -> bool:
+    async def _open_symbol_orders(self, symbol: str) -> list[dict] | None:
         try:
             resp = await self._client.get(
                 f"{self._base}/v2/orders",
@@ -1248,8 +1392,25 @@ class AlpacaAdapter(MarketAdapter):
             )
             if resp.status_code != 200:
                 logger.warning("alpaca_open_orders_http", symbol=symbol, status=resp.status_code)
-                return False
-            for order in resp.json() or []:
+                return None
+            rows = resp.json() or []
+            if not isinstance(rows, list):
+                logger.warning("alpaca_open_orders_malformed", symbol=symbol)
+                return None
+            return rows
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("alpaca_open_orders_failed", symbol=symbol, error=str(exc))
+            return None
+
+    async def _cancel_symbol_orders(
+        self, symbol: str, orders: list[dict] | None = None
+    ) -> bool:
+        if orders is None:
+            orders = await self._open_symbol_orders(symbol)
+        if orders is None:
+            return False
+        try:
+            for order in orders:
                 order_id = order.get("id")
                 if not order_id:
                     continue

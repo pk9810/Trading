@@ -1,4 +1,4 @@
-"""Walk-forward train on Alpaca hourly bars using the live score + exit rules."""
+"""Legacy in-sample, gross-PnL study on Alpaca bars; not walk-forward validation."""
 
 from __future__ import annotations
 
@@ -202,8 +202,9 @@ def fit_report(trades: list[SimTrade], symbols_ok: int, symbols_tried: int) -> d
     chart = {k: _stats(v) for k, v in by_tag.items()}
     pull = chart.get("pullback") or {}
     lesson = (
-        f"Alpaca {symbols_ok}/{symbols_tried} names, {overall['n']} simulated trades, "
-        f"WR {overall['win_rate']:.1f}%, EV {overall['expectancy']:.2f}R. "
+        f"Legacy in-sample gross Alpaca study: {symbols_ok}/{symbols_tried} names, "
+        f"{overall['n']} simulated trades, WR {overall['win_rate']:.1f}%, "
+        f"gross EV {overall['expectancy']:.2f}R (not walk-forward or after-cost evidence). "
         f"Score floor {best_floor}. Candle confirm {'ON' if require_candle else 'off'}."
         + (
             f" Pullback EV {pull.get('expectancy')}R."

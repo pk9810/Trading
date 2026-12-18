@@ -478,7 +478,7 @@ async def test_regular_cleanup_cancels_orders_even_without_a_position(monkeypatc
     patch_session(monkeypatch, adapter, MarketSession.REGULAR)
     canceled = []
 
-    async def cancel_symbol_orders(symbol):
+    async def cancel_symbol_orders(symbol, orders=None):
         canceled.append(symbol)
         return True
 
@@ -486,10 +486,191 @@ async def test_regular_cleanup_cancels_orders_even_without_a_position(monkeypatc
         assert url.endswith("/v2/positions/AAPL")
         return FakeResponse(404)
 
+    async def open_orders(_symbol):
+        return []
+
+    monkeypatch.setattr(adapter, "_open_symbol_orders", open_orders)
     monkeypatch.setattr(adapter, "_cancel_symbol_orders", cancel_symbol_orders)
     monkeypatch.setattr(adapter._client, "delete", delete)
     result = await adapter.close_position("AAPL")
 
     assert canceled == ["AAPL"]
     assert result.status == "filled"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_regular_close_restores_stop_for_remaining_quantity(monkeypatch):
+    adapter = AlpacaAdapter()
+    patch_session(monkeypatch, adapter, MarketSession.REGULAR)
+    original_stop = {
+        "id": "stop-1",
+        "side": "sell",
+        "type": "stop",
+        "status": "new",
+        "stop_price": "95.00",
+        "time_in_force": "day",
+    }
+    restored = []
+
+    async def open_orders(_symbol):
+        return [original_stop]
+
+    async def cancel_and_fetch(_order_id, data):
+        return {**data, "status": "canceled"}
+
+    async def delete(_url, **_kwargs):
+        return FakeResponse(500, text="close unavailable")
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return FakeResponse(200, {"qty": "6"})
+        if url.endswith("/v2/orders"):
+            return FakeResponse(200, [])
+        raise AssertionError(url)
+
+    async def post(_url, json):
+        restored.append(json)
+        return FakeResponse(
+            201,
+            {
+                "id": "stop-2",
+                "side": "sell",
+                "type": "stop",
+                "status": "new",
+                "qty": json["qty"],
+                "stop_price": json["stop_price"],
+            },
+        )
+
+    monkeypatch.setattr(adapter, "_open_symbol_orders", open_orders)
+    monkeypatch.setattr(adapter, "_cancel_and_fetch", cancel_and_fetch)
+    monkeypatch.setattr(adapter._client, "delete", delete)
+    monkeypatch.setattr(adapter._client, "get", get)
+    monkeypatch.setattr(adapter._client, "post", post)
+
+    result = await adapter.close_position("AAPL")
+
+    assert result.status == "failed"
+    assert restored == [
+        {
+            "symbol": "AAPL",
+            "qty": "6",
+            "side": "sell",
+            "type": "stop",
+            "stop_price": "95.0",
+            "time_in_force": "day",
+        }
+    ]
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_partial_regular_close_restores_residual_stop(monkeypatch):
+    adapter = AlpacaAdapter()
+    patch_session(monkeypatch, adapter, MarketSession.REGULAR)
+    original_stop = {
+        "id": "stop-1",
+        "side": "sell",
+        "type": "stop",
+        "status": "new",
+        "stop_price": "95.00",
+        "time_in_force": "day",
+    }
+    restored = []
+
+    async def open_orders(_symbol):
+        return [original_stop]
+
+    async def cancel_and_fetch(_order_id, data):
+        return {**data, "status": "canceled"}
+
+    async def delete(_url, **_kwargs):
+        return FakeResponse(200, filled(order_id="close-1", qty=4, price=100))
+
+    async def wait_for_fill(_order_id, data):
+        return data
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return FakeResponse(200, {"qty": "6"})
+        if url.endswith("/v2/orders"):
+            return FakeResponse(200, [])
+        raise AssertionError(url)
+
+    async def post(_url, json):
+        restored.append(json)
+        return FakeResponse(
+            201,
+            {
+                "id": "stop-2",
+                "side": "sell",
+                "type": "stop",
+                "status": "new",
+                "qty": json["qty"],
+                "stop_price": json["stop_price"],
+            },
+        )
+
+    monkeypatch.setattr(adapter, "_open_symbol_orders", open_orders)
+    monkeypatch.setattr(adapter, "_cancel_and_fetch", cancel_and_fetch)
+    monkeypatch.setattr(adapter._client, "delete", delete)
+    monkeypatch.setattr(adapter, "_wait_for_fill", wait_for_fill)
+    monkeypatch.setattr(adapter._client, "get", get)
+    monkeypatch.setattr(adapter._client, "post", post)
+
+    result = await adapter.close_position("AAPL")
+
+    assert result.status == "filled"
+    assert result.filled_qty == 4
+    assert restored[0]["qty"] == "6"
+    assert restored[0]["stop_price"] == "95.0"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_flat_regular_close_does_not_recreate_stop(monkeypatch):
+    adapter = AlpacaAdapter()
+    patch_session(monkeypatch, adapter, MarketSession.REGULAR)
+    original_stop = {
+        "id": "stop-1",
+        "side": "sell",
+        "type": "stop",
+        "status": "new",
+        "stop_price": "95.00",
+        "time_in_force": "day",
+    }
+    submitted = []
+
+    async def open_orders(_symbol):
+        return [original_stop]
+
+    async def cancel_and_fetch(_order_id, data):
+        return {**data, "status": "canceled"}
+
+    async def delete(_url, **_kwargs):
+        return FakeResponse(200, filled(order_id="close-1", qty=10, price=100))
+
+    async def wait_for_fill(_order_id, data):
+        return data
+
+    async def get(url, **_kwargs):
+        assert url.endswith("/v2/positions/AAPL")
+        return FakeResponse(404)
+
+    async def post(*args, **kwargs):
+        submitted.append((args, kwargs))
+        raise AssertionError("a flat position must not receive a new stop")
+
+    monkeypatch.setattr(adapter, "_open_symbol_orders", open_orders)
+    monkeypatch.setattr(adapter, "_cancel_and_fetch", cancel_and_fetch)
+    monkeypatch.setattr(adapter._client, "delete", delete)
+    monkeypatch.setattr(adapter, "_wait_for_fill", wait_for_fill)
+    monkeypatch.setattr(adapter._client, "get", get)
+    monkeypatch.setattr(adapter._client, "post", post)
+
+    result = await adapter.close_position("AAPL")
+
+    assert result.status == "filled"
+    assert submitted == []
     await adapter.close()

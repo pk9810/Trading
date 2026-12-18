@@ -128,7 +128,7 @@ class AdaptiveRules:
         )
 
     def apply_train_fit(self, report: dict) -> None:
-        """Retain walk-forward results as historical evidence, not executable parameters."""
+        """Retain the legacy in-sample study as non-binding evidence, never as parameters."""
         self.train_report = dict(report)
         train_lesson = str(report.get("lesson") or "")
         if train_lesson and train_lesson not in self.lessons:

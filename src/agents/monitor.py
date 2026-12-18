@@ -213,10 +213,30 @@ class MonitorAgent:
                     trade.fees = float(item.realized_fees)
                     if item.exits:
                         trade.last_fill_id = item.exits[-1].fill_id
+                    if trade.protection == "broker_stop":
+                        restore_stop = getattr(adapter, "restore_protective_stop", None)
+                        if restore_stop is None:
+                            trade.status = "reconcile"
+                            trade.reconciliation_status = "protection_restore_unsupported"
+                            continue
+                        if not await restore_stop(
+                            trade.symbol,
+                            expected_direction,
+                            float(item.remaining_quantity),
+                            trade.stop_loss,
+                        ):
+                            trade.status = "reconcile"
+                            trade.reconciliation_status = "protection_restore_failed"
+                            logger.error(
+                                "trade_protection_restore_failed",
+                                symbol=trade.symbol,
+                                quantity=float(item.remaining_quantity),
+                            )
+                            continue
                     trade.reconciliation_status = (
                         "partial_exit_reconciled" if item.exits else "reconciled"
                     )
-                    if not prior_status.startswith("protection"):
+                    if not prior_status.startswith("protection") or trade.protection == "broker_stop":
                         trade.status = "open"
 
                     if trade.protection == "unresolved":

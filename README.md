@@ -105,7 +105,7 @@ See `.env.example` for all scan, risk, execution, and scheduler settings.
 
 Each full-universe snapshot scan publishes at most `SCAN_MAX_FLAGGED` candidates, with a default and enforced maximum of 200. Cooldown filtering and explicitly stale snapshot-activity deferral happen before that cap, so recently analyzed leaders and names with previous-session minute bars cannot consume useful slots. Up to 195 slots prioritize eligible movers and 5 are reserved for other snapshot-eligible symbols; unused mover capacity backfills the rotation without exceeding 200 total. Never-published symbols are prioritized over repeats, then the longest-waiting symbols, with mover strength as the tie-breaker so near-movers precede arbitrary flat names. Each published symbol keeps its 10-minute cooldown, and AnalyzeAgent still performs the authoritative hourly-bar freshness check. Alpaca data-response rate headers can lower the actual candidate count to preserve capacity for the next snapshot scan and 20 downstream data requests; the live budget can never raise the 200-candidate hard cap. The paper experiment uses 55/65 score gates under the distinct `score-55-65-paper-v1` lineage; freshness, risk, committee, and execution rules are unchanged. Lower scores increase downstream evaluation coverage but do not guarantee order submission.
 
-`/api/analysis-feed` reports the latest timestamped score and data-rejection records, including whether each candidate came from mover selection or universe rotation.
+`/api/analysis-feed` reports the latest timestamped score and data-rejection records, including whether each candidate came from mover selection or universe rotation. `/api/decision-feed` exposes durable historical-integrity, risk, committee, and execution decisions with their reasons; it supports `limit` and optional `symbol` filters for read-only diagnosis without inferring outcomes from score alone.
 
 ## 24/5 sessions and execution
 
@@ -121,7 +121,7 @@ When paper submission is separately enabled, regular-session entries retain mark
 
 Entries are polled briefly and unfilled remainders are explicitly canceled because Alpaca overnight `day` orders otherwise carry into later sessions. A terminal partial fill creates a trade only for its actual filled quantity and average price. If submission or cancellation is ambiguous, execution attempts to cancel and flatten the symbol instead of recording a normal fill; failure logs require broker reconciliation. Post-submission timeouts, server errors, conflicts, and rate limits are ambiguous rather than clean rejections: their risk remains reserved until client-order-ID recovery establishes the outcome.
 
-**Extended-hours positions do not have broker-attached stops.** The monitor supplies software-side protection using fresh quotes and limit exits. Regular-session positions keep their broker-attached stop. A 60-second monitoring loop, halt, wide spread, gap, closed session, stale feed, or unfilled limit can delay or prevent an exit, so extended-hours protection is not equivalent to a guaranteed broker stop.
+**Extended-hours positions do not have broker-attached stops.** The monitor supplies software-side protection using fresh quotes and limit exits. Regular-session positions keep their broker-attached stop. Reconciliation verifies its quantity and price after partial/external exits, and a failed or partial regular close restores the captured stop for the remaining broker quantity; unresolved protection remains visibly in `reconcile`. A 60-second monitoring loop, halt, wide spread, gap, closed session, stale feed, or unfilled limit can delay or prevent an exit, so software and broker protection are not guarantees against loss.
 
 ## Integrity, accounting, and research evidence
 
@@ -130,13 +130,14 @@ Entries are polled briefly and unfilled remainders are explicitly canceled becau
 - `/api/pnl` requires the Alpaca ledger since account creation and current broker positions. Reconstructed residual quantities and sides must match those positions; mismatches fail closed. The endpoint returns HTTP 503 when authoritative data is unavailable, and the dashboard reports **PnL unavailable** instead of substituting database estimates or zeroes.
 - Dashboard learning statistics require actual nonzero samples. Empty or malformed history displays **Insufficient evidence**, not a 0% win rate or 0R expectancy.
 - `src/research/` is an offline, point-in-time, next-quote bid/ask replay with costs, gap-aware stops, immutable dataset checksums, benchmarks, walk-forward controls, and explicit insufficient-evidence outcomes. It has no broker/network/order path. See [docs/research-replay.md](docs/research-replay.md).
+- The legacy `src/learning/train.py` report is an **in-sample, gross-PnL, long-only study**, not walk-forward or after-cost validation. Its score floor and candle comparison are fitted and reported on the same simulated trades; the dashboard and committee evidence label these limitations explicitly.
 - Passing tests or replay data-integrity checks is not evidence of profitability. A credible strategy decision still requires authentic immutable datasets, adequate out-of-sample samples, and controlled paper parity.
 
 ## Callosum and Kimi
 
 The trading client sends non-streaming requests to `POST {CALLOSUM_BASE_URL}/chat/completions` with the tenant key in `Authorization: Bearer <key>`. Keys are never placed in query strings. Deployment validation sends one minimal streaming request per distinct configured model because Callosum's `GET /v1/models` catalogue can omit models that the completion endpoint accepts.
 
-The shared client uses JSON response mode, one HTTP attempt, and a configured timeout. Usage is recorded in PostgreSQL and checked against the monthly accounting cap before and after every call. Token prices in `src/llm/kimi.py` are conservative internal budget estimates, not a statement of Callosum's actual gateway charges.
+The shared client uses JSON response mode, one HTTP attempt, and a configured timeout. Usage is recorded in PostgreSQL. A positive `LLM_MONTHLY_CAP_USD` enables application-side budget checks before and after calls; the production value of zero disables that application cap without disabling Callosum billing or provider limits. Token prices in `src/llm/kimi.py` are conservative internal budget estimates, not a statement of Callosum's actual gateway charges.
 
 - **Analyst panel:** Kimi may rewrite all four specialist reports for setups above the fixed enrichment threshold. Factual deterministic drafts remain if enrichment fails.
 - **Committee:** Kimi chooses GO/NO-GO and a fraction of the already risk-approved size. Every model failure produces `NO_GO`; there is no deterministic approval fallback.

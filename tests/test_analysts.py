@@ -82,6 +82,8 @@ def test_quant_computes_rr():
     assert any("ATR" in p for p in report.points)
     assert any("Money flow" in p for p in report.points)
     assert any("ADX" in p for p in report.points)
+    assert any("per bar" in p for p in report.points)
+    assert not any("after costs" in p for p in report.points)
     assert len(report.points) >= 4
 
 

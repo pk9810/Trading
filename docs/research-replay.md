@@ -155,11 +155,14 @@ position, issue, data error, benchmark, and dataset/strategy identifiers.
 
 Summary fields are:
 
-- CAGR only when at least 365 elapsed days and positive equity make it meaningful;
-- annualized Sharpe from daily returns (`sqrt(252)`), otherwise `None`;
+- total return, and CAGR only when at least 365 elapsed days and positive equity make it meaningful;
+- annualized Sharpe and zero-target Sortino from daily returns (`sqrt(252)`), otherwise `None`;
 - profit factor from net closed-trade PnL, `None` when there are no losses;
 - maximum drawdown from complete daily equity observations;
-- closed-trade count and total fees.
+- net expectancy per closed trade, win rate, average net win/loss, and payoff ratio;
+- gross and net closed-trade PnL, closed-trade count, total fill fees, and closed-trade fees as a fraction of positive gross trade PnL.
+
+Expectancy and PnL are after modeled entry/exit fees and include dividends where applicable. Bid/ask spread and configured adverse slippage are embedded in execution prices. These statistics describe only the supplied replay; they are not calibrated probabilities or evidence of future profitability.
 
 The default minimum sample is 30 closed trades and 252 complete daily
 observations. Small samples return `status: "insufficient_sample"` with reasons;

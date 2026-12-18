@@ -59,3 +59,5 @@ def test_fit_report_picks_floor_with_sample():
     assert report["min_score"] >= 60
     assert "lesson" in report
     assert report["require_candle"] is True
+    assert "in-sample" in report["lesson"]
+    assert "gross" in report["lesson"]
