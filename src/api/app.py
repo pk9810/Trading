@@ -399,10 +399,16 @@ async def pipeline_status():
                 .group_by(AgentMemo.stage)
             )
         ).all()
+        committee_decisions = 0
+        execution_events = 0
         for stage, n in memo_rows:
             mapped = stage_map.get(stage)
             if mapped:
                 counts[mapped] += n
+            if stage == "committee":
+                committee_decisions += n
+            elif stage == "execute":
+                execution_events += n
         open_trades = await session.scalar(
             select(func.count(TradeRecord.id)).where(TradeRecord.status == "open")
         ) or 0
@@ -438,12 +444,19 @@ async def pipeline_status():
         blocked = "Historical integrity checks are running; no setup has passed yet."
     elif open_trades:
         blocked = None
+    elif counts["paper_trade"]:
+        blocked = (
+            "Committee decisions are not order executions; "
+            "no paper position is currently active."
+        )
     else:
         blocked = "No paper trades yet — later stages wait on a passing setup."
 
     return {
         "stages": ui_stages,
         "counts": counts,
+        "committee_decisions": committee_decisions,
+        "execution_events": execution_events,
         "lit": lit,
         "active": active,
         "blocked": blocked,
@@ -614,7 +627,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
-const STAGES = ['SCAN','ANALYZE','ANALYSTS','SETUP','RISK','PAPER TRADE','MONITOR','LEARN'];
+const STAGES = [
+  {id: 'scan', label: 'SCAN'},
+  {id: 'analyze', label: 'ANALYZE'},
+  {id: 'analysts', label: 'ANALYSTS'},
+  {id: 'setup', label: 'SETUP'},
+  {id: 'risk', label: 'RISK'},
+  {id: 'paper_trade', label: 'COMMITTEE / EXECUTE'},
+  {id: 'monitor', label: 'MONITOR'},
+  {id: 'learn', label: 'LEARN'},
+];
 
 async function fetchJSON(url) {
   const r = await fetch(url);
@@ -715,11 +737,14 @@ async function refresh() {
     </div>`;
 
   const lit = new Set(pipeline.lit || [pipeline.active]);
-  document.getElementById('pipeline').innerHTML = STAGES.map(s => {
-    const id = s.replace(' ', '_').toLowerCase();
+  document.getElementById('pipeline').innerHTML = STAGES.map(stage => {
+    const id = stage.id;
     const cls = id === pipeline.active ? 'active' : (lit.has(id) ? 'lit' : '');
     const n = (pipeline.counts && pipeline.counts[id]) || 0;
-    return `<div class="pipe-step ${cls}">${s}${n ? ' · ' + n : ''}</div>`;
+    const detail = id === 'paper_trade'
+      ? `COMMITTEE ${pipeline.committee_decisions || 0} · EXECUTE ${pipeline.execution_events || 0}`
+      : `${stage.label}${n ? ' · ' + n : ''}`;
+    return `<div class="pipe-step ${cls}">${detail}</div>`;
   }).join('');
   document.getElementById('pipeline-note').textContent = pipeline.blocked || '';
 

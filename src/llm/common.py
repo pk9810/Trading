@@ -12,6 +12,7 @@ class LLMResponse:
     cost_usd: float
     model: str
     capped: bool = False
+    finish_reason: str | None = None
 
 
 def parse_json_object(text: str) -> dict | None:

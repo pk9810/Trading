@@ -91,6 +91,34 @@ async def test_successful_kimi_call_uses_openai_format_and_records_usage(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_empty_length_completion_is_visible_and_not_retried(monkeypatch):
+    monkeypatch.setattr(kimi, "get_usage_snapshot", _snapshot())
+    monkeypatch.setattr(kimi.httpx, "AsyncClient", FakeHTTPClient)
+    FakeHTTPClient.payload = {
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {"content": "", "reasoning_content": "unreturned reasoning"},
+            }
+        ],
+        "usage": {"prompt_tokens": 3281, "completion_tokens": 900},
+    }
+    recorded = []
+
+    async def record(*args):
+        recorded.append(args)
+
+    monkeypatch.setattr(kimi, "record_usage", record)
+
+    result = await kimi.complete("Committee review", purpose="committee", max_tokens=900)
+
+    assert result.text == ""
+    assert result.finish_reason == "length"
+    assert len(FakeHTTPClient.requests) == 1
+    assert recorded[0][1:3] == (3281, 900)
+
+
+@pytest.mark.asyncio
 async def test_missing_key_never_constructs_http_client(monkeypatch):
     monkeypatch.setattr(kimi.settings, "callosum_api_key", "")
 

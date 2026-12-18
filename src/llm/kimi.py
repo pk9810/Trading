@@ -54,11 +54,15 @@ def _affordable_max_tokens(model: str, prompt: str, remaining_usd: float, reques
     return max(0, min(requested, affordable))
 
 
-def _message_content(payload: dict) -> str:
+def _first_choice(payload: dict) -> dict:
     choices = payload.get("choices") or []
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return ""
-    message = choices[0].get("message") or {}
+        return {}
+    return choices[0]
+
+
+def _message_content(payload: dict) -> str:
+    message = _first_choice(payload).get("message") or {}
     if not isinstance(message, dict):
         return ""
     content = message.get("content")
@@ -133,6 +137,14 @@ async def complete(
         payload = response.json()
         if not isinstance(payload, dict):
             raise ValueError("Kimi response was not a JSON object")
+        choice = _first_choice(payload)
+        raw_finish_reason = choice.get("finish_reason")
+        finish_reason = str(raw_finish_reason) if raw_finish_reason is not None else None
+        message = choice.get("message") or {}
+        message_keys = sorted(message) if isinstance(message, dict) else []
+        content_type = (
+            type(message.get("content")).__name__ if isinstance(message, dict) else "invalid"
+        )
     except Exception as exc:
         logger.warning("kimi_call_failed", purpose=purpose, error=str(exc)[:500])
         return None
@@ -174,10 +186,21 @@ async def complete(
         logger.warning("kimi_usage_record_failed", purpose=purpose, error=str(exc)[:300])
         return None
 
+    text = _message_content(payload)
+    if not text or finish_reason == "length":
+        logger.warning(
+            "kimi_completion_empty" if not text else "kimi_completion_truncated",
+            purpose=purpose,
+            finish_reason=finish_reason,
+            max_tokens=max_tokens,
+            message_keys=message_keys,
+            content_type=content_type,
+        )
     return LLMResponse(
-        text=_message_content(payload),
+        text=text,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cost_usd=record_cost,
         model=model,
+        finish_reason=finish_reason,
     )
