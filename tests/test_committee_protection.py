@@ -206,6 +206,54 @@ class TestKimiCommittee:
         assert decision.decision == "NO_GO"
 
 
+class TestCommitteeShadowIsolation:
+    @pytest.mark.asyncio
+    async def test_shadow_fields_do_not_enter_prompt_and_usage_is_labeled(
+        self, committee, trade_event, monkeypatch
+    ):
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
+        captured = {}
+
+        async def valid(prompt, **kwargs):
+            captured["prompt"] = prompt
+            captured["purpose"] = kwargs["purpose"]
+            return _response(_kimi_payload("GO", 0.4))
+
+        monkeypatch.setattr("src.llm.kimi.complete", valid)
+        observed = []
+        memos = [
+            {
+                "stage": "news",
+                "memo": "news: neutral — Live enriched evidence",
+                "payload": {
+                    "stance": "neutral",
+                    "confidence": 0.5,
+                    "summary": "Live enriched evidence",
+                    "points": ["Live point"],
+                    "shadow_deterministic": {"summary": "DO_NOT_SEND_DETERMINISTIC"},
+                    "shadow_setup": {"symbol": "DO_NOT_SEND_SETUP"},
+                },
+            }
+        ]
+
+        decision = await committee._llm_deliberate(
+            trade_event,
+            _setup(),
+            {"approved": True},
+            memos,
+            usage_purpose="shadow_one_pass",
+            response_observer=observed.append,
+        )
+
+        assert decision.decision == "GO"
+        assert len(observed) == 1
+        assert observed[0].input_tokens == 100
+        assert observed[0].output_tokens == 50
+        assert captured["purpose"] == "shadow_one_pass"
+        assert "Live enriched evidence" in captured["prompt"]
+        assert "DO_NOT_SEND" not in captured["prompt"]
+
+
 class TestCommitteeEventGating:
     @pytest.mark.asyncio
     async def test_ignores_non_risk_approved_events(self, committee, monkeypatch):

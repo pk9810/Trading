@@ -1,10 +1,11 @@
 import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from src.agents.analysts.panel import AnalystPanel
 from src.llm.common import LLMResponse
-from src.models.schemas import AnalystReport, EventType, MarketType, PipelineStage, TradeEvent
+from src.models.schemas import AnalystReport, Bar, EventType, MarketType, PipelineStage, TradeEvent
 
 ROLES = ("news", "fundamental", "technical", "quant")
 
@@ -83,6 +84,111 @@ async def test_kimi_analyst_enrichment_rejects_invalid_schema(monkeypatch, mutat
     monkeypatch.setattr("src.llm.kimi.complete", complete)
     panel = AnalystPanel(None, None)
     assert await panel._llm_enrich("AAPL", {}, _reports(), []) is None
+
+
+@pytest.mark.asyncio
+async def test_panel_captures_deterministic_shadow_without_changing_live_event(monkeypatch):
+    now = datetime.now(UTC).replace(microsecond=0)
+    bars = [
+        Bar(
+            timestamp=now - timedelta(hours=29 - index),
+            open=100 + index * 0.1,
+            high=101 + index * 0.1,
+            low=99 + index * 0.1,
+            close=100.5 + index * 0.1,
+            volume=1_000_000 + index * 1000,
+        )
+        for index in range(30)
+    ]
+
+    class Adapter:
+        async def get_bars(self, *args, **kwargs):
+            return bars
+
+    class Registry:
+        def get(self, _market):
+            return Adapter()
+
+    class Session:
+        def __init__(self):
+            self.added = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        def add(self, item):
+            self.added.append(item)
+
+        async def commit(self):
+            pass
+
+    session = Session()
+    published = []
+    monkeypatch.setattr("src.agents.analysts.panel.async_session", lambda: session)
+    monkeypatch.setattr("src.agents.analysts.panel.settings.callosum_api_key", "test-key")
+
+    async def no_news(_adapter, _symbol):
+        return []
+
+    async def fake_publish(_bus, **kwargs):
+        published.append(kwargs)
+
+    monkeypatch.setattr("src.agents.analysts.panel.publish_stage_event", fake_publish)
+    panel = AnalystPanel(Registry(), None)
+    monkeypatch.setattr(panel.news, "fetch", no_news)
+
+    async def enrich(_symbol, _setup, reports, _articles):
+        return [
+            AnalystReport(
+                role=report.role,
+                stance="bullish",
+                confidence=0.7,
+                summary=f"Enriched {report.role} uses supplied evidence.",
+                points=[f"Enriched {report.role} point {index}" for index in range(4)],
+            )
+            for report in reports
+        ]
+
+    monkeypatch.setattr(panel, "_llm_enrich", enrich)
+    setup = {
+        "symbol": "AAPL",
+        "market": "us_equity",
+        "direction": "LONG",
+        "scores": {"trend": 20, "momentum": 15, "volume": 12, "catalyst": 8, "risk": 11},
+        "levels": {"entry": 103.45, "stop": 101.45, "target": 106.45, "timeframe": "1H"},
+        "sector": "Technology",
+        "confidence": "high",
+        "memo": "Scored 66/100.",
+        "context": {"structure": "uptrend"},
+    }
+    event = TradeEvent(
+        trace_id="panel-shadow",
+        event_type=EventType.SETUP_SCORED,
+        stage=PipelineStage.ANALYZE,
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        payload={"setup": setup, "total_score": 66},
+    )
+
+    await panel.handle(event)
+
+    assert len(session.added) == 6
+    assert all("shadow_deterministic" in memo.payload for memo in session.added)
+    news = next(memo for memo in session.added if memo.stage == "news")
+    assert news.payload["summary"] == "Enriched news uses supplied evidence."
+    assert news.payload["shadow_deterministic"]["summary"] != news.payload["summary"]
+    assert news.payload["shadow_setup"] == setup
+    assert news.payload["shadow_analyst_llm_seconds"] >= 0
+    live_analysts = published[0]["payload"]["analysts"]
+    assert live_analysts["news"]["summary"] == news.payload["summary"]
+    assert all(
+        not key.startswith("shadow_")
+        for report in live_analysts.values()
+        for key in report
+    )
 
 
 @pytest.mark.asyncio

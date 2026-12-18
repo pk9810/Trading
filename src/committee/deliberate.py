@@ -1,9 +1,11 @@
 import json
 import math
+from collections.abc import Callable
 
 from src.agents.risk import release_daily_risk
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
+from src.llm.common import LLMResponse
 from src.logging_config import logger
 from src.models.db import AgentMemo, async_session
 from src.models.schemas import CommitteeDecision, EventType, PipelineStage, TradeEvent
@@ -174,7 +176,14 @@ class InvestmentCommittee:
         return decision.model_copy(update={"capital_allocation_pct": allocation})
 
     async def _llm_deliberate(
-        self, event: TradeEvent, setup: dict, risk: dict, memos: list[dict], score_total: float | None = None
+        self,
+        event: TradeEvent,
+        setup: dict,
+        risk: dict,
+        memos: list[dict],
+        score_total: float | None = None,
+        usage_purpose: str = "committee",
+        response_observer: Callable[[LLMResponse], None] | None = None,
     ) -> CommitteeDecision | None:
         from src.learning.adaptive import rules
         from src.learning.evidence import historical_evidence
@@ -236,11 +245,13 @@ Return ONLY one valid JSON object with exactly these fields:
 Use 1-6 concise strings per case. Set allocation to 0 for NO_GO or DEFER. Never override risk.approved or deterministic level geometry."""
         result = await complete(
             prompt,
-            purpose="committee",
+            purpose=usage_purpose,
             model=settings.llm_committee_model or KIMI,
             max_tokens=COMMITTEE_MAX_COMPLETION_TOKENS,
             system_prompt=system_prompt,
         )
+        if result is not None and response_observer is not None:
+            response_observer(result)
         if not result or result.capped or not result.text:
             if result and result.capped:
                 logger.info("kimi_committee_cap_no_go", symbol=event.symbol)

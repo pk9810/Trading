@@ -268,6 +268,14 @@ There is no automatic retry after a timeout or provider error. Callers do not re
 
 Prompt content from headlines, memos, chart labels, and historical observations is explicitly treated as untrusted evidence rather than instructions. Schema validation and deterministic controls remain necessary even with those prompt boundaries.
 
+## Shadow evaluation boundary
+
+The live analyst panel retains its two-pass behavior while deterministic desk drafts, the exact setup, and Kimi-only enrichment timing are captured in `shadow_*` memo payload fields after successful enrichment. The committee's evidence builder ignores those fields, and the live `ANALYSTS_READY` payload does not contain them.
+
+`scripts/shadow-kimi-paths.py` is a separate paper-only evaluation process. It reconstructs the pre-committee memos, compares enriched-desk and deterministic-desk inputs through the same strict committee parser and allocation sanitizer, and loads one shared snapshot of non-binding historical evidence for both paths. It does not connect to Redis, publish decisions, import an execution agent, or enable order submission. Provider use requires explicit `--execute`; each selected case receives one `shadow_two_pass` and one `shadow_one_pass` attempt with shared usage accounting and no retry.
+
+The report separates invalid outputs, decision agreement, allocation differences, measured committee latency, per-path token/estimated-cost totals, and estimated model-time savings from the captured analyst call. Latency and savings medians use valid responses only. Historical replay is not persisted by this process; its only database writes are normal model-usage records. Agreement is not evidence of positive expectancy, and disagreement is not automatic evidence of regression. Production changes require a separately reviewed result.
+
 ## Monitoring and post-trade learning
 
 ```mermaid
@@ -328,6 +336,7 @@ Fixed safeguards are configured independently, including `ORDER_SUBMISSION_ENABL
 - `src/research/` — isolated point-in-time offline replay, benchmarks, metrics, and walk-forward lineage; no live order or network path.
 - `src/agents/research.py`, `src/agents/backtest.py`, and `src/scoring/engine.py` — fixed candidate, historical-integrity, scoring, and stop-distance behavior without learned gates.
 - `src/bus/events.py` and `src/main.py` — Redis transport and event routing.
+- `scripts/shadow-kimi-paths.py` — bounded, no-order offline comparison of two-pass and one-pass Kimi committee inputs.
 
 ## Test architecture
 
@@ -335,7 +344,8 @@ Model transport and agent behavior are tested without live Callosum access:
 
 - `tests/test_kimi.py` mocks HTTP and verifies request format, accounting, cap stops, billing blocks, single-attempt timeouts, and ledger failures.
 - `tests/test_kimi_agents.py` verifies complete analyst and journal schemas plus factual fallback behavior.
-- `tests/test_committee_protection.py` verifies fail-closed decisions, deterministic vetoes, allocation bounds, and immunity from learned history.
+- `tests/test_committee_protection.py` verifies fail-closed decisions, deterministic vetoes, allocation bounds, immunity from learned history, and exclusion of shadow snapshots from live prompts.
+- `tests/test_shadow_kimi_paths.py` verifies deterministic evidence reconstruction, shadow usage labels, invalid-output accounting, and paper-only submission isolation.
 - `tests/test_evidence.py` and `tests/test_adaptive_learning.py` verify that persisted history cannot restore adaptive controls.
 - Existing risk, execution, monitor, pipeline, and spend-protection suites continue to test the deterministic boundaries.
 - Fill-accounting, restart-recovery, risk-reservation, partial-exit, unavailable-PnL, and offline-replay suites use local fixtures and test doubles; they submit no orders and require no live provider calls.

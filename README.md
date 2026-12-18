@@ -149,6 +149,18 @@ K3 requests use `reasoning_effort=low` by default because reasoning tokens and f
 
 Monitor accounting on the dashboard or through `GET /api/llm-usage`.
 
+### One-pass Kimi shadow comparison
+
+The analyst panel stores deterministic desk drafts and the Kimi-only enrichment duration as `shadow_*` fields in durable memo payloads after successful enrichment. These fields are excluded from the live event and committee prompt, so the production decision path remains two-pass while evidence is collected.
+
+`scripts/shadow-kimi-paths.py` compares the current two-pass committee against a one-pass committee using deterministic desks, the same risk assessment, and the same non-binding historical context. It never publishes a trade event or imports an execution agent. Paper mode is required and order submission is disabled inside the shadow process. Dry-run is the default:
+
+```bash
+python scripts/shadow-kimi-paths.py --limit 6
+```
+
+Only an explicitly reviewed `--execute` run makes provider calls, with at most 12 cases and exactly one attempt per path per case (24 calls maximum). Usage remains in the shared ledger under `shadow_two_pass` and `shadow_one_pass`; there are no automatic retries. The report includes per-path token totals and internal estimated costs, and its latency/savings medians use valid responses only. History replay is loaded without being persisted, leaving normal model-usage records as the shadow process's only database writes. Decision agreement and latency are evaluation evidence, not proof of profitability or permission to change production behavior.
+
 ## Deterministic Risk Rules
 
 Every trade must pass the configured hard gates; Kimi cannot override them:
@@ -171,7 +183,7 @@ The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose
 - The web container binds only to `127.0.0.1:8000`; Tailscale Serve provides tailnet-only HTTPS. Funnel is not used.
 - PostgreSQL and Redis have no host port mappings and use persistent volumes.
 - DigitalOcean, Backblaze, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.
-- Callosum charges are separate from DigitalOcean/B2 charges. The application's `$5` cap is an internal accounting estimate, not a provider billing guarantee.
+- Callosum charges are separate from DigitalOcean/B2 charges. Any positive application cap is an internal accounting estimate, not a provider billing guarantee; the reviewed paper deployment currently sets `LLM_MONTHLY_CAP_USD=0` while retaining usage accounting and provider limits.
 
 ## Testing
 

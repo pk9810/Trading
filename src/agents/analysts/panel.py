@@ -1,5 +1,6 @@
 import asyncio
 import json
+from time import perf_counter
 
 from src.agents.analysts.bear import BearAnalyst
 from src.agents.analysts.bull import BullAnalyst
@@ -62,8 +63,20 @@ class AnalystPanel:
         quant_r = self.quant.analyze(event.symbol, bars, setup)
         base = [news_r, fund_r, tech_r, quant_r]
 
+        # Preserve the exact deterministic evidence for an offline one-pass versus
+        # two-pass Kimi comparison. These snapshots stay in durable memo payloads;
+        # the live event and committee prompt remain unchanged.
+        deterministic_reports = None
+        enriched = None
+        analyst_llm_seconds = 0.0
         if settings.callosum_api_key and total_score >= settings.top_setup_score_threshold:
+            deterministic_reports = base + [
+                self.bull.analyze(event.symbol, base, setup),
+                self.bear.analyze(event.symbol, base, setup),
+            ]
+            llm_started = perf_counter()
             enriched = await self._llm_enrich(event.symbol, setup, base, articles)
+            analyst_llm_seconds = perf_counter() - llm_started
             if enriched:
                 base = enriched
         news_r, fund_r, tech_r, quant_r = base
@@ -71,9 +84,17 @@ class AnalystPanel:
         bull_r = self.bull.analyze(event.symbol, base, setup)
         bear_r = self.bear.analyze(event.symbol, base, setup)
         reports = base + [bull_r, bear_r]
+        deterministic_by_role = {r.role: r for r in deterministic_reports or []}
+        capture_shadow = bool(enriched and deterministic_reports)
 
         async with async_session() as session:
             for r in reports:
+                payload = r.model_dump()
+                if capture_shadow:
+                    payload["shadow_deterministic"] = deterministic_by_role[r.role].model_dump()
+                    if r.role == "news":
+                        payload["shadow_setup"] = setup
+                        payload["shadow_analyst_llm_seconds"] = round(analyst_llm_seconds, 3)
                 session.add(
                     AgentMemo(
                         trace_id=event.trace_id,
@@ -81,7 +102,7 @@ class AnalystPanel:
                         symbol=event.symbol,
                         market=event.market.value,
                         memo=f"{r.role}: {r.stance} — {r.summary}",
-                        payload=r.model_dump(),
+                        payload=payload,
                     )
                 )
             await session.commit()
@@ -108,6 +129,8 @@ class AnalystPanel:
             fundamental=fund_r.stance,
             technical=tech_r.stance,
             quant=quant_r.stance,
+            analyst_llm_seconds=round(analyst_llm_seconds, 3),
+            shadow_captured=capture_shadow,
         )
 
     async def _llm_enrich(

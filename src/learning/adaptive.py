@@ -265,7 +265,7 @@ async def persist_rules() -> None:
         await session.commit()
 
 
-async def restore_rules() -> None:
+async def restore_rules(*, persist_replay: bool = True) -> None:
     """Restore historical evidence; legacy adaptive controls are not restored."""
     from src.models.db import AdaptiveState, TradeRecord, async_session
 
@@ -300,5 +300,6 @@ async def restore_rules() -> None:
         return
     for t in closed[-20:]:
         rules.record_outcome(t.symbol, float(t.pnl_pct or 0), "replay")
-    await persist_rules()
+    if persist_replay:
+        await persist_rules()
     logger.info("trade_evidence_replayed", trades=min(20, len(closed)))
