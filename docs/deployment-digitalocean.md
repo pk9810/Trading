@@ -386,7 +386,7 @@ Replacing the droplet destroys its local Docker volumes; an off-VM PostgreSQL ba
 
 6. Restore the selected backup using section 9, reconcile the Alpaca paper account, then start one worker and re-enable `ai-trader.service`.
 
-Changing `user_data` or the managed SSH key also forces droplet replacement. If any plan shows droplet replacement, stop and use the complete procedure above rather than applying an ordinary plan. The image slug is ignored after creation to prevent an unexpected image-refresh replacement.
+Changing the managed SSH key forces droplet replacement. Image and `user_data` changes are ignored after creation so image refreshes, cloud-init edits, and SSH firewall-variable changes cannot silently destroy the VM or its Docker volumes. Applying revised cloud-init therefore requires the explicit droplet and bootstrap-key replacement procedure above. If any plan shows droplet replacement, stop and use that complete procedure rather than applying an ordinary plan.
 
 ### Infrastructure rollback/teardown
 

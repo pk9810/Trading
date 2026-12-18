@@ -39,10 +39,10 @@ resource "digitalocean_droplet" "this" {
     aws_cli_version    = var.aws_cli_version
   })
 
-  # A new Ubuntu slug must not unexpectedly replace a running trading VM.
-  # user_data and SSH-key changes still force replacement; use the runbook's
-  # explicit procedure and replace the single-use Tailscale key at the same time.
+  # Image and cloud-init changes must not unexpectedly replace a running VM.
+  # SSH-key changes still force replacement. Applying new cloud-init requires
+  # the runbook's explicit droplet + single-use Tailscale key replacement.
   lifecycle {
-    ignore_changes = [image]
+    ignore_changes = [image, user_data]
   }
 }

@@ -107,6 +107,19 @@ write_files:
       python3 -m venv /opt/ai-trader/aws-cli-venv
       /opt/ai-trader/aws-cli-venv/bin/pip install --no-cache-dir "awscli==${aws_cli_version}"
 
+      # Enroll Tailscale before enabling restrictive host firewall rules. This
+      # preserves a private recovery path if the administrator's public IP changes.
+      # This single-use key expires one hour after Terraform creates it. Remove
+      # it immediately after enrollment; the node itself remains non-ephemeral.
+      TS_KEY="$(cat /etc/tailscale/bootstrap.key)"
+      tailscale up --auth-key="$${TS_KEY}" --hostname="${tailscale_hostname}" --accept-dns=true --ssh=true
+      unset TS_KEY
+      rm -f /etc/tailscale/bootstrap.key
+
+      systemctl daemon-reload
+      systemctl enable --now tailscale-serve.service
+      tailscale serve status
+
       # Docker bypasses UFW for published ports. Production Compose therefore
       # exposes no database/Redis host ports and binds web only to localhost.
       ufw --force reset
@@ -118,17 +131,6 @@ write_files:
       ufw allow in on tailscale0 to any port 22 proto tcp
       ufw allow in on tailscale0 to any port 443 proto tcp
       ufw --force enable
-
-      # This single-use key expires one hour after Terraform creates it. Remove
-      # it immediately after enrollment; the node itself remains non-ephemeral.
-      TS_KEY="$(cat /etc/tailscale/bootstrap.key)"
-      tailscale up --auth-key="$${TS_KEY}" --hostname="${tailscale_hostname}" --accept-dns=true --ssh=true
-      unset TS_KEY
-      rm -f /etc/tailscale/bootstrap.key
-
-      systemctl daemon-reload
-      systemctl enable --now tailscale-serve.service
-      tailscale serve status
 
       touch /var/lib/ai-trader-cloud-bootstrap.complete
 
