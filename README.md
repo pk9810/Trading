@@ -100,7 +100,7 @@ uvicorn src.api.app:app --reload
 | `TARGET_MIN_HOLD_SECONDS` | `600` | Fixed minimum hold before a profitable target exit |
 | `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT` | `0.5` | Maximum adverse entry-versus-setup difference for extended-hours limit orders |
 
-See `.env.example` for all scan, risk, execution, and scheduler settings.
+See `.env.example` for all scan, risk, execution, and scheduler settings. The source defaults remain conservative; the explicitly reviewed production paper deployment sets `RISK_PER_TRADE=0.0125`, `DAILY_RISK_LIMIT=0.03`, `MAX_EXPOSURE=0.075`, and `MAX_POSITION_EXPOSURE=0.03`. These limits affect new risk assessments only and never resize an existing position or rewrite its stop/target retroactively.
 
 ### Candidate coverage
 
