@@ -205,7 +205,7 @@ class AlpacaAdapter(MarketAdapter):
         # Use only authentic timestamped bars returned by the provider. The IEX
         # endpoint can include the active extended session; callers independently
         # require a current final bar instead of assuming session coverage.
-        bars = await self._fetch_bars(symbol, alpaca_tf, start, limit)
+        bars = await self._fetch_bars(symbol, alpaca_tf, start, limit, newest_first=True)
         if len(bars) < 20:
             raise MarketDataUnavailable(
                 f"Insufficient real bars for {symbol}: received {len(bars)}, require 20"
@@ -222,7 +222,13 @@ class AlpacaAdapter(MarketAdapter):
         return bars
 
     async def _fetch_bars(
-        self, symbol: str, alpaca_tf: str, start: str, limit: int
+        self,
+        symbol: str,
+        alpaca_tf: str,
+        start: str,
+        limit: int,
+        *,
+        newest_first: bool = False,
     ) -> list[Bar]:
         out: list[Bar] = []
         seen: set[datetime] = set()
@@ -234,10 +240,11 @@ class AlpacaAdapter(MarketAdapter):
                 "start": start,
                 "adjustment": "split",
                 "feed": "iex",
-                # Alpaca otherwise returns the earliest page after start. Fetch the
-                # newest page first, then restore chronological order for indicators.
-                "sort": "desc",
             }
+            if newest_first:
+                # Live indicators need the newest window. Offline history retains
+                # its original earliest-first pagination from the requested start.
+                params["sort"] = "desc"
             if page:
                 params["page_token"] = page
             try:
