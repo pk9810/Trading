@@ -10,7 +10,7 @@ def _setup(target=110):
     return {"direction": "LONG", "levels": {"entry": 100, "stop": 95, "target": target}}
 
 
-def _kimi_payload(decision="GO", allocation=0.75):
+def _kimi_payload(decision="GO", allocation=0.75, entry_confirmed=True):
     import json
 
     return json.dumps(
@@ -20,6 +20,7 @@ def _kimi_payload(decision="GO", allocation=0.75):
             "bull_case": ["Risk approved the defined stop"],
             "bear_case": ["Single-name gap risk remains"],
             "risk_summary": "Stop is 5% away; use only the approved size fraction.",
+            "entry_confirmed": entry_confirmed,
             "capital_allocation_pct": allocation,
             "dissent": None,
         }
@@ -40,28 +41,28 @@ def _response(text, capped=False, finish_reason=None):
 
 class TestCommitteeSanitization:
     def test_risk_veto_overrides_llm_go(self, committee):
-        decision = CommitteeDecision(decision="GO", thesis="LLM says buy everything", capital_allocation_pct=1.0)
+        decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="LLM says buy everything", capital_allocation_pct=1.0)
         sanitized = committee._sanitize_decision(decision, {"approved": False})
         assert sanitized.decision == "NO_GO"
         assert sanitized.capital_allocation_pct == 0.0
         assert "Risk engine veto" in sanitized.thesis
 
     def test_allocation_clamped_to_one(self, committee):
-        decision = CommitteeDecision(decision="GO", thesis="Over-allocate", capital_allocation_pct=2.5)
+        decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="Over-allocate", capital_allocation_pct=2.5)
         assert committee._sanitize_decision(decision, {"approved": True}).capital_allocation_pct == 1.0
 
     def test_negative_allocation_becomes_no_go(self, committee):
-        decision = CommitteeDecision(decision="GO", thesis="Negative size", capital_allocation_pct=-0.5)
+        decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="Negative size", capital_allocation_pct=-0.5)
         sanitized = committee._sanitize_decision(decision, {"approved": True})
         assert sanitized.decision == "NO_GO"
         assert sanitized.capital_allocation_pct == 0.0
 
     def test_zero_allocation_becomes_no_go(self, committee):
-        decision = CommitteeDecision(decision="GO", thesis="Zero size", capital_allocation_pct=0.0)
+        decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="Zero size", capital_allocation_pct=0.0)
         assert committee._sanitize_decision(decision, {"approved": True}).decision == "NO_GO"
 
     def test_non_finite_allocation_becomes_no_go(self, committee):
-        decision = CommitteeDecision(decision="GO", thesis="NaN size", capital_allocation_pct=float("nan"))
+        decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="NaN size", capital_allocation_pct=float("nan"))
         assert committee._sanitize_decision(decision, {"approved": True}).decision == "NO_GO"
 
     def test_no_go_cannot_retain_allocation(self, committee):
@@ -75,10 +76,52 @@ class TestCommitteeSanitization:
         assert sanitized.capital_allocation_pct == 0.0
 
     def test_valid_allocation_passes(self, committee):
-        decision = CommitteeDecision(decision="GO", thesis="Valid trade", capital_allocation_pct=0.75)
+        decision = CommitteeDecision(
+            decision="GO",
+            entry_confirmed=True,
+            thesis="Valid trade",
+            capital_allocation_pct=0.75,
+        )
         sanitized = committee._sanitize_decision(decision, {"approved": True})
         assert sanitized.decision == "GO"
+        assert sanitized.entry_confirmed is True
         assert sanitized.capital_allocation_pct == 0.75
+
+    @pytest.mark.parametrize(
+        ("symbol", "thesis"),
+        [
+            (
+                "OSCR",
+                (
+                    "OSCR LONG is acceptable only after price reclaims and holds $25.135 "
+                    "on the 1H chart; failure to confirm should leave the trade untaken."
+                ),
+            ),
+            (
+                "FRVO",
+                (
+                    "FRVO LONG requires continuation of the higher-high/higher-low structure "
+                    "before entry because relative volume is only 0.29x."
+                ),
+            ),
+        ],
+    )
+    def test_conditional_go_is_not_executable(self, committee, symbol, thesis):
+        decision = CommitteeDecision(
+            decision="GO",
+            entry_confirmed=False,
+            thesis=thesis,
+            bear_case=["Entry timing remains unconfirmed"],
+            capital_allocation_pct=0.5,
+        )
+
+        sanitized = committee._sanitize_decision(decision, {"approved": True})
+
+        assert sanitized.decision == "NO_GO"
+        assert sanitized.entry_confirmed is False
+        assert sanitized.capital_allocation_pct == 0.0
+        assert "conditional GO is not executable" in sanitized.thesis
+        assert symbol in sanitized.dissent
 
 
 class TestKimiCommittee:
@@ -147,6 +190,26 @@ class TestKimiCommittee:
         assert decision.decision == "NO_GO"
 
     @pytest.mark.asyncio
+    async def test_missing_entry_confirmation_is_invalid_and_no_go(
+        self, committee, trade_event, monkeypatch
+    ):
+        import json
+
+        monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
+        payload = json.loads(_kimi_payload("GO", 0.5))
+        del payload["entry_confirmed"]
+
+        async def missing_field(*args, **kwargs):
+            return _response(json.dumps(payload))
+
+        monkeypatch.setattr("src.llm.kimi.complete", missing_field)
+        decision = await committee._deliberate(trade_event, _setup(), {"approved": True}, [])
+
+        assert decision.decision == "NO_GO"
+        assert decision.entry_confirmed is False
+        assert decision.capital_allocation_pct == 0.0
+
+    @pytest.mark.asyncio
     async def test_kimi_makes_go_and_allocation_decision(self, committee, trade_event, monkeypatch):
         monkeypatch.setattr("src.committee.deliberate.settings.callosum_api_key", "test-key")
         prompts = []
@@ -162,6 +225,7 @@ class TestKimiCommittee:
         assert decision.decision == "GO"
         assert decision.capital_allocation_pct == 0.6
         assert "Historical results are observations only" in prompts[0]
+        assert "GO authorizes an immediate market entry now" in prompts[0]
         assert completion_budgets == [2400]
 
     @pytest.mark.asyncio
@@ -297,6 +361,40 @@ class TestCommitteeEventGating:
         await committee.handle(trade_event)
         assert EventType.COMMITTEE_NO_GO in published
         assert EventType.COMMITTEE_GO not in published
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_go_publishes_no_go_and_releases_reservation(
+        self, committee, trade_event, monkeypatch
+    ):
+        async def unconfirmed(*_args):
+            return CommitteeDecision(
+                decision="GO",
+                entry_confirmed=False,
+                thesis="OSCR may enter only after a future 1H reclaim and hold.",
+                capital_allocation_pct=0.5,
+            )
+
+        monkeypatch.setattr(committee, "_deliberate", unconfirmed)
+        monkeypatch.setattr("src.committee.deliberate.async_session", _mock_session)
+        released = []
+
+        async def release(trace_id, _session_factory):
+            released.append(trace_id)
+            return True
+
+        monkeypatch.setattr("src.committee.deliberate.release_daily_risk", release)
+        published = []
+
+        async def capture_publish(_bus, **kwargs):
+            published.append(kwargs.get("event_type"))
+
+        monkeypatch.setattr("src.committee.deliberate.publish_stage_event", capture_publish)
+        trade_event.payload = {"setup": _setup(), "risk": {"approved": True}}
+
+        await committee.handle(trade_event)
+
+        assert published == [EventType.COMMITTEE_NO_GO]
+        assert released == [trade_event.trace_id]
 
 
 class _NoDbSession:

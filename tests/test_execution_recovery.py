@@ -13,6 +13,7 @@ from src.models.schemas import (
     OrderRequest,
     OrderResult,
     PipelineStage,
+    Quote,
     TradeDirection,
     TradeEvent,
 )
@@ -73,6 +74,8 @@ class _MemorySession:
             return _Result(self.database.intents.values())
         if entity is TradeRecord:
             return _Result(self.database.trades.values())
+        if entity is AgentMemo:
+            return _Result(self.database.memos)
         return _Result([])
 
 
@@ -87,9 +90,20 @@ class _Broker:
         self.closed = []
         self.stop_reconciliations = []
         self.recovery_ids = []
+        self.quote_requests = 0
 
     async def get_positions(self):
         return []
+
+    async def get_quote(self, symbol):
+        self.quote_requests += 1
+        return Quote(
+            symbol=symbol,
+            price=100.15,
+            bid=100.1,
+            ask=100.2,
+            timestamp=datetime.now(UTC),
+        )
 
     async def place_order(self, order):
         self.submissions.append(order)
@@ -126,6 +140,7 @@ def _event(trace_id="trace-1"):
                 "levels": {"entry": 100, "stop": 95, "target": 110},
             },
             "risk": {"approved": True, "position_size": 10},
+            "decision": {"decision": "GO", "entry_confirmed": True},
             "capital_allocation_pct": 1.0,
         },
     )
@@ -197,6 +212,158 @@ async def test_duplicate_committee_event_submits_only_once(monkeypatch):
     assert len(database.intents) == 1
     assert len(database.trades) == 1
     assert database.trades["trace-1"].opened_at == datetime(2026, 8, 17, 15, 0)
+    assert broker.quote_requests == 1
+    assert database.intents["trace-1"].request["pre_submit_quote"]["ask"] == 100.2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trace_id", "decision"),
+    [
+        ("oscr-conditional", {"decision": "GO", "entry_confirmed": False}),
+        ("frvo-continuation", {"decision": "GO", "entry_confirmed": False}),
+        ("legacy-go", {"decision": "GO"}),
+        ("tampered-no-go", {"decision": "NO_GO", "entry_confirmed": True}),
+    ],
+)
+async def test_unconfirmed_or_legacy_go_never_creates_an_intent(
+    monkeypatch, trace_id, decision
+):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    released = []
+
+    async def release(released_trace_id, _session_factory):
+        released.append(released_trace_id)
+        return True
+
+    monkeypatch.setattr("src.agents.execute.release_daily_risk", release)
+    event = _event(trace_id)
+    event.payload["decision"] = decision
+
+    await agent.handle(event)
+    await agent.handle(event)
+
+    assert broker.submissions == []
+    assert broker.quote_requests == 0
+    assert database.intents == {}
+    assert database.trades == {}
+    assert len(database.memos) == 1
+    assert database.memos[0].payload["rejection_reason"] == "entry_confirmation_missing"
+    assert set(released) == {trace_id}
+
+
+@pytest.mark.asyncio
+async def test_stale_committee_approval_never_reads_or_submits_to_broker(monkeypatch):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    released = []
+
+    async def release(trace_id, _session_factory):
+        released.append(trace_id)
+        return True
+
+    monkeypatch.setattr("src.agents.execute.release_daily_risk", release)
+    event = _event("stale-approval")
+    event.timestamp = datetime(2020, 1, 1)
+
+    await agent.handle(event)
+
+    assert broker.quote_requests == 0
+    assert broker.submissions == []
+    assert database.intents == {}
+    assert database.memos[0].payload["rejection_reason"] == "committee_approval_stale"
+    assert released == ["stale-approval"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "quote",
+    [
+        Quote(
+            symbol="AAPL",
+            price=100.15,
+            bid=100.1,
+            ask=100.2,
+            timestamp=datetime(2020, 1, 1, tzinfo=UTC),
+        ),
+        Quote(
+            symbol="AAPL",
+            price=100.15,
+            bid=100.3,
+            ask=100.2,
+            timestamp=datetime.now(UTC),
+        ),
+    ],
+)
+async def test_stale_or_invalid_execution_quote_is_durable_and_never_submits(
+    monkeypatch, quote
+):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    released = []
+
+    async def stale_quote(_symbol):
+        return quote
+
+    async def release(trace_id, _session_factory):
+        released.append(trace_id)
+        return True
+
+    monkeypatch.setattr(broker, "get_quote", stale_quote)
+    monkeypatch.setattr("src.agents.execute.release_daily_risk", release)
+
+    await agent.handle(_event())
+
+    assert broker.submissions == []
+    assert database.intents == {}
+    assert database.trades == {}
+    assert len(database.memos) == 1
+    assert database.memos[0].payload["rejection_reason"] == "execution_quote_not_fresh"
+    assert released == ["trace-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executable_price", [94.9, 110.1])
+async def test_fresh_quote_that_invalidates_original_levels_never_submits(
+    monkeypatch, executable_price
+):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    released = []
+
+    async def invalidated_quote(symbol):
+        return Quote(
+            symbol=symbol,
+            price=executable_price - 0.05,
+            bid=executable_price - 0.1,
+            ask=executable_price,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def release(trace_id, _session_factory):
+        released.append(trace_id)
+        return True
+
+    monkeypatch.setattr(broker, "get_quote", invalidated_quote)
+    monkeypatch.setattr("src.agents.execute.release_daily_risk", release)
+
+    await agent.handle(_event())
+
+    assert broker.submissions == []
+    assert database.intents == {}
+    assert database.trades == {}
+    assert len(database.memos) == 1
+    assert database.memos[0].payload["rejection_reason"] == "execution_setup_invalidated"
+    assert released == ["trace-1"]
 
 
 @pytest.mark.asyncio

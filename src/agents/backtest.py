@@ -116,10 +116,11 @@ class BacktestAgent:
 
         passed = invalid_reason is None
         memo = (
-            "Historical data integrity PASSED. No win rate or expectancy is inferred; "
-            "use the immutable offline event-driven replay for performance evidence."
+            "Historical data integrity: PASS (not profitability or expectancy evidence). "
+            "No win rate or expectancy is inferred; use the immutable offline "
+            "event-driven replay for performance evidence."
             if passed
-            else f"Historical data integrity FAILED: {invalid_reason}"
+            else f"Historical data integrity: FAIL — {invalid_reason}"
         )
         return BacktestResult(
             passed=passed,

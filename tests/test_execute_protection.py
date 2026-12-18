@@ -1,8 +1,20 @@
 """Execute agent protection — trades only execute through validated gates."""
 
+from datetime import UTC, datetime
+
 import pytest
 
-from src.models.schemas import EventType, MarketType, PipelineStage, TradeEvent
+from src.models.schemas import EventType, MarketType, PipelineStage, Quote, TradeEvent
+
+
+def _fresh_quote(symbol):
+    return Quote(
+        symbol=symbol,
+        price=100.15,
+        bid=100.1,
+        ask=100.2,
+        timestamp=datetime.now(UTC),
+    )
 
 
 class TestExecuteValidation:
@@ -107,6 +119,7 @@ class TestExecuteEventGating:
             payload={
                 "setup": {"direction": "LONG", "levels": {"entry": 100, "stop": 95, "target": 110}},
                 "risk": {"approved": False, "position_size": 10},
+                "decision": {"decision": "GO", "entry_confirmed": True},
                 "capital_allocation_pct": 1.0,
             },
         )
@@ -122,6 +135,9 @@ class TestExecuteEventGating:
         class FakeAdapter:
             async def get_positions(self):
                 return []
+
+            async def get_quote(self, symbol):
+                return _fresh_quote(symbol)
 
             async def place_order(self, order):
                 submitted.append(order)
@@ -150,6 +166,9 @@ class TestExecuteEventGating:
             async def get_positions(self):
                 return []
 
+            async def get_quote(self, symbol):
+                return _fresh_quote(symbol)
+
             async def place_order(self, _order):
                 return OrderResult(order_id="uncertain", symbol="AAPL", status="failed")
 
@@ -176,6 +195,9 @@ class TestExecuteEventGating:
         class FakeAdapter:
             async def get_positions(self):
                 return []
+
+            async def get_quote(self, symbol):
+                return _fresh_quote(symbol)
 
             async def place_order(self, _order):
                 return OrderResult(
@@ -212,6 +234,7 @@ def committee_event(trace_id: str) -> TradeEvent:
                 "levels": {"entry": 100, "stop": 95, "target": 110},
             },
             "risk": {"approved": True, "position_size": 10},
+            "decision": {"decision": "GO", "entry_confirmed": True},
             "capital_allocation_pct": 1.0,
         },
     )

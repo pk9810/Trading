@@ -229,10 +229,12 @@ async def decision_feed(limit: int = 40, symbol: str | None = None):
         "bull_case",
         "bear_case",
         "risk_summary",
+        "entry_confirmed",
         "capital_allocation_pct",
         "dissent",
         "mode",
         "status",
+        "rejection_reason",
         "strategy_version",
     )
     return [

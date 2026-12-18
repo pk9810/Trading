@@ -25,8 +25,8 @@ SCAN → ANALYZE → ANALYSTS → BACKTEST → RISK → COMMITTEE → EXECUTE �
 | **Analyst panel** | Deterministic desk drafts with optional Kimi enrichment |
 | **Backtest** | Real historical OHLCV/chronology integrity only; no performance estimate |
 | **Risk** | Persistent daily-risk reservations plus hard exposure, sizing, and position-count gates |
-| **Committee** | Kimi GO / NO-GO decision within the approved risk envelope |
-| **Execute** | Durable shadow intents by default; recoverable paper execution only when separately enabled |
+| **Committee** | Immediate-only Kimi GO / NO-GO with explicit entry confirmation inside the approved risk envelope |
+| **Execute** | Fresh-quote enforcement and durable shadow intents by default; recoverable paper execution only when separately enabled |
 | **Monitor** | Actual-fill reconciliation plus deterministic exits using fresh executable-side quotes |
 | **Learn** | Kimi trade journals, KPI updates, and non-binding history |
 
@@ -46,7 +46,7 @@ cp .env.example .env
 # Add ALPACA_API_KEY, ALPACA_SECRET_KEY, and CALLOSUM_API_KEY to .env.
 ```
 
-Never commit `.env`. The committee requires working Kimi access; missing credentials, provider failures, empty or invalid responses, and spend-cap stops all produce `NO_GO`.
+Never commit `.env`. The committee requires working Kimi access; missing credentials, provider failures, empty or invalid responses, spend-cap stops, and unconfirmed conditional approvals all produce `NO_GO`.
 
 ### Run with Docker Compose
 
@@ -128,7 +128,7 @@ Protection-cleanup PnL remains in the authoritative trade ledger, but `protectio
 
 ## Integrity, accounting, and research evidence
 
-- The production backtest stage is a historical-data integrity gate, not a strategy backtest. Unsupported win rate, expectancy, drawdown, and R-multiple fields are `null`; there is no win-rate approval threshold.
+- The production backtest stage is a historical-data integrity gate, not a strategy backtest. Its memo says `PASS (not profitability or expectancy evidence)` explicitly. Unsupported win rate, expectancy, drawdown, and R-multiple fields are `null`; there is no win-rate approval threshold.
 - `src/accounting/` reconstructs weighted-average realized PnL from immutable broker `FILL` and dated fee activities using `Decimal`. Partial and external exits are reconciled from actual fills, not latest quotes. See [docs/fill-accounting.md](docs/fill-accounting.md).
 - `/api/pnl` requires the Alpaca ledger since account creation and current broker positions. Reconstructed residual quantities and sides must match those positions; mismatches fail closed. The endpoint returns HTTP 503 when authoritative data is unavailable, and the dashboard reports **PnL unavailable** instead of substituting database estimates or zeroes.
 - Dashboard learning statistics require actual nonzero samples. Empty or malformed history displays **Insufficient evidence**, not a 0% win rate or 0R expectancy.
@@ -145,7 +145,7 @@ The shared client uses JSON response mode, one HTTP attempt, and a configured ti
 K3 requests use `reasoning_effort=low` by default because reasoning tokens and final JSON share `max_tokens`; the provider default of `max` was observed exhausting that budget before complete JSON was emitted. The analyst panel and committee each have a 2,400-token completion allowance. Empty content and truncated completions are logged with the provider `finish_reason`; reasoning text is never substituted for structured output, and requests are not automatically retried. Analyst enrichment retains its deterministic fallback, while any remaining empty or invalid committee response stays fail-closed as `NO_GO`. The dashboard reports committee decisions and execution events separately so reaching the committee is not presented as an executed paper trade.
 
 - **Analyst panel:** Kimi may rewrite all four specialist reports for sector-eligible setups above the fixed enrichment threshold. If the shared risk classification says the candidate sector is unavailable, enrichment is skipped because the unchanged concentration gate must reject it; deterministic drafts and historical validation still run, and the news memo records `analyst_llm_skipped=candidate_sector_unavailable`. Factual deterministic drafts also remain if enrichment fails.
-- **Committee:** Kimi chooses GO/NO-GO and a fraction of the already risk-approved size. Every model failure produces `NO_GO`; there is no deterministic approval fallback.
+- **Committee:** Kimi chooses GO/NO-GO and a fraction of the already risk-approved size. `GO` authorizes immediate entry only and requires `entry_confirmed=true`; any future reclaim, hold, breakout, continuation, or other outstanding confirmation requires `NO_GO`/`DEFER`. The sanitizer converts an unconfirmed GO to `NO_GO`, and the executor independently rejects missing/false confirmation, including legacy queued events. Every model failure produces `NO_GO`; there is no deterministic approval fallback.
 - **Learn agent:** Kimi writes structured post-trade journals. A factual journal is stored if analysis is unavailable or invalid.
 - **History:** Journals, training reports, chart statistics, and loss streaks are evidence only. They cannot create vetoes, cooldowns, score floors, candle requirements, adaptive stops or holds, or sizing changes.
 
@@ -171,9 +171,10 @@ Every trade must pass the configured hard gates; Kimi cannot override them:
 - Minimum reward-to-risk ratio and minimum stop distance
 - Valid entry/stop/target geometry and a protective stop
 - Minimum position notional, open-position, duplicate-symbol, and sector limits
-- Execution-time size, allocation, level, and finite-number validation
+- Execution-time size, allocation, level, finite-number, and explicit entry-confirmation validation
+- Immediately before a live paper intent, the committee approval must remain inside the existing freshness envelope and a fresh timestamped bid/ask must pass executable-side and original stop/target validation; expired approvals, invalidated setups, stale/future-dated quotes, unavailable quotes, and malformed quotes reject without an intent or order
 
-Daily-risk reservations survive restarts. `NO_GO` and clean pre-fill rejections release unused reservations, while a reduced committee allocation atomically downsizes its reservation. Shadow entries, actual fills, and ambiguous executions retain their daily allocation; closing a trade does not refund same-day risk.
+Daily-risk reservations survive restarts. `NO_GO` and clean pre-fill rejections release unused reservations, while a reduced committee allocation atomically downsizes its reservation. Confirmation and pre-submit quote rejections leave one durable execution memo by trace ID and reason. Shadow entries, actual fills, and ambiguous executions retain their daily allocation; closing a trade does not refund same-day risk.
 
 Rejected broker orders retain their failure status. The adapter never removes protective stop/target attachments and retries an unprotected order.
 

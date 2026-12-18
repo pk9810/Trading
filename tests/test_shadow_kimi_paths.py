@@ -115,6 +115,7 @@ async def test_compare_case_runs_each_path_once_with_shadow_usage_labels(monkeyp
         )
         return CommitteeDecision(
             decision="GO" if usage_purpose == "shadow_two_pass" else "NO_GO",
+            entry_confirmed=usage_purpose == "shadow_two_pass",
             thesis="A sufficiently detailed shadow decision for AAPL",
             bull_case=["Two-pass evidence"],
             bear_case=["One-pass evidence"],

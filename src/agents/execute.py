@@ -2,7 +2,7 @@ import asyncio
 import hashlib
 import json
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
@@ -62,6 +62,22 @@ class ExecuteAgent:
         levels = setup.get("levels", {})
         direction = setup.get("direction", "LONG")
         allocation = event.payload.get("capital_allocation_pct", 1.0)
+        decision = event.payload.get("decision")
+
+        # Defense-in-depth for malformed or pre-schema queued events. Recovery of
+        # an already-submitted intent remains separate and is never blocked here.
+        if (
+            not isinstance(decision, dict)
+            or decision.get("decision") != "GO"
+            or decision.get("entry_confirmed") is not True
+        ):
+            logger.warning("execute_blocked", symbol=event.symbol, reason="entry_confirmation_missing")
+            await self._reject_before_intent(event, "entry_confirmation_missing")
+            return
+        if not self._committee_approval_is_fresh(event):
+            logger.warning("execute_blocked", symbol=event.symbol, reason="committee_approval_stale")
+            await self._reject_before_intent(event, "committee_approval_stale")
+            return
 
         if not self._validate_execution(risk, levels, allocation, direction):
             logger.warning("execute_blocked", symbol=event.symbol, reason="validation_failed")
@@ -91,6 +107,36 @@ class ExecuteAgent:
             await release_daily_risk(event.trace_id, async_session)
             return
 
+        pre_submit_quote = None
+        if settings.order_submission_enabled:
+            try:
+                quote = await adapter.get_quote(event.symbol)
+                executable = self._validate_execution_quote(quote, event.symbol, direction)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "execute_blocked",
+                    symbol=event.symbol,
+                    reason="execution_quote_not_fresh",
+                    error=str(exc)[:500],
+                )
+                await self._reject_before_intent(
+                    event, "execution_quote_not_fresh", str(exc)[:500]
+                )
+                return
+            if not levels_are_sane(
+                direction,
+                executable,
+                float(levels.get("stop") or 0),
+                float(levels.get("target") or 0),
+            ):
+                detail = "Fresh executable price has crossed the original stop or target"
+                logger.warning(
+                    "execute_blocked", symbol=event.symbol, reason="execution_setup_invalidated"
+                )
+                await self._reject_before_intent(event, "execution_setup_invalidated", detail)
+                return
+            pre_submit_quote = quote.model_dump(mode="json")
+
         client_order_id = self._client_order_id(event.trace_id)
         order = OrderRequest(
             symbol=event.symbol,
@@ -112,6 +158,7 @@ class ExecuteAgent:
             "event": event.model_dump(mode="json"),
             "order": order.model_dump(mode="json"),
             "session": execution_session,
+            "pre_submit_quote": pre_submit_quote,
         }
 
         blocked = False
@@ -475,6 +522,82 @@ class ExecuteAgent:
         if result is not None:
             intent.result = result
         intent.error = error
+
+    async def _reject_before_intent(
+        self, event: TradeEvent, reason: str, detail: str | None = None
+    ) -> None:
+        """Leave one durable rejection without creating an order or intent."""
+        async with async_session() as session:
+            rows = await session.execute(
+                select(AgentMemo).where(
+                    AgentMemo.trace_id == event.trace_id,
+                    AgentMemo.stage == PipelineStage.EXECUTE.value,
+                )
+            )
+            memos = rows.scalars().all()
+            if not any((memo.payload or {}).get("rejection_reason") == reason for memo in memos):
+                session.add(
+                    AgentMemo(
+                        trace_id=event.trace_id,
+                        stage=PipelineStage.EXECUTE.value,
+                        symbol=event.symbol,
+                        market=event.market.value,
+                        memo=f"Execution rejected before intent: {reason}. No order was submitted.",
+                        payload={
+                            "status": "rejected",
+                            "rejection_reason": reason,
+                            "detail": detail,
+                            "mode": settings.trading_mode,
+                            "strategy_version": settings.strategy_version,
+                        },
+                    )
+                )
+                await session.commit()
+        await release_daily_risk(event.trace_id, async_session)
+
+    @staticmethod
+    def _committee_approval_is_fresh(event: TradeEvent) -> bool:
+        """Do not execute an approval that waited beyond the market-data envelope."""
+        timestamp = event.timestamp
+        if timestamp.tzinfo is None:
+            # TradeEvent's legacy/default timestamp is UTC from datetime.utcnow().
+            timestamp = timestamp.replace(tzinfo=UTC)
+        else:
+            timestamp = timestamp.astimezone(UTC)
+        age = datetime.now(UTC) - timestamp
+        return -timedelta(minutes=5) <= age <= timedelta(
+            seconds=settings.quote_max_age_seconds
+        )
+
+    @staticmethod
+    def _validate_execution_quote(quote, symbol: str, direction: str) -> float:
+        """Independently verify and return the fresh executable-side entry price."""
+        if getattr(quote, "symbol", "").upper() != symbol.upper():
+            raise ValueError("Execution quote symbol mismatch")
+        timestamp = getattr(quote, "timestamp", None)
+        if timestamp is None or timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise ValueError("Execution quote timestamp must include a timezone")
+        timestamp = timestamp.astimezone(UTC)
+        age = datetime.now(UTC) - timestamp
+        if age > timedelta(seconds=settings.quote_max_age_seconds) or age < -timedelta(minutes=5):
+            raise ValueError("Stale or future-dated execution quote")
+        try:
+            bid = float(quote.bid)
+            ask = float(quote.ask)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Execution quote requires valid bid and ask") from exc
+        if (
+            not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or bid <= 0
+            or ask <= 0
+            or ask < bid
+        ):
+            raise ValueError("Execution quote has invalid bid/ask geometry")
+        executable = ask if direction.upper() != "SHORT" else bid
+        if not math.isfinite(executable) or executable <= 0:
+            raise ValueError("Executable entry price is unavailable")
+        return executable
 
     @staticmethod
     async def _execution_session(adapter) -> str:

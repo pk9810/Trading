@@ -39,6 +39,7 @@ def test_backtest_is_a_chronological_data_integrity_gate_only():
     assert result.expectancy is None
     assert result.max_drawdown is None
     assert result.avg_r is None
+    assert "PASS (not profitability or expectancy evidence)" in result.memo
     assert "No win rate or expectancy is inferred" in result.memo
 
 

@@ -183,6 +183,8 @@ class CommitteeDecision(BaseModel):
     bull_case: list[str] = Field(default_factory=list)
     bear_case: list[str] = Field(default_factory=list)
     risk_summary: str = ""
+    # GO means enter now. Missing/false confirmation always fails closed.
+    entry_confirmed: bool = False
     capital_allocation_pct: float = 1.0
     dissent: str | None = None
 
