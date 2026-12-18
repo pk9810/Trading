@@ -50,6 +50,7 @@ def reset_kimi(monkeypatch):
     monkeypatch.setattr(kimi.settings, "callosum_api_key", "test-key")
     monkeypatch.setattr(kimi.settings, "callosum_base_url", "https://api.callosum.ai/v1")
     monkeypatch.setattr(kimi.settings, "llm_monthly_cap_usd", 5.0)
+    monkeypatch.setattr(kimi.settings, "kimi_reasoning_effort", "low")
     FakeHTTPClient.requests = []
     FakeHTTPClient.error = None
     FakeHTTPClient.status_code = 200
@@ -85,7 +86,7 @@ async def test_successful_kimi_call_uses_openai_format_and_records_usage(monkeyp
     assert request["headers"]["Authorization"] == "Bearer test-key"
     assert request["json"]["model"] == "kimi-k3.1:nvidia-b300"
     assert request["json"]["response_format"] == {"type": "json_object"}
-    assert "reasoning_effort" not in request["json"]
+    assert request["json"]["reasoning_effort"] == "low"
     assert request["json"]["max_tokens"] == 200
     assert recorded[0][-1] == "test"
 

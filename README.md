@@ -75,6 +75,7 @@ uvicorn src.api.app:app --reload
 | `CALLOSUM_API_KEY` | — | Callosum tenant key for analysts, committee, and journals |
 | `CALLOSUM_BASE_URL` | `https://api.callosum.ai/v1` | OpenAI-compatible Callosum API base URL |
 | `KIMI_TIMEOUT_SECONDS` | `75` | Per-call timeout; calls are not automatically retried |
+| `KIMI_REASONING_EFFORT` | `low` | K3 reasoning effort; reasoning and final JSON share the completion budget |
 | `LLM_ANALYST_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for analyst enrichment |
 | `LLM_COMMITTEE_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for committee decisions |
 | `LLM_LEARN_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for post-trade journals |
@@ -135,11 +136,11 @@ Entries are polled briefly and unfilled remainders are explicitly canceled becau
 
 ## Callosum and Kimi
 
-The trading client sends non-streaming requests to `POST {CALLOSUM_BASE_URL}/chat/completions` with the tenant key in `Authorization: Bearer <key>`. Keys are never placed in query strings. Deployment validation sends one minimal streaming request per distinct configured model because Callosum's `GET /v1/models` catalogue can omit models that the completion endpoint accepts.
+The trading client sends non-streaming requests to `POST {CALLOSUM_BASE_URL}/chat/completions` with the tenant key in `Authorization: Bearer <key>`. Keys are never placed in query strings. Deployment validation sends minimal streaming and non-streaming structured requests per distinct configured model because Callosum's `GET /v1/models` catalogue can omit models that the completion endpoint accepts. The structured request must return complete JSON before the existing worker is replaced.
 
 The shared client uses JSON response mode, one HTTP attempt, and a configured timeout. Usage is recorded in PostgreSQL. A positive `LLM_MONTHLY_CAP_USD` enables application-side budget checks before and after calls; the production value of zero disables that application cap without disabling Callosum billing or provider limits. Token prices in `src/llm/kimi.py` are conservative internal budget estimates, not a statement of Callosum's actual gateway charges.
 
-The analyst panel and committee each have a 2,400-token completion allowance so reasoning models have room to emit their final JSON. Empty content and truncated completions are logged with the provider `finish_reason`; reasoning text is never substituted for structured output, and requests are not automatically retried. Analyst enrichment retains its deterministic fallback, while any remaining empty or invalid committee response stays fail-closed as `NO_GO`. The dashboard reports committee decisions and execution events separately so reaching the committee is not presented as an executed paper trade.
+K3 requests use `reasoning_effort=low` by default because reasoning tokens and final JSON share `max_tokens`; the provider default of `max` was observed exhausting that budget before complete JSON was emitted. The analyst panel and committee each have a 2,400-token completion allowance. Empty content and truncated completions are logged with the provider `finish_reason`; reasoning text is never substituted for structured output, and requests are not automatically retried. Analyst enrichment retains its deterministic fallback, while any remaining empty or invalid committee response stays fail-closed as `NO_GO`. The dashboard reports committee decisions and execution events separately so reaching the committee is not presented as an executed paper trade.
 
 - **Analyst panel:** Kimi may rewrite all four specialist reports for setups above the fixed enrichment threshold. Factual deterministic drafts remain if enrichment fails.
 - **Committee:** Kimi chooses GO/NO-GO and a fraction of the already risk-approved size. Every model failure produces `NO_GO`; there is no deterministic approval fallback.

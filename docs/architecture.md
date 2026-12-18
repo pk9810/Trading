@@ -304,9 +304,10 @@ Model access is configured with:
 - `CALLOSUM_BASE_URL`, defaulting to `https://api.callosum.ai/v1`
 - `LLM_ANALYST_MODEL`, `LLM_COMMITTEE_MODEL`, and `LLM_LEARN_MODEL`
 - `KIMI_TIMEOUT_SECONDS`
+- `KIMI_REASONING_EFFORT`, defaulting to `low` so default-max K3 reasoning does not consume the entire structured-response budget
 - `LLM_MONTHLY_CAP_USD`, an optional application-side estimate cap shared by all model calls; `0` disables the cap and a positive value enables it, while usage accounting remains enabled
 
-Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`, but a tenant catalogue can omit models accepted by the completion endpoint. Trading calls use non-streaming `POST {CALLOSUM_BASE_URL}/chat/completions`; deployment validation makes one minimal streaming request per distinct configured model. Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
+Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`, but a tenant catalogue can omit models accepted by the completion endpoint. Trading calls use non-streaming `POST {CALLOSUM_BASE_URL}/chat/completions`; deployment validation makes minimal streaming and non-streaming structured requests per distinct configured model, and the structured request must return complete JSON before worker replacement. Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
 
 Fixed safeguards are configured independently, including `ORDER_SUBMISSION_ENABLED=false`, `STRATEGY_VERSION`, `TOP_SETUP_SCORE_THRESHOLD`, `MIN_STOP_PCT`, `MIN_RISK_REWARD`, `TARGET_MIN_HOLD_SECONDS`, risk budgets, exposure limits, and position-count limits. Changing a Kimi model does not change these safeguards. The historical gate has no win-rate threshold.
 

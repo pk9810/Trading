@@ -40,8 +40,9 @@ fi
 python3 -c 'import json, sys; data=json.load(open(sys.argv[1])); assert data.get("mode") == "paper", data; assert data.get("execution_mode") == "paper", data; assert data.get("order_submission_enabled") is True, data' "$health_file"
 rm -f "$health_file"
 
-# Make one minimal streaming completion per distinct configured model, then
-# read GET /v2/account. No order is placed; provider usage charges may apply.
+# Make minimal streaming and non-streaming structured completions per distinct
+# configured model, then read GET /v2/account. No order is placed; provider
+# usage charges may apply. The structured check must pass before worker replacement.
 "${COMPOSE[@]}" run --rm --no-deps worker python scripts/smoke-deployment.py
 if [[ $start_worker == true ]]; then
   "${COMPOSE[@]}" up -d --no-build --force-recreate --scale worker=1 worker
