@@ -86,14 +86,31 @@ def _held_seconds(opened_at: datetime | None, now: datetime) -> float:
 
 
 def executable_quote_price(quote, direction: str) -> float:
-    """Return only the side at which an exit could execute; never use mid fallback."""
-    value = quote.bid if direction == TradeDirection.LONG.value else quote.ask
-    if value is None:
+    """Return a trustworthy executable-side exit price, never a midpoint fallback."""
+    if quote.bid is None or quote.ask is None:
         raise ValueError("Executable bid/ask is unavailable")
-    price = float(value)
-    if not math.isfinite(price) or price <= 0:
-        raise ValueError("Executable bid/ask is not positive and finite")
-    return price
+    try:
+        bid = float(quote.bid)
+        ask = float(quote.ask)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Executable bid/ask is not numeric") from exc
+    if (
+        not math.isfinite(bid)
+        or not math.isfinite(ask)
+        or bid <= 0
+        or ask <= 0
+        or ask < bid
+    ):
+        raise ValueError("Executable bid/ask has invalid geometry")
+
+    midpoint = (bid + ask) / 2
+    spread_pct = (ask - bid) / midpoint * 100
+    if spread_pct > settings.monitor_max_spread_pct:
+        raise ValueError(
+            f"Quote spread {spread_pct:.4f}% exceeds monitor limit "
+            f"{settings.monitor_max_spread_pct:.4f}%"
+        )
+    return bid if direction == TradeDirection.LONG.value else ask
 
 
 def decide_exit(

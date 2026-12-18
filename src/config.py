@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     order_submission_enabled: bool = False
     strategy_version: str = "score-55-65-paper-v1"
     quote_max_age_seconds: int = Field(default=900, gt=0, le=900)
+    monitor_max_spread_pct: float = Field(default=1.0, gt=0, le=10)
     risk_per_trade: float = 0.01
     daily_risk_limit: float = 0.03
     max_exposure: float = 0.05

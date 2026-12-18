@@ -202,3 +202,54 @@ class TestExecutableQuotes:
         quote = Quote(symbol="AAPL", price=100.05)
         with pytest.raises(ValueError, match="unavailable"):
             executable_quote_price(quote, direction)
+
+    def test_frvo_wide_quote_cannot_trigger_a_software_stop(self):
+        from src.agents.monitor import executable_quote_price
+        from src.models.schemas import Quote
+
+        # Actual 2026-12-18 quote: its $16.83 bid and $17.245 midpoint were both
+        # below the $17.2931 stop while contemporaneous trades remained near $17.55.
+        quote = Quote(symbol="FRVO", price=17.245, bid=16.83, ask=17.66)
+        with pytest.raises(ValueError, match="spread"):
+            executable_quote_price(quote, TradeDirection.LONG.value)
+
+    @pytest.mark.parametrize("direction", ["LONG", "SHORT"])
+    def test_wide_spread_is_rejected_for_either_direction(self, direction):
+        from src.agents.monitor import executable_quote_price
+        from src.models.schemas import Quote
+
+        quote = Quote(symbol="AAPL", price=100, bid=99, ask=101)
+        with pytest.raises(ValueError, match="spread"):
+            executable_quote_price(quote, direction)
+
+    def test_narrow_executable_stop_still_triggers(self):
+        from src.agents.monitor import executable_quote_price
+        from src.models.schemas import Quote
+
+        quote = Quote(symbol="FRVO", price=17.29, bid=17.28, ask=17.30)
+        current = executable_quote_price(quote, TradeDirection.LONG.value)
+        hit_stop, _, _, _ = evaluate_exit(
+            entry=17.80,
+            stop=17.2931,
+            target=18.5604,
+            current=current,
+            direction=TradeDirection.LONG.value,
+        )
+        assert current == 17.28
+        assert hit_stop is True
+
+    def test_narrow_quote_above_frvo_stop_does_not_trigger(self):
+        from src.agents.monitor import executable_quote_price
+        from src.models.schemas import Quote
+
+        quote = Quote(symbol="FRVO", price=17.555, bid=17.54, ask=17.57)
+        current = executable_quote_price(quote, TradeDirection.LONG.value)
+        hit_stop, _, _, _ = evaluate_exit(
+            entry=17.80,
+            stop=17.2931,
+            target=18.5604,
+            current=current,
+            direction=TradeDirection.LONG.value,
+        )
+        assert current == 17.54
+        assert hit_stop is False

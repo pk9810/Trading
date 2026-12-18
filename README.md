@@ -91,6 +91,7 @@ uvicorn src.api.app:app --reload
 | `FLAG_SCORE_THRESHOLD` | `55` | Minimum composite score for analyst review in the paper experiment |
 | `TOP_SETUP_SCORE_THRESHOLD` | `65` | Minimum composite score for historical validation in the paper experiment |
 | `QUOTE_MAX_AGE_SECONDS` | `900` | Maximum quote age, additionally capped at 15 minutes |
+| `MONITOR_MAX_SPREAD_PCT` | `1.0` | Maximum bid/ask spread for quote-driven software exits; wider quotes cannot cancel protection or trigger exits |
 | `SCAN_INTERVAL` | `30` | Delay between full-universe snapshot scans; snapshots use 100-symbol batches |
 | `RISK_PER_TRADE` | `0.01` | Maximum risk per trade |
 | `DAILY_RISK_LIMIT` | `0.03` | Daily risk budget |
@@ -116,7 +117,7 @@ The Alpaca adapter uses Alpaca's actual trading calendar rather than a weekday-o
 - **Pre-market:** 04:00 ET until the calendar's regular open, normally 09:30.
 - **Regular:** the calendar's actual open and close, including early closes.
 - **After-hours:** regular close until 20:00 ET on full trading days only. Half-days have no after-hours session. Alpaca's documented half-day exception still runs the full overnight session, including the Friday after US Thanksgiving; an ordinary Friday night and the rest of the weekend remain closed.
-- **Market data:** latest quotes and snapshots use `feed=overnight` overnight and `feed=iex` otherwise. Historical bars remain on IEX. The free overnight feed provides real-time indicative quotes and delayed trades, so extended-session decisions use bid/ask rather than the delayed last trade. Quotes older than 15 minutes, materially future-dated quotes, crossed markets, and invalid prices are rejected.
+- **Market data:** latest quotes and snapshots use `feed=overnight` overnight and `feed=iex` otherwise. Historical bars remain on IEX. The free overnight feed provides real-time indicative quotes and delayed trades, so extended-session decisions use bid/ask rather than the delayed last trade. Quotes older than 15 minutes, materially future-dated quotes, crossed markets, and invalid prices are rejected. The monitor independently rejects bid/ask spreads wider than `MONITOR_MAX_SPREAD_PCT` (default 1%) before any software exit decision, uses the bid for LONG exits and ask for SHORT exits, and leaves broker-native protection untouched when a quote is rejected.
 
 When paper submission is separately enabled, regular-session entries retain market execution with an Alpaca-attached protective stop. Overnight, pre-market, and after-hours entries are limit-only with `extended_hours=true`; overnight entries must also pass current `overnight_tradable` and `overnight_halted` asset checks. The limit is derived from the current ask for longs or bid for shorts and is rejected if it exceeds `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT` adversely from the approved setup entry. Spread and liquidity scan filters still apply.
 
