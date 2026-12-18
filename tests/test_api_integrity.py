@@ -72,3 +72,18 @@ def test_dashboard_does_not_turn_empty_learning_samples_into_performance():
     assert "${learning.win_rate}%" not in html
     assert "${learning.expectancy}R" not in html
     assert "${learning.recent_win_rate || 0}% win rate" not in html
+
+
+def test_dashboard_has_responsive_mobile_layout_and_scrollable_tables():
+    html = api.DASHBOARD_HTML
+
+    assert '<meta name="viewport" content="width=device-width, initial-scale=1.0">' in html
+    assert "@media (max-width: 800px)" in html
+    assert "@media (max-width: 640px)" in html
+    assert ".grid, .desk-grid { grid-template-columns: minmax(0, 1fr); }" in html
+    assert ".pnl-grid, .case-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }" in html
+    assert ".funnel { flex-direction: column; align-items: stretch; gap: 8px; }" in html
+    assert ".header { padding: 12px; margin-bottom: 12px; flex-direction: column;" in html
+    assert html.count('class="table-wrap"') == 2
+    assert "overflow-x: auto" in html
+    assert "-webkit-overflow-scrolling: touch" in html

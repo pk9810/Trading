@@ -340,15 +340,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AI TRADER v1.0</title>
 <style>
-  :root { --bg: #f5f0e8; --accent: #e85d04; --dark: #1a1a1a; --green: #2d6a4f; --red: #d00000; }
+  :root { --bg: #f5f0e8; --accent: #e85d04; --dark: #1a1a1a; --green: #2d6a4f; --red: #d00000; --muted: #555; }
   * { margin: 0; padding: 0; box-sizing: border-box; }
   body { font-family: 'Courier New', monospace; background: var(--bg); color: var(--dark); padding: 20px; }
-  .header { border: 2px solid var(--dark); padding: 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
+  .header { border: 2px solid var(--dark); padding: 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
   .header h1 { color: var(--accent); font-size: 28px; letter-spacing: 2px; }
-  .header .meta { font-size: 12px; text-align: right; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-  .panel { border: 2px solid var(--dark); padding: 16px; background: white; }
+  .header .meta { font-size: 12px; text-align: right; overflow-wrap: anywhere; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+  .panel { border: 2px solid var(--dark); padding: 16px; background: white; min-width: 0; overflow-wrap: break-word; }
   .panel h2 { color: var(--accent); font-size: 14px; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
+  .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th { text-align: left; border-bottom: 2px solid var(--dark); padding: 6px 8px; font-size: 11px; text-transform: uppercase; }
   td { padding: 6px 8px; border-bottom: 1px solid #ddd; }
@@ -357,6 +358,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .funnel { display: flex; align-items: center; gap: 12px; padding: 12px 0; }
   .funnel-step { text-align: center; padding: 12px 20px; border: 2px solid var(--dark); font-weight: bold; }
   .funnel-arrow { font-size: 20px; color: var(--accent); }
+  .funnel-meta { font-size: 12px; color: var(--muted); margin-left: 12px; }
   .pipeline { display: flex; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
   .pipe-step { padding: 8px 16px; border: 2px solid var(--dark); font-size: 12px; text-transform: uppercase; }
   .pipe-step.lit { background: #f4d6c4; border-color: var(--accent); }
@@ -380,8 +382,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .desk-role { margin-top: 8px; padding-top: 8px; border-top: 1px solid #eee; }
   .desk-points { margin: 4px 0 0 16px; font-size: 12px; line-height: 1.45; }
   .thesis { font-size: 13px; margin: 8px 0; line-height: 1.5; }
-  .trade-card { border: 1px solid #ddd; padding: 10px; margin-bottom: 10px; }
-  .case-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+  .trade-card { border: 1px solid #ddd; padding: 10px; margin-bottom: 10px; min-width: 0; }
+  .case-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin-top: 8px; }
+  @media (max-width: 800px) {
+    body { padding: 14px; }
+    .header h1 { font-size: 24px; }
+    .grid, .desk-grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 640px) {
+    body { padding: 10px; }
+    .header { padding: 12px; margin-bottom: 12px; flex-direction: column; align-items: stretch; gap: 10px; }
+    .header h1 { font-size: 23px; letter-spacing: 1px; }
+    .header .meta { font-size: 11px; text-align: left; }
+    .panel { padding: 12px; }
+    .panel h2 { font-size: 13px; letter-spacing: 0.5px; line-height: 1.4; }
+    .pipeline { gap: 6px; margin-top: 12px; }
+    .pipe-step { padding: 8px 10px; font-size: 11px; }
+    .funnel { flex-direction: column; align-items: stretch; gap: 8px; }
+    .funnel-step { padding: 10px 12px; }
+    .funnel-arrow { line-height: 1; text-align: center; transform: rotate(90deg); }
+    .funnel-meta { margin: 4px 0 0; text-align: center; line-height: 1.5; }
+    .pnl-grid, .case-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    .pnl-block { padding: 10px; }
+    .pnl-row { flex-wrap: wrap; gap: 4px 12px; font-size: 13px; line-height: 1.6; }
+    .pnl-net { font-size: 16px; }
+    .table-wrap { margin: 0 -4px; padding: 0 4px 4px; width: calc(100% + 8px); }
+    table { min-width: 460px; font-size: 12px; }
+    th, td { padding: 6px; }
+    #risk-panel, #learning-panel, #llm-panel { line-height: 1.7 !important; overflow-wrap: anywhere; }
+  }
+  @media (max-width: 380px) {
+    .pipe-step { flex: 1 1 calc(50% - 6px); padding: 8px 6px; text-align: center; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .status-dot { animation: none; }
+  }
 </style>
 </head>
 <body>
@@ -416,17 +451,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <div class="grid">
   <div class="panel">
     <h2>Live Scan Feed</h2>
-    <table>
-      <thead><tr><th>Ticker</th><th>Price</th><th>Volume</th><th>Momentum</th><th>Status</th></tr></thead>
-      <tbody id="scan-feed"></tbody>
-    </table>
+    <div class="table-wrap" role="region" aria-label="Live scan feed" tabindex="0">
+      <table>
+        <thead><tr><th>Ticker</th><th>Price</th><th>Volume</th><th>Momentum</th><th>Status</th></tr></thead>
+        <tbody id="scan-feed"></tbody>
+      </table>
+    </div>
   </div>
   <div class="panel">
     <h2>Top Setups</h2>
-    <table>
-      <thead><tr><th>Symbol</th><th>Dir</th><th>Score</th><th>Entry</th><th>Target</th></tr></thead>
-      <tbody id="top-setups"></tbody>
-    </table>
+    <div class="table-wrap" role="region" aria-label="Top setups" tabindex="0">
+      <table>
+        <thead><tr><th>Symbol</th><th>Dir</th><th>Score</th><th>Entry</th><th>Target</th></tr></thead>
+        <tbody id="top-setups"></tbody>
+      </table>
+    </div>
   </div>
 </div>
 
@@ -572,7 +611,7 @@ async function refresh() {
     <div class="funnel-step">${funnel.flagged} FLAGGED</div>
     <div class="funnel-arrow">→</div>
     <div class="funnel-step">${funnel.setups} SETUPS</div>
-    <div style="font-size:12px;color:var(--muted);margin-left:12px;">${batchLabel} · ${universeLabel} · every ${interval}s</div>
+    <div class="funnel-meta">${batchLabel} · ${universeLabel} · every ${interval}s</div>
   `;
 
   document.getElementById('scan-feed').innerHTML = scans.map(s => `
