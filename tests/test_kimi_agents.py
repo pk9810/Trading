@@ -35,7 +35,10 @@ def _response(payload):
 
 @pytest.mark.asyncio
 async def test_kimi_analyst_enrichment_replaces_all_valid_desks(monkeypatch):
+    completion_budgets = []
+
     async def complete(*args, **kwargs):
+        completion_budgets.append(kwargs["max_tokens"])
         return _response(_analyst_payload())
 
     monkeypatch.setattr("src.llm.kimi.complete", complete)
@@ -44,6 +47,7 @@ async def test_kimi_analyst_enrichment_replaces_all_valid_desks(monkeypatch):
     assert [r.role for r in enriched] == list(ROLES)
     assert all(r.summary.endswith("supplied evidence.") for r in enriched)
     assert all(len(r.points) == 4 for r in enriched)
+    assert completion_budgets == [2400]
 
 
 @pytest.mark.asyncio
