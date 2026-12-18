@@ -67,41 +67,43 @@ after the cutoff cannot execute.
 2. Ordinary entry and exit intents fill on a quote strictly later than the
    signal, and at/after the intent's `not_before`. A signal bar's close and a
    quote at the signal timestamp are never entry fills.
-3. Buys execute from the quoted ask; sells execute from the quoted bid. Optional
+3. Buys execute from the quoted ask; sells execute from the quoted bid. A LONG
+   entry buys and its exit sells; a SHORT entry sells and its exit buys. Optional
    adverse slippage is `ask * (1 + bps/10000)` for buys and
    `bid * (1 - bps/10000)` for sells. Every fill retains the original quote bid
    and ask for audit.
-4. Fill size is capped by quoted ask/bid size. A buy is additionally capped by
-   available cash after its per-fill fee. Unfilled quantity carries to later
-   eligible quotes. Entry remainders expire at the signal session close; stop
-   remainders can carry into the next regular session. Fees apply to every
-   actual partial fill.
-5. The portfolio is long-only and cannot leverage. Entries outside the
-   point-in-time universe do not execute. There is no same-bar forced liquidation
-   or fabricated end-of-test price.
-6. For a long stop, the current quote's **bid** triggers the exit. The exit then
-   fills at the next executable quote's bid (less configured slippage), never at
-   the stop price or trigger price. This preserves overnight and intraday gap
-   losses.
-7. Only regular-session quotes are executable. Longs are marked at bid. The
-   `mark_price()` utility defines the symmetric short mark at ask, although the
-   baseline engine deliberately rejects short execution.
+4. Fill size is capped by the executable-side quoted size. Entries are also
+   capped by available cash after their per-fill fee. Short-sale proceeds and an
+   equal amount of collateral remain reserved, so proceeds cannot be recycled
+   into leveraged exposure. Unfilled quantity carries to later eligible quotes.
+   Entry remainders expire at the signal session close; stop remainders can carry
+   into the next regular session. Fees apply to every actual partial fill.
+5. The portfolio supports LONG and SHORT round trips and cannot leverage.
+   Entries outside the point-in-time universe do not execute. There is no
+   same-bar forced liquidation or fabricated end-of-test price.
+6. A LONG stop triggers from the current quote's **bid** and fills at the next
+   executable bid. A SHORT stop triggers from the **ask** and covers at the next
+   executable ask. Neither fills at the stop or trigger price, preserving gap
+   losses in both directions.
+7. Only regular-session quotes are executable. Longs are marked at bid and shorts
+   at ask; short market value is a liability in daily equity.
 
-Splits adjust open quantity and per-share levels; cash dividends accrue to the
-open round trip and cash. Closed-trade net PnL includes entry/exit fees and
-dividends. Daily equity uses same-session closing bids, not stale marks. Missing
-position marks or required close quotes produce `invalid_data`, not a fabricated
-equity value.
+Splits adjust open quantity and per-share levels. Cash dividends accrue to a LONG
+round trip and are charged to a SHORT round trip. Closed-trade net PnL includes
+entry/exit fees and dividends. Daily equity uses same-session executable-side
+marks, not stale marks. Missing position marks or required close quotes produce
+`invalid_data`, not a fabricated equity value.
 
 ### Scheduled regular-close exits
 
 A strategy can request `exit_at_session_close` when it enters. This is a
 pre-scheduled market-on-close-style intention, not a decision made after seeing
 the closing price. At the known session close the engine uses the last eligible
-regular quote at/before 16:00 ET and sells at its bid. If there is no eligible
-quote after entry, or quoted bid size cannot complete the exit, the residual is
-not filled and the result is marked `invalid_data`. A stop exit supersedes this
-scheduled close and follows the normal next-quote rule.
+regular quote at/before 16:00 ET and sells a LONG at its bid or covers a SHORT at
+its ask. If there is no eligible quote after entry, or executable-side quoted size
+cannot complete the exit, the residual is not filled and the result is marked
+`invalid_data`. A stop exit supersedes this scheduled close and follows the normal
+next-quote rule.
 
 ## Frozen strategies
 
@@ -112,17 +114,18 @@ scheduled close and follows the normal next-quote rule.
 - `entry(current_completed_bar, completed_history) -> EntryDecision | None`;
 - optionally, a pure monitor-compatible `decide_exit(**kwargs)`.
 
-The entry callback receives no quotes and no incomplete/future bars. Stop and
-target levels are fixed in `EntryDecision`; actual fills validate their ordering
-against the execution price. The exit callback receives the current bid, actual
-volume-weighted entry, running peak bid, actual open time, and current timestamp.
+The entry callback receives no quotes and no incomplete/future bars. Direction,
+stop, and target levels are fixed in `EntryDecision`; actual fills validate their
+side-aware ordering against the execution price. The exit callback receives the
+current LONG bid or SHORT ask, actual volume-weighted entry, running favorable
+peak, actual open time, and current timestamp.
 
 The application's actual `src.agents.monitor.decide_exit` is pure, but its module
 is **not** safely importable here because module import also imports the live
 Alpaca adapter. Consequently this package does not import it. A caller that has
 a safely isolated reference to that pure function can inject it without changing
-replay code. With no exit callable, the adapter implements only a long stop.
-There is no parameter search.
+replay code. With no exit callable, the adapter implements side-aware LONG and
+SHORT stops. There is no parameter search.
 
 ### B. SPY first/last-half-hour momentum
 
@@ -201,8 +204,9 @@ python -m pytest tests/test_research_replay.py -q
 ```
 
 The tests cover completed-bar visibility, future-cutoff rejection, next-quote
-entries, bid/ask and adverse slippage, gap stops, partial remainders and costs,
-missing quotes, universe membership, corporate actions, immutable checksums,
+entries, bid/ask and adverse slippage, LONG/SHORT gap stops and marks, short
+collateral limits, partial remainders and costs, missing quotes, universe
+membership, corporate actions, immutable checksums,
 JSON/CSV tampering, SPY timing and signal rules, benchmarks, insufficient-sample
 status, summary statistics, fold purge/embargo and sealed holdouts, and static
 absence of live order/network imports.

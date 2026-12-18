@@ -31,9 +31,21 @@ class ScoringEngine:
         chopping = tape["chopping"]
         chasing = tape["chasing"]
 
-        trend_score = 12.0
         ema9, ema21 = tape.get("ema9"), tape.get("ema21")
         adx_val = float(tape.get("adx") or 0)
+        long_ok = structure == "uptrend" and not chopping and not (
+            chasing and not tape["pullback_long"]
+        )
+        short_ok = structure == "downtrend" and not chopping and not (
+            chasing and not tape["pullback_short"]
+        )
+        directional = long_ok or short_ok
+        if structure == "downtrend" or (structure == "range" and ma20 and last < ma20):
+            direction = TradeDirection.SHORT
+        else:
+            direction = TradeDirection.LONG
+
+        trend_score = 12.0
         if chopping:
             trend_score = 8.0
         elif structure == "uptrend" and ma20 and last > ma20:
@@ -41,50 +53,67 @@ class ScoringEngine:
             if ema9 and ema21 and ema9 > ema21 and adx_val >= 25:
                 trend_score = 25.0
         elif structure == "downtrend" and ma20 and last < ma20:
-            trend_score = 6.0
+            trend_score = 25.0 if ma50 and ma20 < ma50 else 20.0
+            if ema9 and ema21 and ema9 < ema21 and adx_val >= 25:
+                trend_score = 25.0
         elif ma20 is not None and ma50 is not None:
-            if last > ma20 > ma50:
+            if last > ma20 > ma50 or last < ma20 < ma50:
                 trend_score = 18.0
-            elif last > ma20:
+            elif last != ma20:
                 trend_score = 14.0
-            elif last < ma20 < ma50:
-                trend_score = 5.0
-        if tape.get("di_bear") and structure == "uptrend":
+        if (tape.get("di_bear") and structure == "uptrend") or (
+            tape.get("di_bull") and structure == "downtrend"
+        ):
             trend_score = min(trend_score, 12.0)
-        elif tape.get("di_bull") and structure == "downtrend":
-            trend_score = min(trend_score, 10.0)
-        elif adx_val >= 25 and structure == "uptrend" and not chopping:
+        elif adx_val >= 25 and structure in {"uptrend", "downtrend"} and not chopping:
             trend_score = max(trend_score, 20.0)
 
-        rsi_val = tape["rsi"]
-        roc = tape["roc"]
-        macd_up = tape["macd"] > 0 and tape["macd_rising"]
         candle_bias = tape.get("candle_bias") or "none"
         candle = tape.get("candle") or "bar"
-        stoch_k = float(tape.get("stoch_k") or 50)
-        mfi = float(tape.get("mfi") or 50)
+        stoch_k = float(tape["stoch_k"] if tape.get("stoch_k") is not None else 50)
+        mfi = float(tape["mfi"] if tape.get("mfi") is not None else 50)
         rsi_div = tape.get("rsi_div") or "none"
-        if chasing:
+        rsi_val = tape["rsi"]
+        roc = tape["roc"]
+        is_long = direction == TradeDirection.LONG
+        pullback = bool(tape["pullback_long"] if is_long else tape["pullback_short"])
+        macd_aligned = (
+            tape["macd"] > 0 and tape["macd_rising"]
+            if is_long
+            else tape["macd"] < 0 and not tape["macd_rising"]
+        )
+        continuation_candles = (
+            {"bullish_engulfing", "hammer"}
+            if is_long
+            else {"bearish_engulfing", "shooting_star"}
+        )
+        opposing_candles = (
+            {"bearish_engulfing", "shooting_star"}
+            if is_long
+            else {"bullish_engulfing", "hammer"}
+        )
+        opposing_divergence = "bear" if is_long else "bull"
+        momentum_rsi = 40 <= rsi_val <= 65 if is_long else 35 <= rsi_val <= 60
+        momentum_roc = roc > 0 if is_long else roc < 0
+        fib_stoch = 20 <= stoch_k <= 45 if is_long else 55 <= stoch_k <= 80
+        exhausted = (stoch_k > 80 or mfi > 80) if is_long else (stoch_k < 20 or mfi < 20)
+        if chasing or candle in opposing_candles or rsi_div == opposing_divergence:
             momentum_score = 6.0
-        elif candle in {"bearish_engulfing", "shooting_star"} and structure != "downtrend":
-            momentum_score = 6.0
-        elif rsi_div == "bear" and structure != "downtrend":
-            momentum_score = 6.0
-        elif candle in {"bullish_engulfing", "hammer"} and tape["pullback_long"]:
+        elif (
+            (candle in continuation_candles and pullback)
+            or (tape.get("fib_value") and pullback and fib_stoch)
+            or (momentum_rsi and momentum_roc and (pullback or macd_aligned))
+        ):
             momentum_score = 25.0
-        elif tape.get("fib_value") and tape["pullback_long"] and 20 <= stoch_k <= 45:
-            momentum_score = 25.0
-        elif 40 <= rsi_val <= 65 and roc > 0 and (tape["pullback_long"] or macd_up):
-            momentum_score = 25.0
-        elif 40 <= rsi_val <= 65 and roc > 0:
+        elif momentum_rsi and momentum_roc:
             momentum_score = 20.0
         elif 30 <= rsi_val <= 70:
             momentum_score = 16.0
-        elif rsi_val > 70:
+        elif (is_long and rsi_val > 70) or (not is_long and rsi_val < 30):
             momentum_score = 4.0
         else:
             momentum_score = 8.0
-        if (stoch_k > 80 or mfi > 80) and not tape["pullback_long"]:
+        if exhausted and not pullback:
             momentum_score = min(momentum_score, 8.0)
 
         rel_vol = tape["rel_vol"]
@@ -99,11 +128,17 @@ class ScoringEngine:
             volume_score = 8.0
         if structure == "uptrend" and tape["pct_from_high"] > -0.4 and rel_vol < 1.0:
             volume_score = min(volume_score, 10.0)
-        if cmf <= -0.15:
+        if structure == "downtrend" and tape["pct_from_low"] < 0.4 and rel_vol < 1.0:
             volume_score = min(volume_score, 10.0)
-        elif cmf >= 0.1 and rel_vol >= 1.2:
+        adverse_cmf = cmf <= -0.15 if is_long else cmf >= 0.15
+        supportive_cmf = cmf >= 0.1 if is_long else cmf <= -0.1
+        if adverse_cmf:
+            volume_score = min(volume_score, 10.0)
+        elif supportive_cmf and rel_vol >= 1.2:
             volume_score = max(volume_score, 20.0)
-        if mfi <= 30 and structure == "uptrend":
+        if (structure == "uptrend" and mfi <= 30) or (
+            structure == "downtrend" and mfi >= 70
+        ):
             volume_score = min(volume_score, 12.0)
 
         catalyst_score = 10.0
@@ -112,13 +147,6 @@ class ScoringEngine:
         min_stop = last * settings.min_stop_pct
         swing_low = tape["swing_low"]
         swing_high = tape["swing_high"]
-
-        long_ok = structure == "uptrend" and not chopping and not (chasing and not tape["pullback_long"])
-        short_ok = structure == "downtrend" and not chopping
-        if long_ok or (trend_score >= 15 and not short_ok):
-            direction = TradeDirection.LONG
-        else:
-            direction = TradeDirection.SHORT
 
         if direction == TradeDirection.LONG:
             struct_stop = swing_low - 0.15 * atr if swing_low and swing_low < last else last - atr
@@ -172,8 +200,10 @@ class ScoringEngine:
             why.append("chop")
         if chasing:
             why.append("extended")
-        if tape["pullback_long"] and direction == TradeDirection.LONG:
+        if pullback:
             why.append("pullback")
+        if not directional:
+            why.append("no directional setup")
         if tape.get("fib_value"):
             why.append(f"fib {tape.get('fib_zone')}")
         if candle and candle != "bar":
@@ -203,8 +233,10 @@ class ScoringEngine:
                 "candle": candle,
                 "candle_bias": candle_bias,
                 "structure": structure,
+                "directional": directional,
                 "rsi_div": rsi_div,
                 "pullback_long": bool(tape.get("pullback_long")),
+                "pullback_short": bool(tape.get("pullback_short")),
                 "bb_squeeze": bool(tape.get("bb_squeeze")),
                 "fib_zone": tape.get("fib_zone") or "none",
             },

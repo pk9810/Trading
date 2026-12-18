@@ -45,12 +45,18 @@ class AnalyzeAgent:
         setup = self.engine.score(event.symbol, bars, sector=sector)
         setup.market = event.market
         total = setup.scores.total
-        rejection_reason = (
-            f"Composite score {total:.2f} below required {settings.flag_score_threshold}"
-            if total < settings.flag_score_threshold
-            else None
-        )
-        status = "below_threshold" if rejection_reason else "scored"
+        directional = bool(setup.context.get("directional", True))
+        if not directional:
+            rejection_reason = "No confirmed non-choppy directional structure with an eligible entry"
+            status = "no_setup"
+        elif total < settings.flag_score_threshold:
+            rejection_reason = (
+                f"Composite score {total:.2f} below required {settings.flag_score_threshold}"
+            )
+            status = "below_threshold"
+        else:
+            rejection_reason = None
+            status = "scored"
         latest_bar_at = max(bar.timestamp for bar in bars).isoformat()
         payload = {
             "scores": setup.scores.model_dump(),
@@ -101,10 +107,12 @@ class AnalyzeAgent:
 
         if rejection_reason:
             logger.info(
-                "setup_below_threshold",
+                "setup_rejected",
                 symbol=event.symbol,
                 score=total,
                 floor=settings.flag_score_threshold,
+                status=status,
+                reason=rejection_reason,
                 latest_bar_at=latest_bar_at,
             )
             return

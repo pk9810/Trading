@@ -77,6 +77,8 @@ class _Pending:
     stop: Decimal | None = None
     target: Decimal | None = None
     exit_at_session_close: bool = False
+    # Non-null identifies an entry and preserves its direction; null is an exit.
+    direction: Direction | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +159,11 @@ class _Replay:
         if position.exit_notional <= 0 or position.entry_quantity <= 0:
             raise ResearchDataError("cannot close a trade without actual entry and exit fills")
         self._trade_sequence += 1
-        gross = position.exit_notional - position.entry_notional
+        gross = (
+            position.exit_notional - position.entry_notional
+            if position.direction is Direction.LONG
+            else position.entry_notional - position.exit_notional
+        )
         fees = position.entry_fees + position.exit_fees
         net = gross - fees + position.dividends
         self.trades.append(
@@ -194,9 +200,8 @@ class _Replay:
             return
         if pending.expires_at is not None and quote.timestamp > pending.expires_at:
             return
-        if pending.side is FillSide.BUY and not self.data.is_universe_member(
-            pending.symbol, quote.timestamp
-        ):
+        is_entry = pending.direction is not None
+        if is_entry and not self.data.is_universe_member(pending.symbol, quote.timestamp):
             self.issues.append(
                 f"{pending.order_id}: inactive universe membership at {quote.timestamp}"
             )
@@ -204,30 +209,53 @@ class _Replay:
 
         price = self._execution_price(pending.side, quote)
         fee = self.config.fee_per_fill
-        if pending.side is FillSide.BUY:
-            if pending.stop is not None and pending.stop >= price:
-                raise ResearchDataError("long stop must be below every actual entry fill")
-            if pending.target is not None and pending.target <= price:
-                raise ResearchDataError("long target must be above every actual entry fill")
-            cash_capacity = (self.cash - fee) / price if self.cash > fee else Decimal(0)
-            quantity = min(pending.remaining, quote.ask_size, cash_capacity)
+        if is_entry:
+            direction = pending.direction
+            if direction is Direction.LONG:
+                if pending.stop is not None and pending.stop >= price:
+                    raise ResearchDataError("long stop must be below every actual entry fill")
+                if pending.target is not None and pending.target <= price:
+                    raise ResearchDataError("long target must be above every actual entry fill")
+            else:
+                if pending.stop is not None and pending.stop <= price:
+                    raise ResearchDataError("short stop must be above every actual entry fill")
+                if pending.target is not None and pending.target >= price:
+                    raise ResearchDataError("short target must be below every actual entry fill")
+            # Short proceeds remain reserved together with equal collateral. This
+            # prevents recycling sale proceeds into leveraged offline exposure.
+            short_reserve = sum(
+                2 * position.entry_price * position.quantity
+                for position in self.positions.values()
+                if position.direction is Direction.SHORT
+            )
+            available_cash = self.cash - short_reserve
+            cash_capacity = (
+                (available_cash - fee) / price if available_cash > fee else Decimal(0)
+            )
+            quoted_size = quote.ask_size if pending.side is FillSide.BUY else quote.bid_size
+            quantity = min(pending.remaining, quoted_size, cash_capacity)
         else:
             position = self.positions.get(pending.symbol)
             if position is None:
                 self.pending.pop(pending.order_id, None)
                 return
-            quantity = min(pending.remaining, position.quantity, quote.bid_size)
+            quoted_size = quote.bid_size if pending.side is FillSide.SELL else quote.ask_size
+            quantity = min(pending.remaining, position.quantity, quoted_size)
         if quantity <= 0 or price <= 0:
             return
 
         self._new_fill(pending, quote, quantity, price)
-        if pending.side is FillSide.BUY:
-            self.cash -= quantity * price + fee
+        if is_entry:
+            direction = pending.direction
+            if direction is Direction.LONG:
+                self.cash -= quantity * price + fee
+            else:
+                self.cash += quantity * price - fee
             position = self.positions.get(pending.symbol)
             if position is None:
                 position = _Position(
                     symbol=pending.symbol,
-                    direction=Direction.LONG,
+                    direction=direction,
                     quantity=Decimal(0),
                     entry_quantity=Decimal(0),
                     entry_notional=Decimal(0),
@@ -235,7 +263,7 @@ class _Replay:
                     opened_at=quote.timestamp,
                     stop=pending.stop,
                     target=pending.target,
-                    peak_price=quote.bid,
+                    peak_price=(quote.bid if direction is Direction.LONG else quote.ask),
                     exit_at_session_close=pending.exit_at_session_close,
                 )
                 self.positions[pending.symbol] = position
@@ -243,10 +271,16 @@ class _Replay:
             position.entry_quantity += quantity
             position.entry_notional += quantity * price
             position.entry_fees += fee
-            position.peak_price = max(position.peak_price, quote.bid)
+            if direction is Direction.LONG:
+                position.peak_price = max(position.peak_price, quote.bid)
+            else:
+                position.peak_price = min(position.peak_price, quote.ask)
         else:
             position = self.positions[pending.symbol]
-            self.cash += quantity * price - fee
+            if position.direction is Direction.LONG:
+                self.cash += quantity * price - fee
+            else:
+                self.cash -= quantity * price + fee
             position.quantity -= quantity
             position.exit_notional += quantity * price
             position.exit_fees += fee
@@ -260,8 +294,6 @@ class _Replay:
     def _entry(self, signal: EntrySignal) -> None:
         if signal.signal_at != self.clock:
             raise LookaheadError("entry signals must be created at the current event timestamp")
-        if signal.direction is not Direction.LONG:
-            raise ResearchDataError("the baseline portfolio is long-only")
         if signal.symbol in self.positions or any(
             order.symbol == signal.symbol for order in self.pending.values()
         ):
@@ -280,7 +312,7 @@ class _Replay:
         self.pending[order_id] = _Pending(
             order_id=order_id,
             symbol=signal.symbol,
-            side=FillSide.BUY,
+            side=(FillSide.BUY if signal.direction is Direction.LONG else FillSide.SELL),
             remaining=signal.quantity,
             signal_at=signal.signal_at,
             not_before=signal.not_before,
@@ -289,18 +321,19 @@ class _Replay:
             stop=signal.stop,
             target=signal.target,
             exit_at_session_close=signal.exit_at_session_close,
+            direction=signal.direction,
         )
 
     def _exit(self, signal: Any) -> None:
         if signal.signal_at != self.clock or signal.symbol not in self.positions:
             raise LookaheadError("exit signal timestamp or symbol is invalid")
         if any(
-            order.symbol == signal.symbol and order.side is FillSide.SELL
+            order.symbol == signal.symbol and order.direction is None
             for order in self.pending.values()
         ):
             return
         for order_id, order in list(self.pending.items()):
-            if order.symbol == signal.symbol and order.side is FillSide.BUY:
+            if order.symbol == signal.symbol and order.direction is not None:
                 del self.pending[order_id]
                 self.issues.append(f"cancelled remaining entry {order_id} after exit signal")
         position = self.positions[signal.symbol]
@@ -310,7 +343,11 @@ class _Replay:
         self.pending[order_id] = _Pending(
             order_id=order_id,
             symbol=signal.symbol,
-            side=FillSide.SELL,
+            side=(
+                FillSide.SELL
+                if position.direction is Direction.LONG
+                else FillSide.BUY
+            ),
             remaining=position.quantity,
             signal_at=signal.signal_at,
             not_before=signal.signal_at,
@@ -338,9 +375,12 @@ class _Replay:
         position = self.positions.get(quote.symbol)
         if position is None:
             return
-        position.peak_price = max(position.peak_price, quote.bid)
+        if position.direction is Direction.LONG:
+            position.peak_price = max(position.peak_price, quote.bid)
+        else:
+            position.peak_price = min(position.peak_price, quote.ask)
         has_exit = any(
-            order.symbol == quote.symbol and order.side is FillSide.SELL
+            order.symbol == quote.symbol and order.direction is None
             for order in self.pending.values()
         )
         if has_exit:
@@ -356,8 +396,12 @@ class _Replay:
             return
         if action.kind == "CASH_DIVIDEND":
             amount = position.quantity * action.value
-            self.cash += amount
-            position.dividends += amount
+            if position.direction is Direction.LONG:
+                self.cash += amount
+                position.dividends += amount
+            else:
+                self.cash -= amount
+                position.dividends -= amount
             return
         position.quantity *= action.value
         position.entry_quantity *= action.value
@@ -367,7 +411,7 @@ class _Replay:
             position.target /= action.value
         position.peak_price /= action.value
         for order in self.pending.values():
-            if order.symbol == action.symbol and order.side is FillSide.SELL:
+            if order.symbol == action.symbol and order.direction is None:
                 order.remaining *= action.value
 
     def _regular_close(self, session_date: date, close_at: datetime) -> None:
@@ -391,7 +435,11 @@ class _Replay:
             pending = _Pending(
                 order_id=order_id,
                 symbol=symbol,
-                side=FillSide.SELL,
+                side=(
+                    FillSide.SELL
+                    if position.direction is Direction.LONG
+                    else FillSide.BUY
+                ),
                 remaining=position.quantity,
                 signal_at=position.opened_at,
                 not_before=position.opened_at,
@@ -401,12 +449,12 @@ class _Replay:
             self._execute_pending(pending, quote, scheduled_close=True)
             if pending.remaining > 0:
                 self.data_errors.append(
-                    f"{symbol} {session_date}: insufficient quoted bid size for regular-close exit"
+                    f"{symbol} {session_date}: insufficient executable-side quoted size for regular-close exit"
                 )
 
         for order_id, order in list(self.pending.items()):
             if (
-                order.side is FillSide.BUY
+                order.direction is not None
                 and order.expires_at is not None
                 and order.expires_at <= close_at
             ):
@@ -422,7 +470,10 @@ class _Replay:
                 missing.append(symbol)
                 continue
             marked.append(symbol)
-            equity += position.quantity * mark_price(position.direction, quote)
+            market_value = position.quantity * mark_price(position.direction, quote)
+            equity += (
+                market_value if position.direction is Direction.LONG else -market_value
+            )
         if missing:
             self.data_errors.append(
                 f"{session_date}: missing same-session marks for {', '.join(missing)}"

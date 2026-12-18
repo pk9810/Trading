@@ -259,6 +259,121 @@ def test_gap_stop_triggers_on_quote_but_fills_next_bid_not_stop():
     assert result.closed_trades[0].gross_pnl == Decimal("-100.0")
 
 
+def test_short_gap_stop_triggers_on_ask_and_covers_on_next_ask():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="100", ask="100.2"),
+            quote(at(DAY, 10, 2), bid="105.8", ask="106"),
+            quote(at(DAY, 10, 3), bid="106.8", ask="107"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    strategy = technical(
+        EntryDecision(Decimal(10), Decimal(105), Decimal(90), Direction.SHORT),
+    )
+    result = replay(data, strategy, config())
+
+    assert [fill.side for fill in result.fills] == [FillSide.SELL, FillSide.BUY]
+    entry, exit_fill = result.fills
+    assert entry.price == Decimal(100)
+    assert exit_fill.timestamp == at(DAY, 10, 3)
+    assert exit_fill.signal_at == at(DAY, 10, 2)
+    assert exit_fill.price == Decimal(107)
+    assert exit_fill.price not in {Decimal(105), Decimal(106)}
+    trade = result.closed_trades[0]
+    assert trade.direction is Direction.SHORT
+    assert trade.gross_pnl == Decimal("-70")
+    assert trade.net_pnl == Decimal("-70")
+    assert result.daily_equity[-1].cash == Decimal(9930)
+    assert result.daily_equity[-1].equity == Decimal(9930)
+
+
+def short_target_exit(**kwargs):
+    if kwargs["current"] <= kwargs["target"]:
+        return "target_hit"
+    if kwargs["current"] >= kwargs["stop"]:
+        return "stop_hit"
+    return None
+
+
+def test_short_partial_fills_cover_at_ask_and_charge_every_fill():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="100", ask="100.2", bid_size="5"),
+            quote(at(DAY, 10, 2), bid="100", ask="100.2", bid_size="5"),
+            quote(at(DAY, 10, 3), bid="93.8", ask="94"),
+            quote(at(DAY, 10, 4), bid="93.8", ask="94", ask_size="4"),
+            quote(at(DAY, 10, 5), bid="93.8", ask="94", ask_size="6"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    strategy = technical(
+        EntryDecision(Decimal(10), Decimal(105), Decimal(95), Direction.SHORT),
+        decide_exit=short_target_exit,
+    )
+    result = replay(data, strategy, config(fee="1"))
+
+    assert [fill.side for fill in result.fills] == [
+        FillSide.SELL,
+        FillSide.SELL,
+        FillSide.BUY,
+        FillSide.BUY,
+    ]
+    assert [fill.quantity for fill in result.fills] == [
+        Decimal(5),
+        Decimal(5),
+        Decimal(4),
+        Decimal(6),
+    ]
+    assert result.fills[-2].signal_at == at(DAY, 10, 3)
+    assert result.fills[-2].timestamp == at(DAY, 10, 4)
+    assert all(fill.price == Decimal(94) for fill in result.fills[-2:])
+    trade = result.closed_trades[0]
+    assert trade.gross_pnl == Decimal(60)
+    assert trade.fees == Decimal(4)
+    assert trade.net_pnl == Decimal(56)
+    assert trade.exit_reason == "target_hit"
+    assert result.daily_equity[-1].cash == Decimal(10056)
+    assert result.daily_equity[-1].equity == Decimal(10056)
+
+
+def test_open_short_is_marked_at_ask_and_proceeds_cannot_be_reused():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="100", ask="100.2"),
+            quote(at(DAY, 10, 2), bid="99", ask="101"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    strategy = technical(
+        EntryDecision(Decimal(10), Decimal(105), Decimal(90), Direction.SHORT),
+    )
+    result = replay(data, strategy, config())
+
+    assert len(result.fills) == 1
+    assert result.fills[0].side is FillSide.SELL
+    assert result.open_positions[0].direction is Direction.SHORT
+    assert result.daily_equity[-1].cash == Decimal(11000)
+    assert result.daily_equity[-1].equity == Decimal(9990)
+
+    two_symbols = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="100", ask="100.2", symbol="AAA"),
+            quote(at(DAY, 10, 1), bid="100", ask="100.2", symbol="BBB"),
+            quote(at(DAY, 16), bid="100", ask="100.2", symbol="AAA"),
+            quote(at(DAY, 16), bid="100", ask="100.2", symbol="BBB"),
+        ],
+        [
+            completed_bar(at(DAY, 10), symbol="AAA"),
+            completed_bar(at(DAY, 10), symbol="BBB"),
+        ],
+    )
+    decision = EntryDecision(Decimal(100), Decimal(105), Decimal(90), Direction.SHORT)
+    capped = replay(two_symbols, technical(decision), config())
+    assert len(capped.fills) == 1
+    assert capped.fills[0].symbol == "AAA"
+
+
 def test_partial_fills_carry_remainder_and_charge_every_fill():
     data = make_data(
         [
@@ -532,6 +647,48 @@ def test_corporate_actions_adjust_position_and_credit_dividend():
     assert position.stop == Decimal("47.5")
     assert result.daily_equity[-1].cash == Decimal(9010)
     assert result.daily_equity[-1].equity == Decimal(10010)
+
+
+def test_short_corporate_actions_adjust_position_and_charge_dividend():
+    next_day = date(2024, 1, 3)
+    actions = [
+        CorporateAction(
+            symbol="AAA",
+            kind="SPLIT",
+            effective_at=at(next_day, 9),
+            known_at=at(DAY, 8),
+            value=Decimal(2),
+        ),
+        CorporateAction(
+            symbol="AAA",
+            kind="CASH_DIVIDEND",
+            effective_at=at(next_day, 9, 1),
+            known_at=at(DAY, 8),
+            value=Decimal("0.5"),
+        ),
+    ]
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="100", ask="100.5"),
+            quote(at(DAY, 16), bid="99", ask="101"),
+            quote(at(next_day, 16), bid="49", ask="51"),
+        ],
+        [completed_bar(at(DAY, 10))],
+        sessions=[session(DAY), session(next_day)],
+        actions=actions,
+    )
+    result = replay(
+        data,
+        technical(EntryDecision(Decimal(10), Decimal(105), Decimal(90), Direction.SHORT)),
+        config(end=at(next_day, 16)),
+    )
+    position = result.open_positions[0]
+    assert position.direction is Direction.SHORT
+    assert position.quantity == Decimal(20)
+    assert position.entry_price == Decimal(50)
+    assert position.stop == Decimal("52.5")
+    assert result.daily_equity[-1].cash == Decimal(10990)
+    assert result.daily_equity[-1].equity == Decimal(9970)
 
 
 def test_walk_forward_purge_embargo_sealed_holdout_and_lineage():

@@ -121,18 +121,23 @@ class TechnicalCoreStrategy:
             target=decision.target,
             not_before=bar.end,
             expires_at=session.close_at,
+            direction=decision.direction,
             reason="technical_completed_bar",
         )
 
     def on_quote(
         self, quote: Quote, position: PositionView, context: StrategyContext
     ) -> ExitSignal | None:
-        if quote.symbol != position.symbol or position.direction is not Direction.LONG:
+        if quote.symbol != position.symbol:
             return None
+        current = quote.bid if position.direction is Direction.LONG else quote.ask
         if self.decide_exit is None:
-            reason = (
-                "stop_hit" if position.stop is not None and quote.bid <= position.stop else None
-            )
+            reason = None
+            if position.stop is not None and (
+                (position.direction is Direction.LONG and current <= position.stop)
+                or (position.direction is Direction.SHORT and current >= position.stop)
+            ):
+                reason = "stop_hit"
         else:
             if position.stop is None or position.target is None:
                 raise MissingDataError("monitor-style exits require frozen stop and target levels")
@@ -141,7 +146,7 @@ class TechnicalCoreStrategy:
                 entry=float(position.entry_price),
                 stop=float(position.stop),
                 target=float(position.target),
-                current=float(quote.bid),
+                current=float(current),
                 peak=float(position.peak_price),
                 opened_at=position.opened_at,
                 now=quote.timestamp,

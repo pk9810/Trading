@@ -122,7 +122,11 @@ async def top_setups(limit: int = 12):
                 "rejection_reason": (
                     f"Composite score {r.total_score:.2f} below required {settings.flag_score_threshold}"
                     if r.status == "below_threshold"
-                    else None
+                    else (
+                        "No confirmed non-choppy directional structure with an eligible entry"
+                        if r.status == "no_setup"
+                        else None
+                    )
                 ),
             }
             for r in rows

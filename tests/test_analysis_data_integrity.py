@@ -192,3 +192,28 @@ async def test_qualifying_score_publishes_at_configured_threshold(monkeypatch):
     assert database.memos[0].payload["rejection_reason"] is None
     assert len(published) == 1
     assert published[0]["event_type"] == EventType.SETUP_SCORED
+
+
+@pytest.mark.asyncio
+async def test_non_directional_high_score_is_visible_but_does_not_advance(monkeypatch):
+    database = _MemoryDatabase()
+    agent = _agent(monkeypatch, _bars(datetime.now(UTC)), database)
+    published = []
+
+    async def publish(*_args, **kwargs):
+        published.append(kwargs)
+
+    setup = _setup(80)
+    setup.context["directional"] = False
+    monkeypatch.setattr(agent.engine, "score", lambda *_args, **_kwargs: setup)
+    monkeypatch.setattr("src.agents.analyze.publish_stage_event", publish)
+    await agent.handle(_event())
+
+    assert published == []
+    assert agent.setup_count == 0
+    assert database.records[0].status == "no_setup"
+    assert database.records[0].total_score == 80
+    assert database.memos[0].payload["status"] == "no_setup"
+    assert "No confirmed non-choppy directional structure" in database.memos[0].payload[
+        "rejection_reason"
+    ]

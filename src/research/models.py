@@ -221,6 +221,7 @@ class EntryDecision:
     quantity: Decimal
     stop: Decimal
     target: Decimal
+    direction: Direction = Direction.LONG
 
     def __post_init__(self) -> None:
         _positive(self.quantity, "entry quantity")
