@@ -41,6 +41,11 @@ class _Session:
 class _Broker:
     def __init__(self):
         self.residual_open = True
+        self.stop_checks = []
+
+    async def restore_protective_stop(self, symbol, direction, quantity, stop_price):
+        self.stop_checks.append((symbol, direction, quantity, stop_price))
+        return True
 
     async def get_positions(self):
         if not self.residual_open:
@@ -108,9 +113,8 @@ class _Broker:
         return rows
 
 
-@pytest.mark.asyncio
-async def test_partial_exit_then_external_residual_close_reconciles_actual_fills(monkeypatch):
-    trade = TradeRecord(
+def _open_trade():
+    return TradeRecord(
         trace_id="trace-1",
         symbol="AAPL",
         market="us_equity",
@@ -127,6 +131,11 @@ async def test_partial_exit_then_external_residual_close_reconciles_actual_fills
         realized_pnl=0,
         fees=0,
     )
+
+
+@pytest.mark.asyncio
+async def test_partial_exit_then_external_residual_close_reconciles_actual_fills(monkeypatch):
+    trade = _open_trade()
     session = _Session(trade)
     monkeypatch.setattr("src.agents.monitor.async_session", lambda: session)
     broker = _Broker()
@@ -147,6 +156,7 @@ async def test_partial_exit_then_external_residual_close_reconciles_actual_fills
     assert trade.fees == pytest.approx(0.60)
     assert trade.last_fill_id == "partial-exit"
     assert trade.reconciliation_status == "partial_exit_reconciled"
+    assert broker.stop_checks == [("AAPL", TradeDirection.LONG, 6.0, 95)]
     assert closed_events == []
 
     broker.residual_open = False
@@ -160,6 +170,26 @@ async def test_partial_exit_then_external_residual_close_reconciles_actual_fills
     assert trade.last_fill_id == "residual-exit"
     assert closed_events[0]["realized_pnl"] == pytest.approx(68.50)
     assert closed_events[0]["remaining_quantity"] == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_restoration_stays_visibly_in_reconcile(monkeypatch):
+    trade = _open_trade()
+    session = _Session(trade)
+    monkeypatch.setattr("src.agents.monitor.async_session", lambda: session)
+    broker = _Broker()
+
+    async def failed_restore(*_args):
+        return False
+
+    broker.restore_protective_stop = failed_restore
+    agent = MonitorAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(agent.registry, "get", lambda _market: broker)
+
+    assert await agent.reconcile_open_trades() == 0
+    assert trade.status == "reconcile"
+    assert trade.reconciliation_status == "protection_restore_failed"
+    assert trade.quantity == 6
 
 
 @pytest.mark.asyncio

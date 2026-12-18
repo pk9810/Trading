@@ -1,7 +1,16 @@
 from types import SimpleNamespace
 
-from src.agents.learn import LearnAgent
+from src.agents.learn import LearnAgent, performance_health
 from src.learning.adaptive import AdaptiveRules, classify_close, is_canned_insight
+
+
+def test_performance_health_requires_samples_and_positive_expectancy():
+    assert performance_health(0, 0.0) == "INSUFFICIENT_EVIDENCE"
+    assert performance_health(29, 1.0) == "INSUFFICIENT_EVIDENCE"
+    assert performance_health(30, float("nan")) == "INSUFFICIENT_EVIDENCE"
+    assert performance_health(30, 0.0) == "NEEDS_REVIEW"
+    assert performance_health(30, -0.1) == "NEEDS_REVIEW"
+    assert performance_health(30, 0.1) == "OBSERVING"
 
 
 def test_loss_is_recorded_as_evidence_without_adaptive_controls():

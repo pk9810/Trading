@@ -30,8 +30,11 @@ def test_history_is_non_binding_evidence_not_a_decision():
         setup={"context": {"pullback_long": True}},
     )
     assert "not rules" in evidence["authority"]
-    assert evidence["walk_forward_study"]["min_score"] == 80
-    assert evidence["walk_forward_study"]["current_score_band"]["n"] == 25
+    assert evidence["in_sample_gross_study"]["min_score"] == 80
+    assert evidence["in_sample_gross_study"]["current_score_band"]["n"] == 25
+    assert evidence["in_sample_gross_study"]["validation"] == "in_sample_only"
+    assert evidence["in_sample_gross_study"]["costs"] == "not_modeled"
+    assert "walk_forward_study" not in evidence
     assert evidence["recent_live_history"]["consecutive_losses"] == 3
     assert evidence["matching_chart_history"][0]["avg_pnl"] == -0.5
     assert "go" not in evidence
@@ -41,7 +44,7 @@ def test_history_is_non_binding_evidence_not_a_decision():
 
 def test_low_score_does_not_create_floor_or_veto():
     evidence = historical_evidence(_rules(), symbol="MSFT", score=61, setup={"context": {}})
-    assert evidence["walk_forward_study"]["min_score"] == 80
+    assert evidence["in_sample_gross_study"]["min_score"] == 80
     assert "veto" not in evidence
     assert "floor" not in evidence
 

@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from src.models.schemas import Bar
 from src.scoring.tape import (
     adx,
@@ -185,3 +187,5 @@ def test_read_tape_exposes_new_indicators():
     ):
         assert key in tape
     assert tape["adx_ready"] is True
+    assert tape["bar_vol"] > 0
+    assert tape["ann_vol"] == pytest.approx(tape["bar_vol"] * (252 ** 0.5))

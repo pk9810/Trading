@@ -202,3 +202,15 @@ async def test_reservation_can_only_be_reduced_to_quantized_allocation(monkeypat
     assert not await resize_daily_risk(event.trace_id, 0.01, 500, database.session)
     assert database.reservations[0].risk_pct == pytest.approx(0.005)
     assert database.reservations[0].risk_amount == pytest.approx(250)
+
+
+@pytest.mark.asyncio
+async def test_prior_day_reservation_cannot_authorize_replayed_event(monkeypatch):
+    database = _RiskDatabase()
+    agent = _agent(database, monkeypatch)
+    event = _event("risk-stale")
+    assert await agent._reserve_daily_risk(event, _assessment())
+    database.reservations[0].trade_date = "2000-01-01"
+
+    assert not await agent._reserve_daily_risk(event, _assessment())
+    assert len(database.reservations) == 1

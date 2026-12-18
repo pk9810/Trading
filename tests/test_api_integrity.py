@@ -184,3 +184,62 @@ async def test_analysis_feed_exposes_recent_rejections_and_selection_paths(monke
     assert result[1]["status"] == "data_rejected"
     assert result[1]["selection_reason"] == "mover"
     assert result[1]["total_score"] is None
+
+
+@pytest.mark.asyncio
+async def test_decision_feed_exposes_downstream_reasons_without_internal_payload(monkeypatch):
+    created_at = datetime(2026, 12, 18, 14, 45)
+    decisions = [
+        AgentMemo(
+            trace_id="bb-trace",
+            stage="risk",
+            symbol="BB",
+            market="us_equity",
+            memo="Risk Engine: REJECTED. Example violation",
+            payload={
+                "approved": False,
+                "violations": ["Example violation"],
+                "position_size": 0,
+                "risk_amount": 0,
+                "risk_pct": 0,
+                "exposure_pct": 0,
+                "internal_field": "must not be exposed",
+            },
+            created_at=created_at,
+        ),
+        AgentMemo(
+            trace_id="bb-trace",
+            stage="backtest",
+            symbol="BB",
+            market="us_equity",
+            memo="Historical data integrity PASSED",
+            payload={"passed": True, "sample_size": 120},
+            created_at=created_at,
+        ),
+    ]
+
+    class Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return decisions
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _query):
+            return Result()
+
+    monkeypatch.setattr(api, "async_session", Session)
+    result = await api.decision_feed(limit=40, symbol="bb")
+
+    assert result[0]["trace_id"] == "bb-trace"
+    assert result[0]["details"]["approved"] is False
+    assert result[0]["details"]["violations"] == ["Example violation"]
+    assert "internal_field" not in result[0]["details"]
+    assert result[1]["details"] == {"passed": True, "sample_size": 120}

@@ -238,6 +238,74 @@ async def test_protective_stop_is_patched_to_actual_fill_quantity_and_rebased_st
 
 
 @pytest.mark.asyncio
+async def test_matching_protective_stop_is_not_patched_again():
+    adapter = AlpacaAdapter()
+
+    async def matching_stop(_url, **_kwargs):
+        return _Response(
+            200,
+            [
+                {
+                    "id": "stop-1",
+                    "side": "sell",
+                    "type": "stop",
+                    "status": "new",
+                    "qty": "4",
+                    "stop_price": "94.88",
+                }
+            ],
+        )
+
+    async def unexpected_patch(*_args, **_kwargs):
+        raise AssertionError("an already matching stop must not be patched")
+
+    adapter._client.get = matching_stop
+    adapter._client.patch = unexpected_patch
+
+    assert await adapter.restore_protective_stop("AAPL", TradeDirection.LONG, 4, 94.876)
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_restore_protective_stop_recreates_canceled_stop():
+    adapter = AlpacaAdapter()
+    submissions = []
+
+    async def no_open_stops(_url, **_kwargs):
+        return _Response(200, [])
+
+    async def post(_url, json):
+        submissions.append(json)
+        return _Response(
+            201,
+            {
+                "id": "stop-restored",
+                "side": "buy",
+                "type": "stop",
+                "status": "new",
+                "qty": json["qty"],
+                "stop_price": json["stop_price"],
+            },
+        )
+
+    adapter._client.get = no_open_stops
+    adapter._client.post = post
+
+    assert await adapter.restore_protective_stop("AAPL", TradeDirection.SHORT, 3, 105)
+    assert submissions == [
+        {
+            "symbol": "AAPL",
+            "qty": "3",
+            "side": "buy",
+            "type": "stop",
+            "stop_price": "105.0",
+            "time_in_force": "day",
+        }
+    ]
+    await adapter.close()
+
+
+@pytest.mark.asyncio
 async def test_protective_stop_rejects_fractional_or_sub_one_share_quantities():
     adapter = AlpacaAdapter()
     called = []

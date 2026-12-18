@@ -43,9 +43,22 @@ def historical_evidence(rules, *, symbol: str, score: float, setup: dict) -> dic
         if stats["n"]:
             chart.append({"tag": tag, **stats})
 
+    study.update(
+        {
+            "validation": "in_sample_only",
+            "costs": "not_modeled",
+            "direction": "long_only",
+            "entry_score": 60,
+            "limitations": (
+                "Score floor and candle comparisons are selected and reported on the same simulated trades. "
+                "No chronological holdout, spread, fees, slippage, quoted liquidity, or gap-aware exits. "
+                "This is not walk-forward validation or proof of profitability."
+            ),
+        }
+    )
     return {
         "authority": "Historical observations only; not rules, vetoes, score floors, or sizing instructions.",
-        "walk_forward_study": study,
+        "in_sample_gross_study": study,
         "recent_live_history": {
             "trades": len(pnls),
             "win_rate_pct": round(wins / len(pnls) * 100, 2) if pnls else None,

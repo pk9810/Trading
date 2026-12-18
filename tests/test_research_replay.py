@@ -597,19 +597,21 @@ def test_summary_reports_metrics_and_meaningful_cagr():
             missing_symbols=(),
         )
 
-    def trade(trade_id, net):
-        net = Decimal(net)
+    def trade(trade_id, net, gross=None, fees=0):
+        gross = Decimal(net if gross is None else gross)
+        fees = Decimal(fees)
+        net = gross - fees
         return ClosedTrade(
             trade_id=trade_id,
             symbol="AAA",
             direction=Direction.LONG,
             quantity=Decimal(1),
             entry_price=Decimal(100),
-            exit_price=Decimal(100) + net,
+            exit_price=Decimal(100) + gross,
             opened_at=datetime(2023, 1, 2, tzinfo=UTC),
             closed_at=datetime(2023, 1, 3, tzinfo=UTC),
-            gross_pnl=net,
-            fees=Decimal(0),
+            gross_pnl=gross,
+            fees=fees,
             dividends=Decimal(0),
             net_pnl=net,
             exit_reason="test",
@@ -622,11 +624,35 @@ def test_summary_reports_metrics_and_meaningful_cagr():
     )
     summary = summarize(cfg, daily, (trade("T1", "100"), trade("T2", "-50")))
     assert summary.status == "ok"
+    assert summary.total_return == pytest.approx(-0.01)
     assert summary.cagr is not None
     assert summary.sharpe is not None
+    assert summary.sortino is not None
     assert summary.profit_factor == 2.0
     assert summary.max_drawdown == pytest.approx(2000 / 101000)
     assert summary.trade_count == 2
+    assert summary.net_expectancy == Decimal(25)
+    assert summary.win_rate == 0.5
+    assert summary.average_win == Decimal(100)
+    assert summary.average_loss == Decimal(50)
+    assert summary.payoff_ratio == 2.0
+    assert summary.gross_pnl == Decimal(50)
+    assert summary.net_pnl == Decimal(50)
+    assert summary.fees_to_gross_profit == 0.0
+
+    costed = summarize(
+        cfg,
+        daily,
+        (
+            trade("T3", "100", gross="110", fees="10"),
+            trade("T4", "-50", gross="-40", fees="10"),
+        ),
+    )
+    assert costed.total_fees == Decimal(20)
+    assert costed.fees_to_gross_profit == pytest.approx(20 / 110)
+    assert costed.gross_pnl == Decimal(70)
+    assert costed.net_pnl == Decimal(50)
+    assert costed.net_expectancy == Decimal(25)
 
 
 def _json_value(value):

@@ -22,7 +22,10 @@ class QuantAnalyst:
         rr = reward / risk if risk else 0.0
         rel_vol = m["rel_vol"]
         atr_pct = m["atr_pct"]
-        ann_vol = m["ann_vol"]
+        bar_vol = m["bar_vol"]
+        # Preserve the legacy stance input without calling it annualized: this
+        # tape does not carry a timeframe from which annualization could be derived.
+        legacy_vol_scale = m["ann_vol"]
         stop_pct = (risk / entry * 100) if entry else 0.0
         noise_ok = stop_pct >= atr_pct * 0.9 if atr_pct else True
 
@@ -39,13 +42,13 @@ class QuantAnalyst:
             f"Money flow: MFI {mfi:.0f}, CMF {cmf:+.2f}, OBV 20-bar {float(m.get('obv_change') or 0):+.2f}",
             f"Vol regime: ADX {adx_val:.0f}, Bollinger %B {pct_b:.2f}"
             + (", squeeze — expansion not confirmed" if m.get("bb_squeeze") else ""),
-            f"Realized vol ~{ann_vol:.0f}% annualized from last {min(m['bars'], 20)} returns",
+            f"Realized RMS vol ~{bar_vol:.2f}% per bar from last {min(m['bars'], 20)} returns; not annualized",
             f"Volume factor {float(scores.get('volume') or 0):.0f}/25, risk factor {float(scores.get('risk') or 0):.0f}/10",
         ]
         if not noise_ok:
             points.append("Quant objection: stop sits inside one ATR; widen or skip")
         if rr < 1.2:
-            points.append("Quant objection: payoff under 1.2R after costs and slippage")
+            points.append("Quant objection: gross payoff under 1.2R before costs and slippage")
         if rel_vol < 0.8:
             points.append("Quant objection: no volume confirmation of the move")
         if m.get("bb_squeeze"):
@@ -56,7 +59,7 @@ class QuantAnalyst:
         bull = int(rr >= 1.5) + int(rel_vol >= 1.2) + int(noise_ok) + int(cmf >= 0.05)
         bear = (
             int(rr < 1.2)
-            + int(ann_vol > 80)
+            + int(legacy_vol_scale > 80)
             + int(not noise_ok)
             + int(bool(m.get("bb_squeeze")))
             + int(cmf <= -0.15)
@@ -69,6 +72,7 @@ class QuantAnalyst:
             stance = "neutral"
         summary = (
             f"{symbol} quant: R:R {rr:.2f}, stop {stop_pct:.2f}% vs ATR {atr_pct:.2f}%, "
-            f"rel vol {rel_vol:.2f}x, MFI {mfi:.0f}, ADX {adx_val:.0f}, vol {ann_vol:.0f}% — {stance}."
+            f"rel vol {rel_vol:.2f}x, MFI {mfi:.0f}, ADX {adx_val:.0f}, "
+            f"bar RMS vol {bar_vol:.2f}% — {stance}."
         )
         return report(self.role, stance, 0.62, summary, points)

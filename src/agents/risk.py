@@ -220,7 +220,10 @@ class RiskAgent:
                         )
                         or 0.0
                     )
-                    return existing.status == "reserved"
+                    return (
+                        existing.status == "reserved"
+                        and existing.trade_date == self._trade_date()
+                    )
                 used = float(
                     await session.scalar(
                         select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(

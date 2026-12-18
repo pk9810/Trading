@@ -202,6 +202,57 @@ async def analyst_desk(limit: int = 36):
         ]
 
 
+@app.get("/api/decision-feed")
+async def decision_feed(limit: int = 40, symbol: str | None = None):
+    """Latest durable downstream decisions with explicit acceptance/rejection evidence."""
+    limit = max(1, min(limit, 200))
+    query = select(AgentMemo).where(
+        AgentMemo.stage.in_(("backtest", "risk", "committee", "execute"))
+    )
+    if symbol and symbol.strip():
+        query = query.where(AgentMemo.symbol == symbol.strip().upper())
+    query = query.order_by(desc(AgentMemo.created_at), desc(AgentMemo.id)).limit(limit)
+    async with async_session() as session:
+        rows = (await session.execute(query)).scalars().all()
+
+    detail_fields = (
+        "passed",
+        "sample_size",
+        "approved",
+        "violations",
+        "position_size",
+        "risk_amount",
+        "risk_pct",
+        "exposure_pct",
+        "decision",
+        "thesis",
+        "bull_case",
+        "bear_case",
+        "risk_summary",
+        "capital_allocation_pct",
+        "dissent",
+        "mode",
+        "status",
+        "strategy_version",
+    )
+    return [
+        {
+            "trace_id": row.trace_id,
+            "stage": row.stage,
+            "symbol": row.symbol,
+            "market": row.market,
+            "created_at": row.created_at.isoformat() if row.created_at else "",
+            "memo": row.memo,
+            "details": {
+                key: (row.payload or {})[key]
+                for key in detail_fields
+                if key in (row.payload or {})
+            },
+        }
+        for row in rows
+    ]
+
+
 @app.get("/api/pnl")
 async def pnl_summary():
     from src.markets.alpaca.adapter import AlpacaAdapter
@@ -756,7 +807,7 @@ async function refresh() {
     <div>Expectancy: <strong>${hasTradeEvidence ? `${Number(learning.expectancy).toFixed(3)}R` : 'Insufficient evidence'}</strong></div>
     <div>History mode: <strong>Evidence only — Kimi decides; fixed risk gates enforce</strong></div>
     <div>Recent history: <strong>${hasRecentEvidence ? `${recentTrades} trades · ${Number(learning.recent_win_rate).toFixed(2)}% win rate` : 'Insufficient evidence'}</strong></div>
-    ${learning.train && Number(learning.train.trades) > 0 && finiteNumber(learning.train.win_rate) && finiteNumber(learning.train.expectancy) ? `<div style="margin-top:8px;font-size:12px;">Alpaca study: ${learning.train.trades} trades, WR ${Number(learning.train.win_rate).toFixed(2)}%, EV ${Number(learning.train.expectancy).toFixed(3)}R · historical threshold ${learning.train.min_score ?? '-'} (not applied; not proof of profitability)</div>` : ''}
+    ${learning.train && Number(learning.train.trades) > 0 && finiteNumber(learning.train.win_rate) && finiteNumber(learning.train.expectancy) ? `<div style="margin-top:8px;font-size:12px;">Legacy in-sample gross study: ${learning.train.trades} trades, WR ${Number(learning.train.win_rate).toFixed(2)}%, gross EV ${Number(learning.train.expectancy).toFixed(3)}R · fitted threshold ${learning.train.min_score ?? '-'} (not applied; no holdout, costs, or proof of profitability)</div>` : ''}
     ${Object.entries(learning.chart_book || {}).map(([tag, row]) => {
       const n = row.n || 0;
       if (!n) return '';
