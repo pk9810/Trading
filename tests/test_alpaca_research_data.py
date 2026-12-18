@@ -64,10 +64,11 @@ def _handler(request):
     elif path == "/v1/corporate-actions":
         payload = {"corporate_actions": {"cash_dividends": []}, "next_page_token": None}
     elif path == "/v2/stocks/SPY/quotes":
-        day = date.fromisoformat(params["start"][:10])
-        # Convert the UTC request date back to its New York session date.
-        day = datetime.fromisoformat(params["start"]).astimezone(ET).date()
-        payload = {"quotes": [_quote(day, params["sort"])], "next_page_token": None}
+        # Convert the request timestamp back to its New York session date.
+        start = datetime.fromisoformat(params["start"]).astimezone(ET)
+        day = start.date()
+        quotes = [] if day == DAYS[2] and params["sort"] == "desc" else [_quote(day, params["sort"])]
+        payload = {"quotes": quotes, "next_page_token": None}
     else:
         raise AssertionError(f"unexpected request: {request.url}")
     return httpx.Response(200, json=payload, headers={"x-ratelimit-limit": "200"})
@@ -96,15 +97,18 @@ async def test_alpaca_history_is_authentic_normalized_and_resumable(tmp_path):
     data = load_market_data(manifest_path)
     assert len(data.sessions) == 3
     assert len(data.bars) == 6
-    # Three closing quotes plus one positive-signal late-entry quote.
-    assert len(data.quotes) == 4
+    # Two closing quotes plus one positive-signal late-entry quote. The other
+    # non-entry session retains an explicit missing-close data gap.
+    assert len(data.quotes) == 3
     assert sum(quote.timestamp.astimezone(ET).time().hour == 15 for quote in data.quotes) == 1
-    assert len(requests) == 8
+    assert len(requests) == 9
     manifest = json.loads(manifest_path.read_text())
     assert manifest["synthetic"] is False
     assert manifest["source"]["bar_and_quote_feed"] == "SIP"
     assert manifest["source"]["bar_adjustment"] == "raw"
-    assert manifest["raw_archive"]["request_count"] == 8
+    assert manifest["raw_archive"]["request_count"] == 9
+    assert manifest["selection"]["close_fallback_sessions"] == []
+    assert manifest["selection"]["missing_close_sessions"] == [DAYS[2].isoformat()]
     assert "365 days" in manifest["visibility_conventions"]["calendar_known_at"]
     for path in output.rglob("*.json"):
         content = path.read_text()
