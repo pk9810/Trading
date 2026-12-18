@@ -285,6 +285,18 @@ class TestRiskOverviewStatus:
             return risk_agent.daily_risk_used
 
         monkeypatch.setattr(risk_agent, "_load_daily_risk_used", persisted_daily_risk)
+
+        class ExhaustedRiskRegistry:
+            def all(self):
+                return [self]
+
+            async def get_equity(self):
+                return 100_000
+
+            async def get_positions(self):
+                return []
+
+        risk_agent.registry = ExhaustedRiskRegistry()
         overview = await risk_agent.get_risk_overview()
         assert overview["status"] == "HALTED"
 
