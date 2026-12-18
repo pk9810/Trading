@@ -41,6 +41,8 @@ DATA_BASE = "https://data.alpaca.markets"
 TRADING_BASE = "https://paper-api.alpaca.markets"
 DEFAULT_START = date(2016, 12, 18)
 DEFAULT_END = date(2026, 12, 18)  # exclusive: the current session is never sampled
+CLOSE_PRIMARY_WINDOW = timedelta(seconds=10)
+CLOSE_FALLBACK_WINDOW = timedelta(minutes=5)
 _SAFE_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 
@@ -298,6 +300,16 @@ def _valid_quotes(payload: dict[str, Any], session: TradingSession) -> list[Quot
     return [quote for item in raw if (quote := _usable_quote(item, session)) is not None]
 
 
+def _close_quotes(
+    payload: dict[str, Any], session: TradingSession, window: timedelta
+) -> list[Quote]:
+    return [
+        quote
+        for quote in _valid_quotes(payload, session)
+        if session.close_at - window <= quote.timestamp <= session.close_at
+    ]
+
+
 def _positive_entry_session(
     session: TradingSession,
     sessions: list[TradingSession],
@@ -319,8 +331,9 @@ def _quote_request(session: TradingSession, kind: str) -> tuple[str, str, dict[s
         start = datetime.combine(session.session_date, wall_time(15, 30, 1), tzinfo=ET)
         end = datetime.combine(session.session_date, wall_time(15, 31), tzinfo=ET)
         sort = "asc"
-    elif kind == "close":
-        start = session.close_at - timedelta(seconds=10)
+    elif kind in {"close", "close_fallback"}:
+        window = CLOSE_PRIMARY_WINDOW if kind == "close" else CLOSE_FALLBACK_WINDOW
+        start = session.close_at - window
         end = session.close_at
         sort = "desc"
     else:
@@ -474,19 +487,33 @@ def _finalize(
         )
 
     quotes: list[Quote] = []
+    close_fallback_sessions = []
+    missing_close_sessions = []
     for (day, kind), payload in sorted(quote_payloads.items()):
+        if kind == "close_fallback":
+            continue
         session = sessions[day]
-        valid = _valid_quotes(payload, session)
         if kind == "entry":
             not_before = datetime.combine(day, wall_time(15, 30, 1), tzinfo=ET)
             valid = [
                 quote
-                for quote in valid
+                for quote in _valid_quotes(payload, session)
                 if not_before <= quote.timestamp < not_before + timedelta(minutes=1)
             ]
         else:
-            valid = [quote for quote in valid if session.close_at - timedelta(seconds=10) <= quote.timestamp]
+            valid = _close_quotes(payload, session, CLOSE_PRIMARY_WINDOW)
+            if not valid and (day, "close_fallback") in quote_payloads:
+                valid = _close_quotes(
+                    quote_payloads[(day, "close_fallback")], session, CLOSE_FALLBACK_WINDOW
+                )
+                if valid:
+                    close_fallback_sessions.append(day.isoformat())
         if not valid:
+            if kind == "close" and (day, "entry") not in quote_payloads:
+                # A flat strategy does not require this mark. Preserve the gap and
+                # let any replay with an actual position/benchmark mark fail loudly.
+                missing_close_sessions.append(day.isoformat())
+                continue
             raise ValueError(f"no usable {kind} SIP quote for SPY {day}")
         selected = valid[0] if kind == "entry" else max(valid, key=lambda item: item.timestamp)
         quotes.append(selected)
@@ -553,7 +580,10 @@ def _finalize(
         "selection": {
             "universe": "fixed single-asset SPY; no historical index constituents or delisting universe",
             "entry_quotes": "first usable quote in the one-minute window after 15:30:01 ET, only for positive-signal full sessions",
-            "close_quotes": "last usable quote in the final ten seconds of every regular session",
+            "close_quotes": "last usable quote in the final ten seconds; a five-minute lookback is used only when the primary window is empty",
+            "close_fallback_sessions": close_fallback_sessions,
+            "missing_close_sessions": missing_close_sessions,
+            "missing_close_policy": "allowed only without a positive entry signal; required position exits/marks remain invalid_data",
             "early_close_sessions": "no 15:30 entry signal; close quotes retained for accounting and benchmark",
         },
         "visibility_conventions": {
@@ -588,6 +618,8 @@ def _finalize(
                 "bars": len(loaded.bars),
                 "quotes": len(loaded.quotes),
                 "corporate_actions": len(loaded.corporate_actions),
+                "close_fallback_sessions": len(close_fallback_sessions),
+                "missing_close_sessions": len(missing_close_sessions),
                 "raw_requests": len(raw_entries),
             },
             sort_keys=True,
@@ -655,6 +687,28 @@ async def download_dataset(
         return (day, kind), payload
 
     quote_payloads = dict(await asyncio.gather(*(fetch(task) for task in tasks)))
+
+    fallback_tasks = []
+    for session in sessions_list:
+        primary = quote_payloads[(session.session_date, "close")]
+        if not _close_quotes(primary, session, CLOSE_PRIMARY_WINDOW):
+            fallback_tasks.append(
+                (session.session_date, "close_fallback", *_quote_request(session, "close_fallback"))
+            )
+
+    async def fetch_fallback(
+        task: tuple[date, str, str, str, dict[str, Any]]
+    ) -> tuple[tuple[date, str], dict[str, Any]]:
+        day, kind, key, url, params = task
+        async with semaphore:
+            payload = await store.get(key, url, params)
+        return (day, kind), payload
+
+    if fallback_tasks:
+        print(f"close_fallback_requests={len(fallback_tasks)}", flush=True)
+        quote_payloads.update(
+            await asyncio.gather(*(fetch_fallback(task) for task in fallback_tasks))
+        )
     return _finalize(
         output,
         store,

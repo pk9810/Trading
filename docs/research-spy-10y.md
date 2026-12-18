@@ -19,11 +19,17 @@ The ingestion utility downloads:
 - SPY cash-dividend and split records;
 - the first usable SIP quote in the one-minute window after 15:30:01 ET on each
   positive-signal, full-length session;
-- the last usable SIP quote in the final ten seconds of every regular session.
+- the last usable SIP quote in the final ten seconds of every regular session,
+  with a five-minute lookback only when that primary window has no usable quote.
 
 Early-close sessions have no 15:30 entry and are skipped by the frozen entry
-rule. Their close quotes remain available for marks and the benchmark. This is a
-purpose-built execution dataset, not a complete historical quote archive.
+rule. Their close quotes remain available for marks and the benchmark. Every
+five-minute close fallback date is listed in the manifest. If both windows are
+empty on a non-entry session, the date is listed as `missing_close_sessions`
+instead of receiving a fabricated mark. A missing close on a positive-entry
+session still fails finalization. Any position exit or benchmark mark that later
+requires a missing quote remains invalid/insufficient. This is a purpose-built
+execution dataset, not a complete historical quote archive.
 
 Every successful HTTP response is stored in an immutable envelope with its URL,
 non-secret query parameters, retrieval timestamp, response headers, exact response
