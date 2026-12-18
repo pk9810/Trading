@@ -162,16 +162,10 @@ class LearnAgent:
                 elif is_canned_insight(existing.insights) or self._matches_structured_journal(
                     existing, legacy_text
                 ):
-                    previous_insight = existing.insights
                     existing.what_worked = text["what_worked"]
                     existing.what_failed = text["what_failed"]
                     existing.insights = text["insights"]
                     existing.setup_valid = text["setup_valid"]
-                    if previous_insight != text["insights"]:
-                        rules.lessons = [
-                            text["insights"] if lesson == previous_insight else lesson
-                            for lesson in rules.lessons
-                        ]
                     updated += 1
             await self._update_kpis(session)
             rules.absorb_history(list(closed))

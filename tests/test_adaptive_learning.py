@@ -1,7 +1,12 @@
 from types import SimpleNamespace
 
 from src.agents.learn import LearnAgent, performance_health
-from src.learning.adaptive import AdaptiveRules, classify_close, is_canned_insight
+from src.learning.adaptive import (
+    AdaptiveRules,
+    classify_close,
+    is_canned_insight,
+    lesson_from_close,
+)
 from src.models.db import SystemKPI
 
 
@@ -116,7 +121,6 @@ def test_catch_up_journal_uses_recorded_reason_and_only_matches_legacy_fallback(
 
 
 def test_history_replay_prefers_recorded_close_reason():
-    r = AdaptiveRules()
     trade = SimpleNamespace(
         symbol="INTC",
         pnl_pct=0.4202,
@@ -126,11 +130,23 @@ def test_history_replay_prefers_recorded_close_reason():
         direction="LONG",
         close_reason="stall_exit",
     )
+    kimi_insight = "Kimi observed a specific loss of momentum after entry."
 
-    r.absorb_history([trade])
+    for previous_reason in ("target_hit", "replay"):
+        r = AdaptiveRules()
+        r.lessons = [
+            lesson_from_close(
+                "INTC", 0.4202, previous_reason, 57.12, 56.2632, 59.0212, "LONG"
+            ),
+            kimi_insight,
+        ]
 
-    assert any("on stall_exit" in lesson for lesson in r.lessons)
-    assert not any("target_hit" in lesson for lesson in r.lessons)
+        r.absorb_history([trade])
+
+        assert any("on stall_exit" in lesson for lesson in r.lessons)
+        assert not any("target_hit" in lesson for lesson in r.lessons)
+        assert not any("on replay" in lesson for lesson in r.lessons)
+        assert kimi_insight in r.lessons
 
 
 def test_legacy_payload_cannot_restore_adaptive_gates():

@@ -145,32 +145,48 @@ class AdaptiveRules:
         """Rebuild aggregate evidence while preserving existing Kimi journal observations."""
         self.patterns = {}
         rebuilt_lessons: list[str] = []
+        lesson_replacements: dict[str, str] = {}
         for t in trades[-20:]:
             pnl = float(t.pnl_pct or 0)
             entry = float(t.entry_price or 0)
             target = float(t.target_price or 0)
             direction = t.direction or "LONG"
-            reason = str(getattr(t, "close_reason", "") or "").strip()
-            if not reason:
-                if pnl < 0 and direction != "SHORT" and target and entry and target <= entry:
-                    reason = "target_hit"
-                elif pnl < 0 and abs(pnl) < 1.0:
-                    reason = "target_hit"
-                elif pnl < 0:
-                    reason = "stop_hit"
-                else:
-                    reason = "target_hit"
+            recorded_reason = str(getattr(t, "close_reason", "") or "").strip()
+            if pnl < 0 and direction != "SHORT" and target and entry and target <= entry:
+                legacy_reason = "target_hit"
+            elif pnl < 0 and abs(pnl) < 1.0:
+                legacy_reason = "target_hit"
+            elif pnl < 0:
+                legacy_reason = "stop_hit"
+            else:
+                legacy_reason = "target_hit"
+            reason = recorded_reason or legacy_reason
             tags = classify_close(
                 t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction
             )
             for tag in tags:
                 self.patterns[tag] = int(self.patterns.get(tag, 0)) + 1
-            rebuilt_lessons.append(
-                lesson_from_close(t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction)
+            lesson = lesson_from_close(
+                t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction
             )
+            rebuilt_lessons.append(lesson)
+            for previous_reason in {legacy_reason, "replay"}:
+                previous = lesson_from_close(
+                    t.symbol,
+                    pnl,
+                    previous_reason,
+                    entry,
+                    float(t.stop_loss or 0),
+                    target,
+                    direction,
+                )
+                if previous != lesson:
+                    lesson_replacements[previous] = lesson
         self.recent_pnls = [float(t.pnl_pct or 0) for t in trades[-20:]]
         train_lesson = str((self.train_report or {}).get("lesson") or "")
-        existing = [x for x in self.lessons if x and x != train_lesson]
+        existing = [
+            lesson_replacements.get(x, x) for x in self.lessons if x and x != train_lesson
+        ]
         self.lessons = (existing or rebuilt_lessons)[-12:]
         if train_lesson:
             self.lessons = ([train_lesson] + self.lessons)[-12:]
