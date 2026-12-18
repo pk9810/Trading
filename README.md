@@ -31,7 +31,7 @@ SCAN → ANALYZE → ANALYSTS → BACKTEST → RISK → COMMITTEE → EXECUTE �
 - Python 3.12+
 - Docker and Docker Compose
 - Alpaca credentials
-- A Callosum tenant key with access to the configured Kimi catalogue entry
+- A Callosum tenant key with access to the configured Kimi model
 
 ### Configure
 
@@ -69,9 +69,9 @@ uvicorn src.api.app:app --reload
 | `CALLOSUM_API_KEY` | — | Callosum tenant key for analysts, committee, and journals |
 | `CALLOSUM_BASE_URL` | `https://api.callosum.ai/v1` | OpenAI-compatible Callosum API base URL |
 | `KIMI_TIMEOUT_SECONDS` | `75` | Per-call timeout; calls are not automatically retried |
-| `LLM_ANALYST_MODEL` | `kimi-k3.1:nvidia-b300` | Catalogue entry for analyst enrichment |
-| `LLM_COMMITTEE_MODEL` | `kimi-k3.1:nvidia-b300` | Catalogue entry for committee decisions |
-| `LLM_LEARN_MODEL` | `kimi-k3.1:nvidia-b300` | Catalogue entry for post-trade journals |
+| `LLM_ANALYST_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for analyst enrichment |
+| `LLM_COMMITTEE_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for committee decisions |
+| `LLM_LEARN_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for post-trade journals |
 | `LLM_MONTHLY_CAP_USD` | `5.0` | Shared monthly accounting cap, limited to $5 |
 | `ALPACA_API_KEY` | — | Alpaca market data and trading key |
 | `ALPACA_SECRET_KEY` | — | Alpaca secret key |
@@ -90,7 +90,7 @@ See `.env.example` for all scan, risk, and scheduler settings.
 
 ## Callosum and Kimi
 
-The client sends non-streaming requests to `POST {CALLOSUM_BASE_URL}/chat/completions` with the tenant key in `Authorization: Bearer <key>`. Keys are never placed in query strings. The `model` value must match an entry published by Callosum's `GET /v1/models` catalogue.
+The trading client sends non-streaming requests to `POST {CALLOSUM_BASE_URL}/chat/completions` with the tenant key in `Authorization: Bearer <key>`. Keys are never placed in query strings. Deployment validation sends one minimal streaming request per distinct configured model because Callosum's `GET /v1/models` catalogue can omit models that the completion endpoint accepts.
 
 The shared client uses JSON response mode, one HTTP attempt, and a configured timeout. Usage is recorded in PostgreSQL and checked against the monthly accounting cap before and after every call. Token prices in `src/llm/kimi.py` are conservative internal budget estimates, not a statement of Callosum's actual gateway charges.
 

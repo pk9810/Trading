@@ -301,7 +301,7 @@ Model access is configured with:
 - `KIMI_TIMEOUT_SECONDS`
 - `LLM_MONTHLY_CAP_USD`, shared by all model calls and limited to the hard maximum
 
-Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`. Trading calls use only `POST {CALLOSUM_BASE_URL}/chat/completions`; the streaming, Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
+Callosum catalogue discovery is available at `GET {CALLOSUM_BASE_URL}/models`, but a tenant catalogue can omit models accepted by the completion endpoint. Trading calls use non-streaming `POST {CALLOSUM_BASE_URL}/chat/completions`; deployment validation makes one minimal streaming request per distinct configured model. Responses, Files, and Batch APIs are not used. The key is sent only in the `Authorization: Bearer` header, never in the URL or query string.
 
 Fixed safeguards are configured independently, including `TOP_SETUP_SCORE_THRESHOLD`, `MIN_STOP_PCT`, `MIN_RISK_REWARD`, `TARGET_MIN_HOLD_SECONDS`, risk budgets, exposure limits, and position-count limits. Changing a Kimi model does not change these safeguards.
 

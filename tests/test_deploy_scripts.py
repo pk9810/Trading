@@ -4,6 +4,15 @@ import subprocess
 from pathlib import Path
 
 
+def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():
+    script = (
+        Path(__file__).resolve().parents[1] / "deploy" / "backup-postgres.sh"
+    ).read_text()
+
+    assert "AWS_PAGER=" in script
+    assert "--no-cli-pager" not in script
+
+
 def test_tailscale_rsync_ssh_translates_openssh_login(tmp_path):
     """rsync's -l syntax must reach tailscale ssh as user@host."""
     capture = tmp_path / "arguments.json"

@@ -230,7 +230,7 @@ After pushing the deployment files to `main`, set `DEPLOY_ENABLED=true`. Run **V
 2. Waits for GitHub `paper` environment approval before starting the deployment job.
 3. Joins the tailnet as an ephemeral `tag:ci` node.
 4. Copies the revision with rsync over Tailscale SSH and writes application/B2 secrets through standard input. The application file is VM-only; the B2 file is root-only.
-5. Builds the image, verifies `/health` reports paper mode, and performs read-only `GET /models` and Alpaca paper `GET /v2/account` smoke checks. It does not request a model completion or place an order.
+5. Builds the image, verifies `/health` reports paper mode, and makes one minimal streaming Callosum completion per distinct configured model plus a read-only Alpaca paper `GET /v2/account` check. Actual completion access is tested because a tenant's `/models` catalogue can omit enabled models. The small completions can incur provider usage charges; no order is placed.
 6. Starts exactly one worker, enables restart/backup units, and tests a real PostgreSQL upload and remote object readback.
 
 Subsequent pushes to `main` deploy only when `DEPLOY_ENABLED=true` and environment approval passes. Set it to `false` to freeze application deployments without stopping the existing worker.

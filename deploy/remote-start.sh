@@ -40,7 +40,8 @@ fi
 python3 -c 'import json, sys; data=json.load(open(sys.argv[1])); assert data.get("mode") == "paper", data' "$health_file"
 rm -f "$health_file"
 
-# GET /v1/models and GET /v2/account only. No model completion or order is made.
+# Make one minimal streaming completion per distinct configured model, then
+# read GET /v2/account. No order is placed; provider usage charges may apply.
 "${COMPOSE[@]}" run --rm --no-deps worker python scripts/smoke-deployment.py
 if [[ $start_worker == true ]]; then
   "${COMPOSE[@]}" up -d --no-build --force-recreate --scale worker=1 worker
