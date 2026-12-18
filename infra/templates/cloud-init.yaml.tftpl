@@ -49,21 +49,12 @@ write_files:
   - path: /etc/systemd/system/tailscale-serve.service
     owner: root:root
     permissions: "0644"
-    content: |
-      [Unit]
-      Description=Expose the AI Trader dashboard only inside the tailnet
-      Requires=tailscaled.service
-      After=tailscaled.service network-online.target
-      Wants=network-online.target
+    content: ${jsonencode(tailscale_serve_unit)}
 
-      [Service]
-      Type=oneshot
-      RemainAfterExit=yes
-      ExecStart=/usr/bin/tailscale serve --bg --https=443 http://127.0.0.1:8000
-      ExecStop=/usr/bin/tailscale serve reset
-
-      [Install]
-      WantedBy=multi-user.target
+  - path: /usr/local/sbin/ai-trader-tailscale-serve
+    owner: root:root
+    permissions: "0755"
+    content: ${jsonencode(tailscale_serve_script)}
 
   - path: /usr/local/sbin/ai-trader-cloud-bootstrap
     owner: root:root

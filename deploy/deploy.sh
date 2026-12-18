@@ -138,9 +138,13 @@ EOF
   sudo -n install -m 0644 /opt/ai-trader/app/deploy/ai-trader.service /etc/systemd/system/ai-trader.service &&
   sudo -n install -m 0644 /opt/ai-trader/app/deploy/ai-trader-backup.service /etc/systemd/system/ai-trader-backup.service &&
   sudo -n install -m 0644 /opt/ai-trader/app/deploy/ai-trader-backup.timer /etc/systemd/system/ai-trader-backup.timer &&
+  sudo -n install -m 0644 /opt/ai-trader/app/deploy/tailscale-serve.service /etc/systemd/system/tailscale-serve.service &&
   sudo -n install -m 0755 /opt/ai-trader/app/deploy/backup-postgres.sh /usr/local/sbin/ai-trader-backup &&
   sudo -n install -m 0755 /opt/ai-trader/app/deploy/restore-postgres.sh /usr/local/sbin/ai-trader-restore &&
-  sudo -n systemctl daemon-reload
+  sudo -n install -m 0755 /opt/ai-trader/app/deploy/tailscale-serve.sh /usr/local/sbin/ai-trader-tailscale-serve &&
+  sudo -n systemctl daemon-reload &&
+  sudo -n systemctl enable tailscale-serve.service &&
+  sudo -n systemctl restart tailscale-serve.service
 '
 "${SSH[@]}" "AI_TRADER_START_WORKER=$DEPLOY_START_WORKER bash /opt/ai-trader/app/deploy/remote-start.sh"
 

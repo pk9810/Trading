@@ -180,7 +180,7 @@ terraform output
 
 The one-time Tailscale bootstrap key is sensitive while valid, single-use, and expires after one hour. It is deleted from the VM filesystem after enrollment, although expired user data can remain in DigitalOcean metadata. Like any Terraform state, local state can contain sensitive values and is Git-ignored; do not upload or commit it. The key can remain as expired metadata in state until the resource is replaced.
 
-Cloud-init creates the unprivileged `ubuntu` administrator, installs Docker, Tailscale, the pinned AWS CLI, swap, firewall rules, unattended security updates, and the Serve unit. It does not install application/B2 credentials or start a trading worker.
+Cloud-init creates the unprivileged `ubuntu` administrator, installs Docker, Tailscale, the pinned AWS CLI, swap, firewall rules, unattended security updates, and the Serve unit. The Serve launcher retries for up to 120 seconds because `tailscaled.service` can report active while the node is still in `NoState`. Normal application deployments install the same checked-in launcher and unit, so an existing droplet receives boot-recovery fixes without cloud-init replacement. Cloud-init does not install application/B2 credentials or start a trading worker.
 
 ## 5. Verify private administration and remove public SSH
 
@@ -341,7 +341,7 @@ If memory remains under pressure or swap is continually active, take a verified 
 
 ## 8. Restart recovery
 
-Docker and systemd restart the stack after a droplet reboot. PostgreSQL and Redis use named volumes on the droplet disk; Redis uses AOF with `appendfsync everysec`. Swap and Serve are enabled as boot configuration/units.
+Docker and systemd restart the stack after a droplet reboot. PostgreSQL and Redis use named volumes on the droplet disk; Redis uses AOF with `appendfsync everysec`. Swap and Serve are enabled as boot configuration/units. The Serve unit retries its tailnet-only proxy configuration until Tailscale leaves `NoState`; confirm both `systemctl is-active tailscale-serve.service` and `tailscale serve status` after every reboot.
 
 Test during a paper-only maintenance window:
 

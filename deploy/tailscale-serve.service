@@ -1,0 +1,15 @@
+[Unit]
+Description=Expose the AI Trader dashboard only inside the tailnet
+Requires=tailscaled.service
+After=tailscaled.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=150
+ExecStart=/usr/local/sbin/ai-trader-tailscale-serve
+ExecStop=/usr/bin/tailscale serve reset
+
+[Install]
+WantedBy=multi-user.target

@@ -30,13 +30,15 @@ resource "digitalocean_droplet" "this" {
   public_networking = true # Needed for outbound APIs; cloud firewall denies unsolicited ingress.
 
   user_data = templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
-    enable_public_ssh  = var.enable_public_ssh
-    ssh_admin_cidr     = var.ssh_admin_cidr
-    ssh_public_key     = var.ssh_public_key
-    swap_size_gbs      = var.swap_size_gbs
-    tailscale_auth_key = tailscale_tailnet_key.bootstrap.key
-    tailscale_hostname = var.tailscale_hostname
-    aws_cli_version    = var.aws_cli_version
+    enable_public_ssh      = var.enable_public_ssh
+    ssh_admin_cidr         = var.ssh_admin_cidr
+    ssh_public_key         = var.ssh_public_key
+    swap_size_gbs          = var.swap_size_gbs
+    tailscale_auth_key     = tailscale_tailnet_key.bootstrap.key
+    tailscale_hostname     = var.tailscale_hostname
+    aws_cli_version        = var.aws_cli_version
+    tailscale_serve_unit   = file("${path.module}/../deploy/tailscale-serve.service")
+    tailscale_serve_script = file("${path.module}/../deploy/tailscale-serve.sh")
   })
 
   # Image and cloud-init changes must not unexpectedly replace a running VM.

@@ -57,3 +57,51 @@ def test_tailscale_rsync_ssh_translates_openssh_login(tmp_path):
         ".",
         "/opt/ai-trader/app/",
     ]
+
+
+def test_tailscale_serve_retries_until_the_node_is_ready(tmp_path):
+    calls = tmp_path / "serve-calls"
+    state = tmp_path / "attempt"
+    fake_tailscale = tmp_path / "tailscale"
+    fake_tailscale.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$TAILSCALE_CALLS\"\n"
+        "count=0\n"
+        "test ! -f \"$TAILSCALE_ATTEMPT\" || count=$(cat \"$TAILSCALE_ATTEMPT\")\n"
+        "count=$((count + 1))\n"
+        "printf '%s\\n' \"$count\" > \"$TAILSCALE_ATTEMPT\"\n"
+        "if [ \"$1 $2\" = 'serve --bg' ] && [ \"$count\" -lt 3 ]; then\n"
+        "  echo 'unexpected state: NoState' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+    )
+    fake_tailscale.chmod(0o755)
+    fake_sleep = tmp_path / "sleep"
+    fake_sleep.write_text("#!/bin/sh\nexit 0\n")
+    fake_sleep.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = f"{tmp_path}{os.pathsep}{env['PATH']}"
+    env["TAILSCALE_CALLS"] = str(calls)
+    env["TAILSCALE_ATTEMPT"] = str(state)
+    launcher = Path(__file__).resolve().parents[1] / "deploy" / "tailscale-serve.sh"
+
+    subprocess.run([str(launcher)], check=True, env=env)
+
+    configure = "serve --bg --https=443 http://127.0.0.1:8000"
+    assert calls.read_text().splitlines() == [configure, configure, configure, "serve status"]
+
+
+def test_serve_recovery_launcher_is_shared_by_bootstrap_and_deploy():
+    root = Path(__file__).resolve().parents[1]
+    unit = (root / "deploy" / "tailscale-serve.service").read_text()
+    deploy = (root / "deploy" / "deploy.sh").read_text()
+    compute = (root / "infra" / "compute.tf").read_text()
+    cloud_init = (root / "infra" / "templates" / "cloud-init.yaml.tftpl").read_text()
+
+    assert "ExecStart=/usr/local/sbin/ai-trader-tailscale-serve" in unit
+    assert "tailscale-serve.sh /usr/local/sbin/ai-trader-tailscale-serve" in deploy
+    assert 'tailscale_serve_unit   = file("${path.module}/../deploy/tailscale-serve.service")' in compute
+    assert 'tailscale_serve_script = file("${path.module}/../deploy/tailscale-serve.sh")' in compute
+    assert "content: ${jsonencode(tailscale_serve_unit)}" in cloud_init
+    assert "content: ${jsonencode(tailscale_serve_script)}" in cloud_init
