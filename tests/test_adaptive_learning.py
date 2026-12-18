@@ -91,6 +91,48 @@ def test_structured_fallback_journal_is_factual():
     assert "next entry needs" not in out["insights"].lower()
 
 
+def test_catch_up_journal_uses_recorded_reason_and_only_matches_legacy_fallback():
+    agent = LearnAgent(None)
+    trade = SimpleNamespace(
+        symbol="INTC",
+        pnl_pct=0.4202,
+        r_multiple=0.2801,
+        entry_price=57.12,
+        stop_loss=56.2632,
+        target_price=59.0212,
+        direction="LONG",
+        close_reason="stall_exit",
+    )
+
+    text, legacy_text = agent._catch_up_journal(trade)
+
+    assert "stall_exit" in text["what_worked"]
+    assert "stall_exit" in text["insights"]
+    assert "target_hit" in legacy_text["insights"]
+    existing = SimpleNamespace(**legacy_text)
+    assert agent._matches_structured_journal(existing, legacy_text)
+    existing.insights = "Kimi observed a specific loss of momentum after entry."
+    assert not agent._matches_structured_journal(existing, legacy_text)
+
+
+def test_history_replay_prefers_recorded_close_reason():
+    r = AdaptiveRules()
+    trade = SimpleNamespace(
+        symbol="INTC",
+        pnl_pct=0.4202,
+        entry_price=57.12,
+        stop_loss=56.2632,
+        target_price=59.0212,
+        direction="LONG",
+        close_reason="stall_exit",
+    )
+
+    r.absorb_history([trade])
+
+    assert any("on stall_exit" in lesson for lesson in r.lessons)
+    assert not any("target_hit" in lesson for lesson in r.lessons)
+
+
 def test_legacy_payload_cannot_restore_adaptive_gates():
     r = AdaptiveRules()
     r.load_payload(

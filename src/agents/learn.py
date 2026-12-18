@@ -96,6 +96,38 @@ class LearnAgent:
             chart=list((rules.chart_book or {}).keys())[:8],
         )
 
+    def _catch_up_journal(self, trade) -> tuple[dict, dict]:
+        """Build current and legacy deterministic journals for safe recovery."""
+        legacy_reason = "target_hit" if (trade.pnl_pct or 0) >= 0 else "stop_hit"
+        if (trade.pnl_pct or 0) < 0 and abs(float(trade.pnl_pct or 0)) < 1.0:
+            legacy_reason = "target_hit"
+        recorded_reason = str(getattr(trade, "close_reason", "") or "").strip()
+        values = (
+            trade.symbol,
+            float(trade.pnl_pct or 0),
+            float(trade.r_multiple or 0),
+        )
+        levels = (
+            float(trade.entry_price or 0),
+            float(trade.stop_loss or 0),
+            float(trade.target_price or 0),
+            trade.direction or "LONG",
+        )
+        text = self._structured_journal(*values, recorded_reason or legacy_reason, *levels)
+        legacy_text = self._structured_journal(*values, legacy_reason, *levels)
+        return text, legacy_text
+
+    @staticmethod
+    def _matches_structured_journal(journal, text: dict) -> bool:
+        """Identify deterministic fallback text without claiming Kimi-written journals."""
+        return (
+            journal.what_worked == text["what_worked"]
+            and journal.what_failed == text["what_failed"]
+            and journal.insights == text["insights"]
+            and journal.setup_valid == text["setup_valid"]
+            and journal.risk_rules_worked is True
+        )
+
     async def catch_up(self) -> int:
         """Rewrite canned journals from closed trades and rebuild pattern lessons."""
         updated = 0
@@ -112,19 +144,7 @@ class LearnAgent:
             ).scalars().all()
             by_trace = {j.trace_id: j for j in journals}
             for t in closed:
-                reason = "target_hit" if (t.pnl_pct or 0) >= 0 else "stop_hit"
-                if (t.pnl_pct or 0) < 0 and abs(float(t.pnl_pct or 0)) < 1.0:
-                    reason = "target_hit"
-                text = self._structured_journal(
-                    t.symbol,
-                    float(t.pnl_pct or 0),
-                    float(t.r_multiple or 0),
-                    reason,
-                    float(t.entry_price or 0),
-                    float(t.stop_loss or 0),
-                    float(t.target_price or 0),
-                    t.direction or "LONG",
-                )
+                text, legacy_text = self._catch_up_journal(t)
                 existing = by_trace.get(t.trace_id)
                 if existing is None:
                     session.add(
@@ -139,11 +159,19 @@ class LearnAgent:
                         )
                     )
                     updated += 1
-                elif is_canned_insight(existing.insights):
+                elif is_canned_insight(existing.insights) or self._matches_structured_journal(
+                    existing, legacy_text
+                ):
+                    previous_insight = existing.insights
                     existing.what_worked = text["what_worked"]
                     existing.what_failed = text["what_failed"]
                     existing.insights = text["insights"]
                     existing.setup_valid = text["setup_valid"]
+                    if previous_insight != text["insights"]:
+                        rules.lessons = [
+                            text["insights"] if lesson == previous_insight else lesson
+                            for lesson in rules.lessons
+                        ]
                     updated += 1
             await self._update_kpis(session)
             rules.absorb_history(list(closed))

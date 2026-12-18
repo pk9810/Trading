@@ -150,14 +150,16 @@ class AdaptiveRules:
             entry = float(t.entry_price or 0)
             target = float(t.target_price or 0)
             direction = t.direction or "LONG"
-            if pnl < 0 and direction != "SHORT" and target and entry and target <= entry:
-                reason = "target_hit"
-            elif pnl < 0 and abs(pnl) < 1.0:
-                reason = "target_hit"
-            elif pnl < 0:
-                reason = "stop_hit"
-            else:
-                reason = "target_hit"
+            reason = str(getattr(t, "close_reason", "") or "").strip()
+            if not reason:
+                if pnl < 0 and direction != "SHORT" and target and entry and target <= entry:
+                    reason = "target_hit"
+                elif pnl < 0 and abs(pnl) < 1.0:
+                    reason = "target_hit"
+                elif pnl < 0:
+                    reason = "stop_hit"
+                else:
+                    reason = "target_hit"
             tags = classify_close(
                 t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction
             )
@@ -299,7 +301,8 @@ async def restore_rules(*, persist_replay: bool = True) -> None:
     if not closed:
         return
     for t in closed[-20:]:
-        rules.record_outcome(t.symbol, float(t.pnl_pct or 0), "replay")
+        reason = str(getattr(t, "close_reason", "") or "").strip() or "replay"
+        rules.record_outcome(t.symbol, float(t.pnl_pct or 0), reason)
     if persist_replay:
         await persist_rules()
     logger.info("trade_evidence_replayed", trades=min(20, len(closed)))
