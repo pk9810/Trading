@@ -99,7 +99,9 @@ write_files:
 
       usermod -aG docker ubuntu
       systemctl enable --now docker tailscaled unattended-upgrades
-      systemctl reload ssh
+      # Ubuntu can socket-activate SSH, so ssh.service may not be running yet.
+      # A later socket connection reads the hardened configuration regardless.
+      systemctl try-reload-or-restart ssh
 
       install -d -m 0755 -o ubuntu -g ubuntu /opt/ai-trader/app
       install -d -m 0700 -o root -g root /opt/ai-trader/backups
@@ -111,9 +113,12 @@ write_files:
       # preserves a private recovery path if the administrator's public IP changes.
       # This single-use key expires one hour after Terraform creates it. Remove
       # it immediately after enrollment; the node itself remains non-ephemeral.
-      TS_KEY="$(cat /etc/tailscale/bootstrap.key)"
-      tailscale up --auth-key="$${TS_KEY}" --hostname="${tailscale_hostname}" --accept-dns=true --ssh=true
-      unset TS_KEY
+      # If recovery already enrolled the node, rerunning bootstrap is a no-op.
+      if ! tailscale status --json | python3 -c 'import json,sys; raise SystemExit(json.load(sys.stdin).get("BackendState") != "Running")'; then
+        TS_KEY="$(cat /etc/tailscale/bootstrap.key)"
+        tailscale up --auth-key="$${TS_KEY}" --hostname="${tailscale_hostname}" --accept-dns=true --ssh=true
+        unset TS_KEY
+      fi
       rm -f /etc/tailscale/bootstrap.key
 
       systemctl daemon-reload
