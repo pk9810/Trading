@@ -47,6 +47,7 @@ class EventType(str, Enum):
 class SymbolMeta(BaseModel):
     symbol: str
     market: MarketType
+    name: str | None = None
     asset_class: str = "equity"
     currency: str = "USD"
     sector: str | None = None

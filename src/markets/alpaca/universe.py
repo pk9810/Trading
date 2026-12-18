@@ -177,6 +177,7 @@ class UniverseManager:
             by_symbol[symbol] = SymbolMeta(
                 symbol=symbol,
                 market=MarketType.US_EQUITY,
+                name=(asset.get("name") or "").strip() or None,
                 sector=_PRIORITY_SECTORS.get(symbol) or _guess_sector(asset.get("name", "")),
                 overnight_tradable=overnight_tradable,
                 overnight_halted=overnight_halted,

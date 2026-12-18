@@ -103,9 +103,131 @@ def test_dashboard_has_responsive_mobile_layout_and_scrollable_tables():
     assert ".pnl-grid, .case-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }" in html
     assert ".funnel { flex-direction: column; align-items: stretch; gap: 8px; }" in html
     assert ".header { padding: 12px; margin-bottom: 12px; flex-direction: column;" in html
-    assert html.count('class="table-wrap"') == 2
+    assert html.count('class="table-wrap"') == 3
     assert "overflow-x: auto" in html
     assert "-webkit-overflow-scrolling: touch" in html
+
+
+def test_dashboard_research_analysis_tab_shows_actual_execution_fields():
+    html = api.DASHBOARD_HTML
+
+    assert 'id="overview-tab"' in html
+    assert 'id="research-tab"' in html
+    assert '>Research Analysis</button>' in html
+    assert 'id="research-view" class="view" role="tabpanel"' in html
+    assert "fetchJSON('/api/research-analysis').catch(() => null)" in html
+    assert "<th>Company Name</th><th>Type</th><th>Side</th><th>Entry Price</th>" in html
+    assert "<th>Executed Qty</th><th>Remaining</th><th>Status</th>" in html
+    assert "<th>Executed At (UTC)</th>" in html
+    assert "Original fill quantities and UTC execution times" in html
+    assert "const researchValid = research && Array.isArray(research.trades)" in html
+    assert "No executed paper trades yet" in html
+
+
+@pytest.mark.asyncio
+async def test_research_analysis_uses_actual_fills_and_original_quantities(monkeypatch):
+    from src.models.db import TradeRecord
+    from src.models.schemas import MarketType, SymbolMeta
+
+    opened_long = datetime(2026, 12, 18, 14, 30, 15)
+    opened_short = datetime(2026, 12, 17, 19, 45, 2)
+    rows = [
+        TradeRecord(
+            trace_id="long-fill",
+            symbol="AAPL",
+            market="us_equity",
+            direction="LONG",
+            entry_price=201.235,
+            stop_loss=195.0,
+            target_price=210.0,
+            quantity=5,
+            initial_quantity=12,
+            status="open",
+            opened_at=opened_long,
+        ),
+        TradeRecord(
+            trace_id="short-fill",
+            symbol="NVDA",
+            market="us_equity",
+            direction="SHORT",
+            entry_price=177.5,
+            stop_loss=182.0,
+            target_price=168.0,
+            quantity=2.5,
+            initial_quantity=None,
+            status="closed",
+            opened_at=opened_short,
+        ),
+        TradeRecord(
+            trace_id="unknown-name-fill",
+            symbol="NEW",
+            market="us_equity",
+            direction="LONG",
+            entry_price=25.0,
+            stop_loss=24.0,
+            target_price=27.0,
+            quantity=3,
+            initial_quantity=3,
+            status="closed",
+            opened_at=datetime(2026, 12, 16, 16, 0),
+        ),
+    ]
+
+    class Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return rows
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _query):
+            return Result()
+
+    class Adapter:
+        async def get_universe(self):
+            return [
+                SymbolMeta(
+                    symbol="AAPL",
+                    market=MarketType.US_EQUITY,
+                    name="Apple Inc.",
+                ),
+                SymbolMeta(
+                    symbol="NVDA",
+                    market=MarketType.US_EQUITY,
+                    name="NVIDIA Corp.",
+                ),
+            ]
+
+    monkeypatch.setattr(api, "async_session", Session)
+    monkeypatch.setattr(api.registry, "get", lambda _market: Adapter())
+
+    result = await api.research_analysis(limit=100)
+
+    assert result["as_of"].endswith("+00:00")
+    assert result["trades"][0] == {
+        "trace_id": "long-fill",
+        "symbol": "AAPL",
+        "equity_name": "Apple Inc.",
+        "market": "us_equity",
+        "direction": "LONG",
+        "entry_price": 201.235,
+        "quantity": 12,
+        "remaining_quantity": 5,
+        "status": "open",
+        "executed_at": "2026-12-18T14:30:15+00:00",
+    }
+    assert result["trades"][1]["direction"] == "SHORT"
+    assert result["trades"][1]["entry_price"] == 177.5
+    assert result["trades"][1]["quantity"] == 2.5
+    assert result["trades"][1]["executed_at"] == "2026-12-17T19:45:02+00:00"
+    assert result["trades"][2]["equity_name"] is None
 
 
 @pytest.mark.asyncio

@@ -349,6 +349,57 @@ async def active_trades():
         return trades
 
 
+@app.get("/api/research-analysis")
+async def research_analysis(limit: int = 100):
+    """Actual paper fills for research; never substitute proposals or planned orders."""
+    limit = max(1, min(limit, 200))
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(TradeRecord)
+                .order_by(desc(TradeRecord.opened_at), desc(TradeRecord.id))
+                .limit(limit)
+            )
+        ).scalars().all()
+
+    metadata = {}
+    if rows:
+        from src.models.schemas import MarketType
+
+        try:
+            adapter = registry.get(MarketType.US_EQUITY)
+            metadata = {item.symbol: item for item in await adapter.get_universe()}
+        except Exception as exc:  # noqa: BLE001
+            # Names are supplementary. A broker metadata outage must not hide fills.
+            logger.warning("research_analysis_names_unavailable", error=str(exc)[:500])
+
+    trades = []
+    for row in rows:
+        executed_at = row.opened_at
+        if executed_at and executed_at.tzinfo is None:
+            executed_at = executed_at.replace(tzinfo=UTC)
+        elif executed_at:
+            executed_at = executed_at.astimezone(UTC)
+        symbol_metadata = metadata.get(row.symbol)
+        trades.append(
+            {
+                "trace_id": row.trace_id,
+                "symbol": row.symbol,
+                "equity_name": symbol_metadata.name if symbol_metadata else None,
+                "market": row.market,
+                "direction": row.direction,
+                "entry_price": row.entry_price,
+                "quantity": (
+                    row.initial_quantity if row.initial_quantity is not None else row.quantity
+                ),
+                "remaining_quantity": row.quantity,
+                "status": row.status,
+                "executed_at": executed_at.isoformat() if executed_at else "",
+            }
+        )
+    return {"as_of": datetime.now(UTC).isoformat(), "trades": trades}
+
+
 @app.get("/api/risk")
 async def risk_overview():
     return await risk_agent.get_risk_overview()
@@ -484,6 +535,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .header { border: 2px solid var(--dark); padding: 16px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
   .header h1 { color: var(--accent); font-size: 28px; letter-spacing: 2px; }
   .header .meta { font-size: 12px; text-align: right; overflow-wrap: anywhere; }
+  .tabs { display: flex; gap: 10px; margin-bottom: 20px; }
+  .tab-button { border: 2px solid var(--dark); background: white; color: var(--dark); padding: 10px 18px; font: bold 13px 'Courier New', monospace; text-transform: uppercase; cursor: pointer; }
+  .tab-button:hover, .tab-button:focus-visible { border-color: var(--accent); outline: 2px solid transparent; }
+  .tab-button.active { background: var(--accent); border-color: var(--accent); color: white; }
+  .view[hidden] { display: none !important; }
+  .research-meta { color: var(--muted); font-size: 12px; line-height: 1.6; margin-bottom: 12px; }
+  #research-table { min-width: 1040px; }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
   .panel { border: 2px solid var(--dark); padding: 16px; background: white; min-width: 0; overflow-wrap: break-word; }
   .panel h2 { color: var(--accent); font-size: 14px; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
@@ -532,6 +590,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .header { padding: 12px; margin-bottom: 12px; flex-direction: column; align-items: stretch; gap: 10px; }
     .header h1 { font-size: 23px; letter-spacing: 1px; }
     .header .meta { font-size: 11px; text-align: left; }
+    .tabs { margin-bottom: 12px; }
+    .tab-button { flex: 1; padding: 10px 8px; font-size: 11px; }
     .panel { padding: 12px; }
     .panel h2 { font-size: 13px; letter-spacing: 0.5px; line-height: 1.4; }
     .pipeline { gap: 6px; margin-top: 12px; }
@@ -570,6 +630,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 </div>
 
+<nav class="tabs" role="tablist" aria-label="Dashboard views">
+  <button type="button" id="overview-tab" class="tab-button active" role="tab" aria-selected="true" aria-controls="overview-view">Overview</button>
+  <button type="button" id="research-tab" class="tab-button" role="tab" aria-selected="false" aria-controls="research-view">Research Analysis</button>
+</nav>
+
+<main id="overview-view" class="view" role="tabpanel" aria-labelledby="overview-tab">
 <div class="panel full-width">
   <h2>P&amp;L · Profit &amp; Loss <span style="font-weight:normal;font-size:11px;color:#555;">(Alpaca paper fills)</span></h2>
   <div class="pnl-grid" id="pnl-panel"></div>
@@ -627,6 +693,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div id="llm-panel" style="font-size:14px;line-height:2;"></div>
   </div>
 </div>
+</main>
+
+<main id="research-view" class="view" role="tabpanel" aria-labelledby="research-tab" hidden>
+  <div class="panel full-width">
+    <h2>Research Analysis · Executed Paper Positions</h2>
+    <div id="research-meta" class="research-meta">Actual Alpaca paper fills; loading execution history...</div>
+    <div class="table-wrap" role="region" aria-label="Executed paper position research" tabindex="0">
+      <table id="research-table">
+        <thead><tr><th>Symbol</th><th>Company Name</th><th>Type</th><th>Side</th><th>Entry Price</th><th>Executed Qty</th><th>Remaining</th><th>Status</th><th>Executed At (UTC)</th></tr></thead>
+        <tbody id="research-executions"><tr><td colspan="9">Loading executed positions...</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+</main>
 
 <script>
 const STAGES = [
@@ -654,6 +734,22 @@ function fmtPct(v) {
 
 function finiteNumber(value) {
   return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+}
+
+function fmtPrice(value) {
+  if (!finiteNumber(value)) return 'unavailable';
+  return '$' + Number(value).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 4});
+}
+
+function fmtQuantity(value) {
+  if (!finiteNumber(value)) return 'unavailable';
+  return Number(value).toLocaleString(undefined, {maximumFractionDigits: 4});
+}
+
+function fmtUtc(value) {
+  const date = new Date(value);
+  if (!value || Number.isNaN(date.getTime())) return 'unavailable';
+  return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
 function fmtUsd(v, forceSign) {
@@ -704,13 +800,27 @@ function pnlBlock(title, bucket) {
     </div>`;
 }
 
+function selectView(view) {
+  const showResearch = view === 'research';
+  document.getElementById('overview-view').hidden = showResearch;
+  document.getElementById('research-view').hidden = !showResearch;
+  document.getElementById('overview-tab').classList.toggle('active', !showResearch);
+  document.getElementById('research-tab').classList.toggle('active', showResearch);
+  document.getElementById('overview-tab').setAttribute('aria-selected', String(!showResearch));
+  document.getElementById('research-tab').setAttribute('aria-selected', String(showResearch));
+}
+
+document.getElementById('overview-tab').addEventListener('click', () => selectView('overview'));
+document.getElementById('research-tab').addEventListener('click', () => selectView('research'));
+
 async function refresh() {
   document.getElementById('timestamp').textContent = new Date().toISOString().slice(0,19) + 'Z';
 
   // PnL can be unavailable when the authoritative broker ledger cannot be
   // loaded. Keep the rest of the dashboard live and never render that as zero.
   const pnlRequest = fetchJSON('/api/pnl').catch(() => null);
-  const [funnel, scans, setups, analysts, trades, risk, learning, llm, pipeline, pnl] = await Promise.all([
+  const researchRequest = fetchJSON('/api/research-analysis').catch(() => null);
+  const [funnel, scans, setups, analysts, trades, risk, learning, llm, pipeline, pnl, research] = await Promise.all([
     fetchJSON('/api/funnel'),
     fetchJSON('/api/scan-feed'),
     fetchJSON('/api/top-setups'),
@@ -721,6 +831,7 @@ async function refresh() {
     fetchJSON('/api/llm-usage'),
     fetchJSON('/api/pipeline'),
     pnlRequest,
+    researchRequest,
   ]);
 
   const shadow = pipeline.execution_mode === 'shadow';
@@ -811,6 +922,28 @@ async function refresh() {
       </div>
     </div>
   `).join('') || 'No active trades';
+
+  const researchValid = research && Array.isArray(research.trades) && typeof research.as_of === 'string';
+  const researchRows = researchValid ? research.trades : [];
+  document.getElementById('research-meta').textContent = researchValid
+    ? `${researchRows.length} executed paper trade${researchRows.length === 1 ? '' : 's'} · Original fill quantities and UTC execution times · As of ${fmtUtc(research.as_of)}`
+    : 'Research analysis is temporarily unavailable; no execution data has been substituted.';
+  document.getElementById('research-executions').innerHTML = researchRows.map(t => {
+    const side = String(t.direction || '').toUpperCase();
+    const sideCls = side === 'SHORT' ? 'down' : 'up';
+    return `
+      <tr>
+        <td><strong>${esc(t.symbol)}</strong></td>
+        <td>${esc(t.equity_name || 'Name unavailable')}</td>
+        <td>${esc(String(t.market || '').replaceAll('_', ' ').toUpperCase())}</td>
+        <td><strong class="${sideCls}">${esc(side)}</strong></td>
+        <td>${fmtPrice(t.entry_price)}</td>
+        <td>${fmtQuantity(t.quantity)}</td>
+        <td>${fmtQuantity(t.remaining_quantity)}</td>
+        <td>${esc(String(t.status || '').toUpperCase())}</td>
+        <td>${fmtUtc(t.executed_at)}</td>
+      </tr>`;
+  }).join('') || `<tr><td colspan="9">${researchValid ? 'No executed paper trades yet' : 'Research analysis unavailable'}</td></tr>`;
 
   const riskCls = risk.status === 'SAFE' ? 'risk-safe' : 'risk-warn';
   document.getElementById('risk-panel').innerHTML = `
