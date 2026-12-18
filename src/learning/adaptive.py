@@ -13,6 +13,7 @@ CANNED_INSIGHTS = (
     "continue monitoring patterns",
     "waiting for closed trades",
 )
+OPERATIONAL_CLOSE_REASONS = frozenset({"protection_failed"})
 
 
 def classify_close(
@@ -47,6 +48,12 @@ def lesson_from_close(
     direction: str = "LONG",
 ) -> str:
     """Factual fallback observation used only when Kimi is unavailable or invalid."""
+    if reason in OPERATIONAL_CLOSE_REASONS:
+        return (
+            f"{symbol} recorded {pnl:.2f}% on {reason}; this is execution-protection "
+            "evidence, not a strategy setup win or loss. Review broker stop-leg "
+            "visibility and the fail-closed cleanup."
+        )
     tags = classify_close(symbol, pnl, reason, entry, stop, target, direction)
     if "fake_target" in tags:
         return (
@@ -100,6 +107,20 @@ class AdaptiveRules:
         context: dict | None = None,
         insight: str | None = None,
     ) -> None:
+        if reason in OPERATIONAL_CLOSE_REASONS:
+            candidate = str(insight or "").strip()
+            lesson = candidate if not is_canned_insight(candidate) else lesson_from_close(
+                symbol, pnl, reason, entry, stop, target, direction
+            )
+            self.lessons = (self.lessons + [lesson])[-12:]
+            self.refresh_playbook()
+            logger.info(
+                "operational_trade_evidence_recorded",
+                symbol=symbol,
+                reason=reason,
+                lesson=lesson,
+            )
+            return
         self.recent_pnls = (self.recent_pnls + [float(pnl)])[-20:]
         tags = classify_close(symbol, pnl, reason, entry, stop, target, direction)
         for tag in tags:
@@ -146,6 +167,7 @@ class AdaptiveRules:
         self.patterns = {}
         rebuilt_lessons: list[str] = []
         lesson_replacements: dict[str, str] = {}
+        strategy_trades = []
         for t in trades[-20:]:
             pnl = float(t.pnl_pct or 0)
             entry = float(t.entry_price or 0)
@@ -161,16 +183,18 @@ class AdaptiveRules:
             else:
                 legacy_reason = "target_hit"
             reason = recorded_reason or legacy_reason
-            tags = classify_close(
-                t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction
-            )
-            for tag in tags:
-                self.patterns[tag] = int(self.patterns.get(tag, 0)) + 1
+            if reason not in OPERATIONAL_CLOSE_REASONS:
+                strategy_trades.append(t)
+                tags = classify_close(
+                    t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction
+                )
+                for tag in tags:
+                    self.patterns[tag] = int(self.patterns.get(tag, 0)) + 1
             lesson = lesson_from_close(
                 t.symbol, pnl, reason, entry, float(t.stop_loss or 0), target, direction
             )
             rebuilt_lessons.append(lesson)
-            for previous_reason in {legacy_reason, "replay"}:
+            for previous_reason in {legacy_reason, "replay", "broker_exit"}:
                 previous = lesson_from_close(
                     t.symbol,
                     pnl,
@@ -186,7 +210,7 @@ class AdaptiveRules:
             planless_replay = lesson_from_close(t.symbol, pnl, "replay")
             if planless_replay != lesson:
                 lesson_replacements[planless_replay] = lesson
-        self.recent_pnls = [float(t.pnl_pct or 0) for t in trades[-20:]]
+        self.recent_pnls = [float(t.pnl_pct or 0) for t in strategy_trades[-20:]]
         train_lesson = str((self.train_report or {}).get("lesson") or "")
         existing = [
             lesson_replacements.get(x, x) for x in self.lessons if x and x != train_lesson
@@ -195,7 +219,7 @@ class AdaptiveRules:
         if train_lesson:
             self.lessons = ([train_lesson] + self.lessons)[-12:]
         trailing = 0
-        for t in reversed(trades[-20:]):
+        for t in reversed(strategy_trades[-20:]):
             if float(t.pnl_pct or 0) < 0:
                 trailing += 1
             else:

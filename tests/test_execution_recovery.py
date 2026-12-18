@@ -318,13 +318,54 @@ async def test_failed_stop_reconciliation_persists_reconcile_and_flattens(monkey
     database.intents["trace-1"] = _intent(status="fill_received")
     broker = _Broker(protection=False)
     agent = _agent(broker, database, monkeypatch)
+    sleeps = []
+
+    async def no_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("src.agents.execute.asyncio.sleep", no_sleep)
 
     recorded = await agent._record_fill(database.intents["trace-1"], _filled())
 
     assert recorded is False
+    assert len(broker.stop_reconciliations) == 3
+    assert sleeps == [0.5, 0.5]
     assert broker.closed == ["AAPL"]
     trade = database.trades["trace-1"]
     assert trade.status == "reconcile"
     assert trade.protection == "unresolved"
+    assert trade.close_reason == "protection_failed"
     assert trade.reconciliation_status == "protection_cleanup_filled"
     assert database.intents["trace-1"].status == "protection_failed"
+
+
+@pytest.mark.asyncio
+async def test_delayed_stop_leg_is_confirmed_without_cleanup(monkeypatch):
+    database = _MemoryDatabase()
+    database.intents["trace-1"] = _intent(status="fill_received")
+    broker = _Broker(protection=True)
+    agent = _agent(broker, database, monkeypatch)
+    responses = iter([False, True])
+    sleeps = []
+
+    async def no_sleep(seconds):
+        sleeps.append(seconds)
+
+    async def delayed_stop(symbol, direction, quantity, stop):
+        broker.stop_reconciliations.append((symbol, direction, quantity, stop))
+        return next(responses)
+
+    monkeypatch.setattr("src.agents.execute.asyncio.sleep", no_sleep)
+    monkeypatch.setattr(broker, "reconcile_protective_stop", delayed_stop)
+
+    recorded = await agent._record_fill(database.intents["trace-1"], _filled())
+
+    assert recorded is True
+    assert len(broker.stop_reconciliations) == 2
+    assert sleeps == [0.5]
+    assert broker.closed == []
+    trade = database.trades["trace-1"]
+    assert trade.status == "open"
+    assert trade.protection == "broker_stop"
+    assert trade.close_reason is None
+    assert database.intents["trace-1"].status == "open"

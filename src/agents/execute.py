@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import math
@@ -31,6 +32,8 @@ RECOVERABLE_INTENT_STATUSES = (
     "fill_received",
     "protection_failed",
 )
+PROTECTION_CONFIRMATION_ATTEMPTS = 3
+PROTECTION_CONFIRMATION_INTERVAL_SECONDS = 0.5
 
 
 class ExecuteAgent:
@@ -255,9 +258,17 @@ class ExecuteAgent:
         protection_ok = levels_are_sane(direction, entry_price, stop, target)
         adapter = self.registry.get(event.market)
         if protection_ok and protection == "broker_stop":
-            protection_ok = await adapter.reconcile_protective_stop(
-                event.symbol, TradeDirection(direction), filled_quantity, stop
-            )
+            # Alpaca can activate an attached stop just after the parent fill is
+            # returned. Allow one second for that already-submitted leg to appear;
+            # never retry the entry or leave an unconfirmed position open.
+            for attempt in range(PROTECTION_CONFIRMATION_ATTEMPTS):
+                protection_ok = await adapter.reconcile_protective_stop(
+                    event.symbol, TradeDirection(direction), filled_quantity, stop
+                )
+                if protection_ok:
+                    break
+                if attempt + 1 < PROTECTION_CONFIRMATION_ATTEMPTS:
+                    await asyncio.sleep(PROTECTION_CONFIRMATION_INTERVAL_SECONDS)
 
         async with async_session() as db:
             existing = await db.execute(select(TradeRecord).where(TradeRecord.trace_id == event.trace_id))
@@ -286,6 +297,7 @@ class ExecuteAgent:
                 sector=setup.get("sector"),
                 protection=protection if protection_ok else "unresolved",
                 reconciliation_status=None if protection_ok else "protection_or_levels_failed",
+                close_reason=None if protection_ok else "protection_failed",
                 strategy_version=settings.strategy_version,
                 config_fingerprint=self._config_fingerprint(event),
                 realized_pnl=0.0,

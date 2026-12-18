@@ -6,7 +6,13 @@ from sqlalchemy import select
 
 from src.bus.events import EventBus
 from src.config import settings
-from src.learning.adaptive import is_canned_insight, lesson_from_close, persist_rules, rules
+from src.learning.adaptive import (
+    OPERATIONAL_CLOSE_REASONS,
+    is_canned_insight,
+    lesson_from_close,
+    persist_rules,
+    rules,
+)
 from src.logging_config import logger
 from src.models.db import AgentMemo, RuleProposal, SystemKPI, TradeJournal, TradeRecord, async_session
 from src.models.schemas import EventType, TradeEvent
@@ -38,12 +44,17 @@ class LearnAgent:
         stop = float(event.payload.get("stop") or 0)
         target = float(event.payload.get("target") or 0)
         direction = str(event.payload.get("direction") or "LONG")
-        chart = event.payload.get("context") or await self._load_chart(event.trace_id)
+        operational_close = reason in OPERATIONAL_CLOSE_REASONS
+        chart = (
+            {}
+            if operational_close
+            else event.payload.get("context") or await self._load_chart(event.trace_id)
+        )
 
         structured = self._structured_journal(
             event.symbol, pnl, r_multiple, reason, entry, stop, target, direction, chart
         )
-        if settings.callosum_api_key:
+        if settings.callosum_api_key and not operational_close:
             journal_text = await self._llm_journal(
                 event, pnl, r_multiple, reason, entry, stop, target, direction, chart
             )
@@ -53,18 +64,28 @@ class LearnAgent:
             journal_text = structured
 
         async with async_session() as session:
-            journal = TradeJournal(
+            existing = (
+                await session.execute(
+                    select(TradeJournal)
+                    .where(TradeJournal.trace_id == event.trace_id)
+                    .order_by(TradeJournal.id.asc())
+                )
+            ).scalars().all()
+            journal = existing[0] if existing else TradeJournal(
                 trace_id=event.trace_id,
                 symbol=event.symbol,
-                what_worked=journal_text.get("what_worked") or "",
-                what_failed=journal_text.get("what_failed") or "",
-                setup_valid=journal_text.get("setup_valid", pnl >= 0),
-                risk_rules_worked=journal_text.get("risk_rules_worked", True),
-                insights=journal_text.get("insights") or structured["insights"],
             )
-            session.add(journal)
+            journal.what_worked = journal_text.get("what_worked") or ""
+            journal.what_failed = journal_text.get("what_failed") or ""
+            journal.setup_valid = journal_text.get("setup_valid", pnl >= 0)
+            journal.risk_rules_worked = journal_text.get("risk_rules_worked", True)
+            journal.insights = journal_text.get("insights") or structured["insights"]
+            if not existing:
+                session.add(journal)
+            for duplicate in existing[1:]:
+                await session.delete(duplicate)
             await self._update_kpis(session)
-            if pnl < 0:
+            if pnl < 0 and not operational_close:
                 session.add(
                     RuleProposal(
                         rule_name="kimi_close_observation",
@@ -96,12 +117,19 @@ class LearnAgent:
             chart=list((rules.chart_book or {}).keys())[:8],
         )
 
+    @staticmethod
+    def _recorded_close_reason(trade) -> str:
+        reason = str(getattr(trade, "close_reason", "") or "").strip()
+        if getattr(trade, "protection", None) == "unresolved" and reason in {"", "broker_exit"}:
+            return "protection_failed"
+        return reason
+
     def _catch_up_journal(self, trade) -> tuple[dict, dict]:
         """Build current and legacy deterministic journals for safe recovery."""
         legacy_reason = "target_hit" if (trade.pnl_pct or 0) >= 0 else "stop_hit"
         if (trade.pnl_pct or 0) < 0 and abs(float(trade.pnl_pct or 0)) < 1.0:
             legacy_reason = "target_hit"
-        recorded_reason = str(getattr(trade, "close_reason", "") or "").strip()
+        recorded_reason = self._recorded_close_reason(trade)
         values = (
             trade.symbol,
             float(trade.pnl_pct or 0),
@@ -140,12 +168,19 @@ class LearnAgent:
                 )
             ).scalars().all()
             journals = (
-                await session.execute(select(TradeJournal))
+                await session.execute(select(TradeJournal).order_by(TradeJournal.id.asc()))
             ).scalars().all()
-            by_trace = {j.trace_id: j for j in journals}
+            by_trace: dict[str, list] = {}
+            for journal in journals:
+                by_trace.setdefault(journal.trace_id, []).append(journal)
             for t in closed:
+                recorded_reason = self._recorded_close_reason(t)
+                changed = recorded_reason != str(getattr(t, "close_reason", "") or "").strip()
+                if changed:
+                    t.close_reason = recorded_reason
                 text, legacy_text = self._catch_up_journal(t)
-                existing = by_trace.get(t.trace_id)
+                existing_rows = by_trace.get(t.trace_id, [])
+                existing = existing_rows[0] if existing_rows else None
                 if existing is None:
                     session.add(
                         TradeJournal(
@@ -158,14 +193,26 @@ class LearnAgent:
                             insights=text["insights"],
                         )
                     )
-                    updated += 1
-                elif is_canned_insight(existing.insights) or self._matches_structured_journal(
-                    existing, legacy_text
+                    changed = True
+                elif (
+                    (
+                        t.close_reason in OPERATIONAL_CLOSE_REASONS
+                        and not self._matches_structured_journal(existing, text)
+                    )
+                    or is_canned_insight(existing.insights)
+                    or self._matches_structured_journal(existing, legacy_text)
                 ):
                     existing.what_worked = text["what_worked"]
                     existing.what_failed = text["what_failed"]
                     existing.insights = text["insights"]
                     existing.setup_valid = text["setup_valid"]
+                    if t.close_reason in OPERATIONAL_CLOSE_REASONS:
+                        existing.risk_rules_worked = True
+                    changed = True
+                for duplicate in existing_rows[1:]:
+                    await session.delete(duplicate)
+                    changed = True
+                if changed:
                     updated += 1
             await self._update_kpis(session)
             rules.absorb_history(list(closed))
@@ -181,7 +228,8 @@ class LearnAgent:
 
             chart_rows = []
             missing = []
-            for t in closed:
+            chart_trades = [t for t in closed if t.close_reason not in OPERATIONAL_CLOSE_REASONS]
+            for t in chart_trades:
                 ctx: dict = {}
                 for m in by_trace.get(t.trace_id, []):
                     parsed = parse_chart_context(m.payload or {}, m.memo or "")
@@ -194,7 +242,7 @@ class LearnAgent:
             if missing:
                 tape_ctx = await self._charts_from_tape(missing)
                 filled = []
-                for t, (pnl, ctx) in zip(closed, chart_rows):
+                for t, (pnl, ctx) in zip(chart_trades, chart_rows):
                     filled.append((pnl, ctx or tape_ctx.get(t.trace_id)))
                 chart_rows = filled
             rules.rebuild_chart_book(chart_rows)
@@ -237,11 +285,12 @@ class LearnAgent:
         context: dict | None = None,
     ) -> dict:
         insight = lesson_from_close(symbol, pnl, reason, entry, stop, target, direction)
-        from src.learning.chart import lesson_from_chart
+        if reason not in OPERATIONAL_CLOSE_REASONS:
+            from src.learning.chart import lesson_from_chart
 
-        chart_lesson = lesson_from_chart(symbol, pnl, direction, context)
-        if chart_lesson:
-            insight = f"{insight} {chart_lesson}"
+            chart_lesson = lesson_from_chart(symbol, pnl, direction, context)
+            if chart_lesson:
+                insight = f"{insight} {chart_lesson}"
         if pnl > 0:
             return {
                 "what_worked": f"{symbol} {reason} worked. R={r:.2f}, +{pnl:.2f}%.",

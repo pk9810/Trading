@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from src.agents.learn import LearnAgent, performance_health
 from src.learning.adaptive import (
     AdaptiveRules,
@@ -120,6 +122,66 @@ def test_catch_up_journal_uses_recorded_reason_and_only_matches_legacy_fallback(
     assert not agent._matches_structured_journal(existing, legacy_text)
 
 
+def test_protection_cleanup_is_operational_not_strategy_performance():
+    r = AdaptiveRules()
+    r.record_outcome(
+        "FLNC",
+        -0.1572,
+        "protection_failed",
+        6.36,
+        6.11,
+        6.74,
+        context={"structure": "uptrend", "candle": "hammer", "adx": 48},
+    )
+
+    assert r.recent_pnls == []
+    assert r.consecutive_losses == 0
+    assert r.patterns == {}
+    assert r.chart_book == {}
+    assert "execution-protection evidence" in r.lessons[-1]
+
+    journal = LearnAgent(None)._structured_journal(
+        "FLNC",
+        -0.1572,
+        -0.0393,
+        "protection_failed",
+        6.36,
+        6.11,
+        6.74,
+        "LONG",
+        {"structure": "uptrend", "candle": "hammer", "adx": 48},
+    )
+    assert "protection_failed" in journal["what_failed"]
+    assert "execution-protection evidence" in journal["insights"]
+    assert "hammer" not in journal["insights"]
+
+
+def test_history_replay_excludes_operational_cleanup_from_setup_aggregates():
+    trade = SimpleNamespace(
+        symbol="FLNC",
+        pnl_pct=-0.1572,
+        entry_price=6.36,
+        stop_loss=6.11,
+        target_price=6.74,
+        direction="LONG",
+        close_reason="protection_failed",
+    )
+    previous = lesson_from_close("FLNC", -0.1572, "broker_exit", 6.36, 6.11, 6.74, "LONG")
+    r = AdaptiveRules()
+    r.recent_pnls = [-0.1572]
+    r.consecutive_losses = 1
+    r.patterns = {"spread_chop": 1}
+    r.lessons = [previous]
+
+    r.absorb_history([trade])
+
+    assert r.recent_pnls == []
+    assert r.consecutive_losses == 0
+    assert r.patterns == {}
+    assert previous not in r.lessons
+    assert any("protection_failed" in lesson for lesson in r.lessons)
+
+
 def test_history_replay_prefers_recorded_close_reason():
     trade = SimpleNamespace(
         symbol="INTC",
@@ -149,6 +211,103 @@ def test_history_replay_prefers_recorded_close_reason():
         assert not any("target_hit" in lesson for lesson in r.lessons)
         assert not any("on replay" in lesson for lesson in r.lessons)
         assert kimi_insight in r.lessons
+
+
+class _CatchUpResult:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def scalars(self):
+        return self
+
+    def all(self):
+        return self.rows
+
+
+class _CatchUpSession:
+    def __init__(self, trades, journals):
+        self.trades = trades
+        self.journals = journals
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def execute(self, query):
+        entity = query.column_descriptions[0]["entity"].__name__
+        rows = {
+            "TradeRecord": self.trades,
+            "TradeJournal": self.journals,
+        }.get(entity, [])
+        return _CatchUpResult(rows)
+
+    def add(self, row):
+        self.journals.append(row)
+
+    async def delete(self, row):
+        self.journals.remove(row)
+
+    async def commit(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_catch_up_replaces_operational_journals_and_removes_duplicates(monkeypatch):
+    trade = SimpleNamespace(
+        trace_id="flnc-trace",
+        symbol="FLNC",
+        pnl_pct=-0.1572,
+        r_multiple=-0.0393,
+        entry_price=6.36,
+        stop_loss=6.11,
+        target_price=6.74,
+        direction="LONG",
+        close_reason="broker_exit",
+        protection="unresolved",
+    )
+    journals = [
+        SimpleNamespace(
+            trace_id="flnc-trace",
+            what_worked="Old broker exit interpretation",
+            what_failed="Old broker exit interpretation",
+            setup_valid=False,
+            risk_rules_worked=True,
+            insights=lesson_from_close("FLNC", -0.1572, "broker_exit"),
+        ),
+        SimpleNamespace(
+            trace_id="flnc-trace",
+            what_worked="Duplicate fallback",
+            what_failed="Duplicate fallback",
+            setup_valid=True,
+            risk_rules_worked=True,
+            insights="Duplicate fallback with enough detail to avoid canned classification.",
+        ),
+    ]
+    session = _CatchUpSession([trade], journals)
+    monkeypatch.setattr("src.agents.learn.async_session", lambda: session)
+    monkeypatch.setattr("src.agents.learn.rules.absorb_history", lambda _trades: None)
+    monkeypatch.setattr("src.agents.learn.rules.rebuild_chart_book", lambda _rows: None)
+
+    async def no_kpis(_self, _session):
+        return None
+
+    async def no_persist():
+        return None
+
+    monkeypatch.setattr("src.agents.learn.LearnAgent._update_kpis", no_kpis)
+    monkeypatch.setattr("src.agents.learn.persist_rules", no_persist)
+
+    updated = await LearnAgent(None).catch_up()
+
+    assert updated == 1
+    assert trade.close_reason == "protection_failed"
+    assert len(journals) == 1
+    assert "protection_failed" in journals[0].what_failed
+    assert "execution-protection evidence" in journals[0].insights
+    assert "spread/noise" not in journals[0].insights
+    assert await LearnAgent(None).catch_up() == 0
 
 
 def test_legacy_payload_cannot_restore_adaptive_gates():
