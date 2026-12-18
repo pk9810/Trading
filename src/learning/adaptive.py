@@ -182,6 +182,10 @@ class AdaptiveRules:
                 )
                 if previous != lesson:
                     lesson_replacements[previous] = lesson
+            # The oldest first-start replay recorded no plan levels at all.
+            planless_replay = lesson_from_close(t.symbol, pnl, "replay")
+            if planless_replay != lesson:
+                lesson_replacements[planless_replay] = lesson
         self.recent_pnls = [float(t.pnl_pct or 0) for t in trades[-20:]]
         train_lesson = str((self.train_report or {}).get("lesson") or "")
         existing = [

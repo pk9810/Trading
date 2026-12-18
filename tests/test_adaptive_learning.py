@@ -134,12 +134,14 @@ def test_history_replay_prefers_recorded_close_reason():
 
     for previous_reason in ("target_hit", "replay"):
         r = AdaptiveRules()
-        r.lessons = [
+        previous = (
             lesson_from_close(
                 "INTC", 0.4202, previous_reason, 57.12, 56.2632, 59.0212, "LONG"
-            ),
-            kimi_insight,
-        ]
+            )
+            if previous_reason == "target_hit"
+            else lesson_from_close("INTC", 0.4202, "replay")
+        )
+        r.lessons = [previous, kimi_insight]
 
         r.absorb_history([trade])
 
