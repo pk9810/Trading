@@ -109,4 +109,5 @@ jobs:
           B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
           B2_BUCKET: ${{ vars.B2_BUCKET }}
           B2_ENDPOINT: ${{ vars.B2_ENDPOINT }}
+          EXTENDED_MAX_ENTRY_SLIPPAGE_PCT: ${{ vars.EXTENDED_MAX_ENTRY_SLIPPAGE_PCT }}
         run: ./deploy/deploy.sh

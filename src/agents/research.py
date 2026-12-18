@@ -5,6 +5,7 @@ from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
 from src.markets.alpaca.adapter import AlpacaAdapter
+from src.markets.alpaca.sessions import MarketSession
 from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, ScanResult, async_session
 from src.models.schemas import EventType, MarketType, PipelineStage
@@ -27,13 +28,19 @@ class ResearchAgent:
 
         async with async_session() as session:
             for adapter in self.registry.all():
-                if not adapter.is_market_open() and adapter.market_type == MarketType.US_EQUITY:
-                    logger.info("market_closed", market=adapter.market_type.value)
-                    continue
-
                 if isinstance(adapter, AlpacaAdapter):
-                    candidates = await self._scan_alpaca_batch(adapter, session)
+                    trading_session = await adapter.trading_session()
+                    if trading_session is MarketSession.CLOSED:
+                        logger.info("market_closed", market=adapter.market_type.value)
+                        continue
+                    logger.info("trading_session", session=trading_session.value)
+                    candidates = await self._scan_alpaca_batch(
+                        adapter, session, trading_session=trading_session
+                    )
                 else:
+                    if not adapter.is_market_open() and adapter.market_type == MarketType.US_EQUITY:
+                        logger.info("market_closed", market=adapter.market_type.value)
+                        continue
                     candidates = await self._scan_legacy(adapter, session)
 
                 flagged += candidates
@@ -49,9 +56,14 @@ class ResearchAgent:
         )
         return flagged
 
-    async def _scan_alpaca_batch(self, adapter: AlpacaAdapter, session) -> int:
+    async def _scan_alpaca_batch(
+        self,
+        adapter: AlpacaAdapter,
+        session,
+        trading_session: MarketSession | None = None,
+    ) -> int:
         flagged = 0
-        batch = await adapter.scan_market_batch()
+        batch = await adapter.scan_market_batch(trading_session=trading_session)
         self._cycle_scanned += len(batch)
 
         movers = [

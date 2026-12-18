@@ -100,16 +100,22 @@ class UniverseManager:
         self._base_url = base_url
         self._symbols: list[SymbolMeta] = []
         self._fetched_at: datetime | None = None
+        self._overnight_fetched_at: datetime | None = None
         self._batch_offset = 0
 
-    async def get_symbols(self) -> list[SymbolMeta]:
-        if not self._symbols or self._is_stale():
+    async def get_symbols(self, overnight: bool = False) -> list[SymbolMeta]:
+        if not self._symbols or self._is_stale() or (overnight and self._overnight_stale()):
             await self._refresh()
-        return apply_scan_limit(self._symbols, settings.scan_universe_size)
+        symbols = self._symbols
+        if overnight:
+            symbols = [
+                meta for meta in symbols if meta.overnight_tradable and not meta.overnight_halted
+            ]
+        return apply_scan_limit(symbols, settings.scan_universe_size)
 
-    async def next_scan_batch(self) -> list[SymbolMeta]:
+    async def next_scan_batch(self, overnight: bool = False) -> list[SymbolMeta]:
         """Return the next batch. batch_size <= 0 scans the full universe every cycle."""
-        all_symbols = await self.get_symbols()
+        all_symbols = await self.get_symbols(overnight=overnight)
         batch_size = settings.scan_batch_size
         if batch_size <= 0 or len(all_symbols) <= batch_size:
             return all_symbols
@@ -125,6 +131,19 @@ class UniverseManager:
             return True
         return datetime.utcnow() - self._fetched_at > timedelta(hours=24)
 
+    def _overnight_stale(self) -> bool:
+        if not self._overnight_fetched_at:
+            return True
+        return datetime.utcnow() - self._overnight_fetched_at > timedelta(minutes=10)
+
+    async def is_overnight_tradable(self, symbol: str) -> bool:
+        if not self._symbols or self._is_stale() or self._overnight_stale():
+            await self._refresh()
+        return any(
+            meta.symbol == symbol.upper() and meta.overnight_tradable and not meta.overnight_halted
+            for meta in self._symbols
+        )
+
     async def _refresh(self) -> None:
         try:
             resp = await self._client.get(
@@ -138,10 +157,19 @@ class UniverseManager:
                     if not _is_liquid_common(a):
                         continue
                     sym = a["symbol"].upper()
+                    attributes = set(a.get("attributes") or [])
+                    overnight_tradable = (
+                        a.get("overnight_tradable") is True or "overnight_tradable" in attributes
+                    )
+                    overnight_halted = (
+                        a.get("overnight_halted") is True or "overnight_halted" in attributes
+                    )
                     by_symbol[sym] = SymbolMeta(
                         symbol=sym,
                         market=MarketType.US_EQUITY,
                         sector=_guess_sector(a.get("name", "")),
+                        overnight_tradable=overnight_tradable,
+                        overnight_halted=overnight_halted,
                     )
                 if by_symbol:
                     priority = {sym: i for i, (sym, _) in enumerate(FALLBACK_UNIVERSE)}
@@ -157,11 +185,16 @@ class UniverseManager:
                         key=lambda s: (priority.get(s.symbol, 10_000), len(s.symbol), s.symbol),
                     )
                     self._fetched_at = datetime.utcnow()
+                    self._overnight_fetched_at = self._fetched_at
                     logger.info(
                         "universe_loaded",
                         count=len(self._symbols),
                         source="alpaca",
                         liquid_first=len(priority),
+                        overnight_tradable=sum(
+                            meta.overnight_tradable and not meta.overnight_halted
+                            for meta in self._symbols
+                        ),
                     )
                     return
         except Exception as e:

@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from src.markets.alpaca.adapter import AlpacaAdapter
 from src.models.schemas import SymbolMeta, MarketType
 
@@ -39,3 +41,33 @@ def test_liquid_name_passes(monkeypatch):
     parsed = adapter._parse_snapshot("AAPL", _snap(price=180, vol=20_000_000, prev_vol=18_000_000), meta)
     assert parsed is not None
     assert parsed["symbol"] == "AAPL"
+
+
+def test_extended_snapshot_rejects_stale_quote(monkeypatch):
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_min_daily_volume", 0)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_min_dollar_volume", 0)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_max_spread_pct", 5.0)
+    adapter = AlpacaAdapter()
+    meta = SymbolMeta(symbol="AAPL", market=MarketType.US_EQUITY, sector="Technology")
+    snap = _snap()
+    snap["latestQuote"]["t"] = (
+        datetime.now(timezone.utc) - timedelta(minutes=30)
+    ).isoformat()
+
+    assert adapter._parse_snapshot("AAPL", snap, meta, require_fresh_quote=True) is None
+
+
+def test_extended_snapshot_uses_midpoint_and_ignores_session_reset_volume_drop(monkeypatch):
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_min_daily_volume", 250_000)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_min_dollar_volume", 0)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.scan_max_spread_pct", 5.0)
+    adapter = AlpacaAdapter()
+    meta = SymbolMeta(symbol="AAPL", market=MarketType.US_EQUITY, sector="Technology")
+    snap = _snap(price=70, vol=1_000, prev_vol=1_000_000, bid=50, ask=52)
+    snap["latestQuote"]["t"] = datetime.now(timezone.utc).isoformat()
+
+    parsed = adapter._parse_snapshot("AAPL", snap, meta, require_fresh_quote=True)
+
+    assert parsed is not None
+    assert parsed["price"] == 51
+    assert parsed["volume_change_pct"] == 0

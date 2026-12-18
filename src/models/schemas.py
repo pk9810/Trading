@@ -50,6 +50,8 @@ class SymbolMeta(BaseModel):
     asset_class: str = "equity"
     currency: str = "USD"
     sector: str | None = None
+    overnight_tradable: bool = False
+    overnight_halted: bool = False
 
 
 class Quote(BaseModel):
@@ -76,6 +78,7 @@ class OrderRequest(BaseModel):
     order_type: str = "market"
     limit_price: float | None = None
     stop_price: float | None = None
+    reference_price: float | None = None
 
 
 class OrderResult(BaseModel):

@@ -31,3 +31,33 @@ def test_zero_limit_returns_full_list():
     names = ["AAPL", "MSFT", "NVDA"]
     assert apply_scan_limit(names, 0) == names
     assert apply_scan_limit(names, 2) == ["AAPL", "MSFT"]
+
+
+async def test_overnight_eligibility_uses_attributes_and_halt_flag(monkeypatch):
+    from src.markets.alpaca.universe import UniverseManager
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return [
+                _asset("AAPL", "Apple Inc.", attributes=["overnight_tradable"]),
+                _asset(
+                    "MSFT",
+                    "Microsoft Corp.",
+                    attributes=["overnight_tradable", "overnight_halted"],
+                ),
+                _asset("NVDA", "NVIDIA Corp.", overnight_tradable=True),
+            ]
+
+    class Client:
+        async def get(self, *_args, **_kwargs):
+            return Response()
+
+    monkeypatch.setattr("src.markets.alpaca.universe.settings.scan_universe_size", 0)
+    manager = UniverseManager(Client(), "https://paper-api.alpaca.markets")
+    eligible = await manager.get_symbols(overnight=True)
+
+    assert {meta.symbol for meta in eligible} == {"AAPL", "NVDA"}
+    assert await manager.is_overnight_tradable("AAPL") is True
+    assert await manager.is_overnight_tradable("MSFT") is False

@@ -5,6 +5,8 @@ from sqlalchemy import select
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
+from src.markets.alpaca.adapter import AlpacaAdapter
+from src.markets.alpaca.sessions import MarketSession
 from src.markets.registry import MarketRegistry
 from src.models.db import TradeRecord, async_session
 from src.models.schemas import EventType, PipelineStage, TradeDirection
@@ -170,7 +172,17 @@ class MonitorAgent:
                     trade.target_price = target
 
                 adapter = self.registry.get(MarketType(trade.market))
-                quote = await adapter.get_quote(trade.symbol)
+                if isinstance(adapter, AlpacaAdapter):
+                    trading_session = await adapter.trading_session()
+                    if trading_session is MarketSession.CLOSED:
+                        continue
+                try:
+                    quote = await adapter.get_quote(trade.symbol)
+                except Exception as exc:
+                    logger.warning(
+                        "monitor_quote_failed", symbol=trade.symbol, error=str(exc)
+                    )
+                    continue
                 current = quote.price
                 peak = update_peak(
                     trade.direction,
@@ -201,11 +213,18 @@ class MonitorAgent:
 
                 if reason:
                     close_result = await adapter.close_position(trade.symbol)
-                    if getattr(close_result, "status", "") == "failed":
-                        logger.warning("profit_close_failed", symbol=trade.symbol, reason=reason)
+                    if getattr(close_result, "status", "") not in {"filled", "closed"}:
+                        logger.warning(
+                            "profit_close_failed",
+                            symbol=trade.symbol,
+                            reason=reason,
+                            status=getattr(close_result, "status", "unknown"),
+                        )
                         continue
                     exit_px = close_result.filled_price or current
-                    qty = close_result.filled_qty or trade.quantity
+                    # A later order can contain only the remaining quantity after
+                    # a partial close; retain the original size on the trade record.
+                    qty = trade.quantity
                     if trade.direction == TradeDirection.LONG.value:
                         pnl_pct = (exit_px - trade.entry_price) / trade.entry_price * 100
                         risk = abs(trade.entry_price - trade.stop_loss)

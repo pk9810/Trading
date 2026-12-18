@@ -5,10 +5,15 @@ umask 077
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 DEPLOY_USER=${DEPLOY_USER:-ubuntu}
 DEPLOY_START_WORKER=${DEPLOY_START_WORKER:-true}
+extended_max_entry_slippage_pct=${EXTENDED_MAX_ENTRY_SLIPPAGE_PCT:-0.5}
 : "${DEPLOY_HOST:?Set DEPLOY_HOST to the VM Tailscale MagicDNS hostname}"
 
 if [[ $DEPLOY_START_WORKER != true && $DEPLOY_START_WORKER != false ]]; then
   echo "DEPLOY_START_WORKER must be true or false" >&2
+  exit 2
+fi
+if [[ ! $extended_max_entry_slippage_pct =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "EXTENDED_MAX_ENTRY_SLIPPAGE_PCT must be a decimal; the application allows >0 and <=2" >&2
   exit 2
 fi
 if [[ ! $DEPLOY_HOST =~ ^[A-Za-z0-9.-]+$ ]] || [[ ! $DEPLOY_USER =~ ^[a-z_][a-z0-9_-]*$ ]]; then
@@ -112,6 +117,7 @@ ALPACA_API_KEY=$ALPACA_API_KEY
 ALPACA_SECRET_KEY=$ALPACA_SECRET_KEY
 ALPACA_PAPER=true
 TRADING_MODE=paper
+EXTENDED_MAX_ENTRY_SLIPPAGE_PCT=$extended_max_entry_slippage_pct
 POSTGRES_PASSWORD=$POSTGRES_PASSWORD
 EOF
 

@@ -72,19 +72,32 @@ class ExecuteAgent:
             quantity=position_size,
             stop_price=levels.get("stop"),
             limit_price=None,
+            reference_price=levels.get("entry"),
         )
 
         result = await adapter.place_order(order)
-        if not result.filled_price or result.status in ("rejected", "canceled", "expired"):
+        if result.status != "filled" or not result.filled_price or not result.filled_qty:
             logger.warning(
                 "execute_not_filled",
                 symbol=event.symbol,
                 status=result.status,
                 order_id=result.order_id,
             )
+            if result.status == "failed" or result.filled_qty:
+                # An unconfirmed cancellation can later fill even when the
+                # latest broker response has filled_qty=0. Reconcile the symbol
+                # rather than leaving a live order or untracked partial position.
+                cleanup = await adapter.close_position(event.symbol)
+                logger.error(
+                    "execute_uncertain_entry_cleanup",
+                    symbol=event.symbol,
+                    filled_qty=result.filled_qty,
+                    cleanup_status=cleanup.status,
+                )
             return
 
         entry_price = result.filled_price
+        filled_quantity = result.filled_qty
         stop, target = rebase_levels(
             direction,
             entry_price,
@@ -111,7 +124,7 @@ class ExecuteAgent:
                 entry_price=entry_price,
                 stop_loss=stop,
                 target_price=target,
-                quantity=result.filled_qty or position_size,
+                quantity=filled_quantity,
                 status="open",
             )
             session.add(trade)
@@ -120,7 +133,7 @@ class ExecuteAgent:
                 stage=PipelineStage.EXECUTE.value,
                 symbol=event.symbol,
                 market=event.market.value,
-                memo=f"Paper trade opened: {direction} {position_size:.2f} @ {entry_price:.4f}",
+                memo=f"Paper trade opened: {direction} {filled_quantity:.2f} @ {entry_price:.4f}",
                 payload={"order": result.model_dump(), "mode": settings.trading_mode},
             )
             session.add(memo)
@@ -138,13 +151,13 @@ class ExecuteAgent:
                     "entry": entry_price,
                     "stop": stop,
                     "target": target,
-                    "quantity": position_size,
+                    "quantity": filled_quantity,
                     "direction": direction,
                 },
             },
             memo=f"Trade opened: {event.symbol} {direction} @ {entry_price}",
         )
-        logger.info("trade_opened", symbol=event.symbol, entry=entry_price, size=position_size)
+        logger.info("trade_opened", symbol=event.symbol, entry=entry_price, size=filled_quantity)
 
     def _validate_execution(
         self, risk: dict, levels: dict, allocation: float, direction: str = "LONG"

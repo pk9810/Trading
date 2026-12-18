@@ -32,6 +32,21 @@ Backup timer ----- outbound HTTPS + scoped B2 key ---------> private B2 bucket
 - A bucket- and `postgres/` prefix-restricted B2 application key is delivered through the approved GitHub environment to a root-only VM file. No Backblaze master key or DigitalOcean token is stored on the VM.
 - Terraform manages the droplet, firewall, SSH public key, tags, and tailnet policy. GitHub Actions manages application revisions and backup credentials. Application and B2 secrets never enter Terraform, cloud-init, Git, or container images.
 
+## 24/5 trading behavior and protection limits
+
+The continuously running worker trades only during sessions derived from Alpaca's real calendar:
+
+- Overnight runs from 20:00 to 04:00 ET before an Alpaca trade date, normally starting Sunday through Thursday. A full holiday suppresses the immediately preceding overnight session; trading can resume on the holiday evening for the next trading day.
+- Pre-market starts at 04:00 ET. Regular and early-close times come from the calendar. Full-day after-hours trading ends at 20:00 ET; half-days have no after-hours session.
+- Alpaca explicitly keeps the full overnight session after a half-day, including the Friday after US Thanksgiving. Ordinary Friday nights and other weekend periods stay closed. Overnight fills are logged with Alpaca's next trade date rather than assumed to belong to the evening's calendar date.
+- A missing or out-of-range calendar fails closed. The cached real calendar is refreshed every six hours when available; there is no weekday-only holiday fallback.
+
+Latest quotes and snapshots use `feed=overnight` overnight and `feed=iex` in other sessions. Extended-session scanning and monitoring require a valid bid/ask timestamp no more than 15 minutes old. The free overnight quote is indicative and its trade is delayed, so entries and exits use the bid/ask rather than the delayed last trade. Historical analysis bars continue to use IEX.
+
+Regular entries keep Alpaca-attached protective stops. Extended entries use fresh-quote-derived limit prices, `extended_hours=true`, the configured slippage cap, and—overnight—current asset eligibility/halt attributes. Unfilled orders are polled and canceled so Alpaca cannot carry an unattended overnight `day` order into a later session. Only terminal fills create trades, using actual filled quantity and average price. Ambiguous submissions/cancellations trigger cancel-and-flatten reconciliation and error logs.
+
+Extended positions rely on the worker's software monitor and limit exits, not broker-attached stops. Monitoring can be delayed by its 60-second interval, halts, gaps, stale data, wide spreads, closed sessions, or unfilled limits. This is weaker than a broker-held stop and must be considered when reviewing overnight risk. Regular positions retain their broker stop.
+
 ## Cost and resource limits
 
 At the time of this migration, DigitalOcean publishes the selected 2 GB plan at **$12/month**, billed hourly up to the monthly cap. Confirm the current size slug and price in the plan/output before applying. The droplet starts incurring charges when created. Taxes, transfer overage, and optional services are separate. Paid DigitalOcean whole-droplet backups are disabled; this runbook uses application-consistent B2 dumps instead.
@@ -221,6 +236,7 @@ Add repository configuration variables, because the job-level deployment gate mu
 
 - `DEPLOY_HOST=ai-trader-paper` (or the exact `tailscale_hostname` selected)
 - `DEPLOY_ENABLED=false` until every infrastructure check above is complete
+- Optional: `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT=0.5`. This is the maximum adverse percentage difference between the approved setup entry and the extended-hours limit price; the application accepts values greater than 0 and at most 2. If unset, deployment writes `0.5`.
 
 Keep the database password stable across normal deploys. The PostgreSQL image uses `POSTGRES_PASSWORD` to initialize a new volume; changing only GitHub/.env later does not change an existing database role password.
 
@@ -230,7 +246,7 @@ After pushing the deployment files to `main`, set `DEPLOY_ENABLED=true`. Run **V
 2. Waits for GitHub `paper` environment approval before starting the deployment job.
 3. Joins the tailnet as an ephemeral `tag:ci` node.
 4. Copies the revision with rsync over Tailscale SSH and writes application/B2 secrets through standard input. The application file is VM-only; the B2 file is root-only.
-5. Builds the image, verifies `/health` reports paper mode, and makes one minimal streaming Callosum completion per distinct configured model plus a read-only Alpaca paper `GET /v2/account` check. Actual completion access is tested because a tenant's `/models` catalogue can omit enabled models. The small completions can incur provider usage charges; no order is placed.
+5. Builds the image, verifies `/health` reports paper mode, and makes one minimal streaming Callosum completion per distinct configured model. Read-only Alpaca checks cover the active paper account, overnight account configuration, real calendar, eligible/unhalted assets, and both overnight latest-quote and snapshot access. Actual completion access is tested because a tenant's `/models` catalogue can omit enabled models. The small completions can incur provider usage charges; no order is placed or modified. A failed check prevents the new worker from starting, while the previous worker normally remains running.
 6. Starts exactly one worker, enables restart/backup units, and tests a real PostgreSQL upload and remote object readback.
 
 Subsequent pushes to `main` deploy only when `DEPLOY_ENABLED=true` and environment approval passes. Set it to `false` to freeze application deployments without stopping the existing worker.
@@ -264,6 +280,43 @@ docker stats --no-stream
 df -h /
 ```
 
+Inspect the live calendar routing and overnight universe without submitting or modifying an order:
+
+```bash
+cd /opt/ai-trader/app/deploy
+docker compose --env-file ../.env -f compose.yaml exec -T worker python - <<'PY'
+import asyncio
+from datetime import datetime, timezone
+
+from src.config import settings
+from src.markets.alpaca.adapter import AlpacaAdapter
+from src.markets.alpaca.sessions import trade_date_at
+
+
+async def main():
+    adapter = AlpacaAdapter()
+    try:
+        session = await adapter.trading_session()
+        eligible = await adapter._universe.get_symbols(overnight=True)
+        trade_date = trade_date_at(datetime.now(timezone.utc), adapter._calendar_days)
+        print({
+            "paper": settings.is_paper and settings.alpaca_paper,
+            "session": session.value,
+            "feed": session.data_feed,
+            "trade_date": trade_date.isoformat() if trade_date else None,
+            "overnight_eligible_count": len(eligible),
+            "extended_max_entry_slippage_pct": settings.extended_max_entry_slippage_pct,
+        })
+    finally:
+        await adapter.close()
+
+
+asyncio.run(main())
+PY
+```
+
+`session=closed` is expected outside an active session and is not a provider failure. The deployment smoke check must nevertheless find overnight capability, at least one eligible asset, a usable calendar, and valid overnight quote/snapshot responses before it starts the new worker.
+
 Get the exact HTTPS URL from `sudo tailscale serve status`. While your browser device is connected to Tailscale, open:
 
 ```text
@@ -282,6 +335,8 @@ sudo journalctl -u ai-trader-backup.service --since today --no-pager
 sudo journalctl -u tailscale-serve.service --since today --no-pager
 ```
 
+Watch for `entry_cancel_unconfirmed`, `alpaca_cancel_unconfirmed`, `execute_uncertain_entry_cleanup`, and `extended_close_not_filled`. If cancellation or cleanup fails, inspect the Alpaca paper account's open orders and positions before replaying any event or deploying again; an ambiguous order can fill after the last API response. Do not create a duplicate database trade to make the dashboard agree with the broker.
+
 If memory remains under pressure or swap is continually active, take a verified backup and deliberately resize to `s-2vcpu-4gb` after reviewing the current price and plan. The worker may place **paper** orders automatically under the unchanged deterministic risk and execution rules. Callosum failures still make committee decisions fail closed; learning remains evidence-only.
 
 ## 8. Restart recovery
@@ -294,7 +349,9 @@ Test during a paper-only maintenance window:
 sudo reboot
 ```
 
-After the droplet and Tailscale return, repeat the one-worker, paper-setting, health, dashboard, and memory checks. The worker resumes its 60-second scan/monitor loops and reads persisted stream state before new stream entries.
+After the droplet and Tailscale return, repeat the one-worker, paper-setting, health, session-routing, dashboard, and memory checks. The worker resumes its 60-second scan/monitor loops and reads persisted stream state before new stream entries. Compare database open trades with Alpaca paper positions and open orders, especially after an unclean shutdown or an ambiguous submission/cancellation log.
+
+Regular-session broker stops remain at Alpaca during a worker outage, but extended-hours software protection does not run while the worker or market session is unavailable. After recovery, the monitor uses fresh session quotes and retries an exit when appropriate; it cannot recover a price that gapped during downtime. Confirm that no unfilled entry remains open without a corresponding monitored trade.
 
 AOF is not an exactly-once guarantee or an off-VM backup. A crash can lose recent Redis operations, and in-flight work must not be assumed complete. PostgreSQL trade records and the Alpaca paper account are the recovery references; inspect both after an unclean shutdown. Never run `docker compose down -v`, which deletes the named data volumes.
 
@@ -352,7 +409,7 @@ Do not start the worker if restore failed or reconciliation is incomplete.
 
 ### Application rollback
 
-Choose a previously verified full commit SHA and run the deployment workflow manually with that SHA. The same tests, read-only smoke checks, backup check, and approval gate apply. Code and image roll back; named volumes and `.env` are preserved. Database contents are not rolled back automatically.
+Choose a previously verified full commit SHA and run the deployment workflow manually with that SHA. The same tests, read-only smoke checks, backup check, and approval gate apply. Code and image roll back; named volumes and `.env` are preserved. Database contents are not rolled back automatically. Alpaca positions and orders are not rolled back either: inspect them first, and do not assume an older worker can manage a newer extended-hours position or open order safely. Reconcile discrepancies before resuming normal operation.
 
 If deployment fails before worker recreation, the previous worker normally continues running. Inspect workflow/container logs, then redeploy either a fixed revision or the last known-good SHA. Do not use `down -v` as rollback.
 

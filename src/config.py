@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     scan_min_dollar_volume: float = 2_000_000
     scan_max_spread_pct: float = 0.5
     scan_max_flagged: int = 15
+    extended_max_entry_slippage_pct: float = Field(default=0.5, gt=0, le=2.0)
     llm_monthly_cap_usd: float = Field(default=5.0, le=5.0)
     llm_learn_model: str = KIMI_MODEL
     llm_committee_model: str = KIMI_MODEL

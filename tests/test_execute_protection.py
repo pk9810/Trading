@@ -96,7 +96,7 @@ class TestExecuteEventGating:
                 return OrderResult(order_id="1", symbol="AAPL", status="filled", filled_price=100)
 
         monkeypatch.setattr(execute_agent.registry, "get", lambda m: FakeAdapter())
-        monkeypatch.setattr("src.agents.execute.async_session", _NoDbSession())
+        monkeypatch.setattr("src.agents.execute.async_session", lambda: _NoDbSession())
 
         event = TradeEvent(
             trace_id="x",
@@ -113,6 +113,42 @@ class TestExecuteEventGating:
         await execute_agent.handle(event)
         assert placed == []
 
+    @pytest.mark.asyncio
+    async def test_unconfirmed_zero_fill_entry_is_reconciled(self, execute_agent, monkeypatch):
+        from src.models.schemas import OrderResult
+
+        closed = []
+
+        class FakeAdapter:
+            async def get_positions(self):
+                return []
+
+            async def place_order(self, _order):
+                return OrderResult(order_id="uncertain", symbol="AAPL", status="failed")
+
+            async def close_position(self, symbol):
+                closed.append(symbol)
+                return OrderResult(order_id="cleanup", symbol=symbol, status="filled")
+
+        monkeypatch.setattr(execute_agent.registry, "get", lambda _market: FakeAdapter())
+        monkeypatch.setattr("src.agents.execute.async_session", lambda: _NoDbSession())
+        event = TradeEvent(
+            trace_id="uncertain-entry",
+            event_type=EventType.COMMITTEE_GO,
+            stage=PipelineStage.EXECUTE,
+            symbol="AAPL",
+            market=MarketType.US_EQUITY,
+            payload={
+                "setup": {"direction": "LONG", "levels": {"entry": 100, "stop": 95, "target": 110}},
+                "risk": {"approved": True, "position_size": 10},
+                "capital_allocation_pct": 1.0,
+            },
+        )
+
+        await execute_agent.handle(event)
+
+        assert closed == ["AAPL"]
+
 
 class _NoDbSession:
     async def __aenter__(self):
@@ -122,9 +158,20 @@ class _NoDbSession:
         pass
 
 
+class _EmptyQuery:
+    def scalars(self):
+        return self
+
+    def first(self):
+        return None
+
+
 class _FakeSession:
     def add(self, obj):
         pass
+
+    async def execute(self, _query):
+        return _EmptyQuery()
 
     async def commit(self):
         pass

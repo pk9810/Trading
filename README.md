@@ -14,14 +14,14 @@ SCAN → ANALYZE → ANALYSTS → BACKTEST → RISK → COMMITTEE → EXECUTE �
 
 | Agent | Role |
 |-------|------|
-| **Research** | Scans US equities through Alpaca during market hours |
+| **Research** | Scans eligible US equities through Alpaca's holiday-aware 24/5 sessions |
 | **Analyze** | Fixed five-factor scoring and stop/target construction |
 | **Analyst panel** | Deterministic desk drafts with optional Kimi enrichment |
 | **Backtest** | Deterministic historical validation gate |
 | **Risk** | Hard risk, exposure, sizing, and position-count gates |
 | **Committee** | Kimi GO / NO-GO decision within the approved risk envelope |
-| **Execute** | Validated paper orders through Alpaca |
-| **Monitor** | Deterministic stop, target, trailing, and time-based exits |
+| **Execute** | Session-aware, validated paper orders through Alpaca |
+| **Monitor** | Deterministic stop, target, trailing, and time-based exits with fresh session data |
 | **Learn** | Kimi trade journals, KPI updates, and non-binding history |
 
 ## Quick Start
@@ -85,8 +85,25 @@ uvicorn src.api.app:app --reload
 | `MIN_RISK_REWARD` | `1.5` | Minimum reward-to-risk ratio |
 | `MIN_STOP_PCT` | `0.015` | Fixed minimum stop distance |
 | `TARGET_MIN_HOLD_SECONDS` | `600` | Fixed minimum hold before a profitable target exit |
+| `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT` | `0.5` | Maximum adverse entry-versus-setup difference for extended-hours limit orders |
 
-See `.env.example` for all scan, risk, and scheduler settings.
+See `.env.example` for all scan, risk, execution, and scheduler settings.
+
+## 24/5 sessions and execution
+
+The Alpaca adapter uses Alpaca's actual trading calendar rather than a weekday-only clock. It refreshes the cached calendar every six hours when available and fails closed when no usable calendar covers the current date.
+
+- **Overnight:** 20:00–04:00 ET on the evening before an Alpaca trade date. This normally means Sunday through Thursday evenings. The session before a full market holiday is suppressed; trading can resume on the holiday evening when the next day trades.
+- **Pre-market:** 04:00 ET until the calendar's regular open, normally 09:30.
+- **Regular:** the calendar's actual open and close, including early closes.
+- **After-hours:** regular close until 20:00 ET on full trading days only. Half-days have no after-hours session. Alpaca's documented half-day exception still runs the full overnight session, including the Friday after US Thanksgiving; an ordinary Friday night and the rest of the weekend remain closed.
+- **Market data:** latest quotes and snapshots use `feed=overnight` overnight and `feed=iex` otherwise. Historical bars remain on IEX. The free overnight feed provides real-time indicative quotes and delayed trades, so extended-session decisions use bid/ask rather than the delayed last trade. Quotes older than 15 minutes, materially future-dated quotes, crossed markets, and invalid prices are rejected.
+
+Regular-session entries retain market execution with an Alpaca-attached protective stop. Overnight, pre-market, and after-hours entries are limit-only with `extended_hours=true`; overnight entries must also pass current `overnight_tradable` and `overnight_halted` asset checks. The limit is derived from the current ask for longs or bid for shorts and is rejected if it exceeds `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT` adversely from the approved setup entry. Spread and liquidity scan filters still apply.
+
+Entries are polled briefly and unfilled remainders are explicitly canceled because Alpaca overnight `day` orders otherwise carry into later sessions. A terminal partial fill creates a trade only for its actual filled quantity and average price. If submission or cancellation is ambiguous, execution attempts to cancel and flatten the symbol instead of recording a normal fill; failure logs require broker reconciliation.
+
+**Extended-hours positions do not have broker-attached stops.** The monitor supplies software-side protection using fresh quotes and limit exits. Regular-session positions keep their broker-attached stop. A 60-second monitoring loop, halt, wide spread, gap, closed session, stale feed, or unfilled limit can delay or prevent an exit, so extended-hours protection is not equivalent to a guaranteed broker stop.
 
 ## Callosum and Kimi
 
@@ -117,7 +134,7 @@ Rejected broker orders retain their failure status. The adapter never removes pr
 
 The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose, Tailscale Serve/SSH, Backblaze B2 backups, and GitHub Actions. Follow [docs/deployment-digitalocean.md](docs/deployment-digitalocean.md) for setup, private dashboard access, validation, backups, restart recovery, and rollback.
 
-- One continuous worker runs with `TRADING_MODE=paper` and `ALPACA_PAPER=true`.
+- One continuous worker runs 24/5 with `TRADING_MODE=paper` and `ALPACA_PAPER=true`, using the holiday-aware sessions and execution safeguards above.
 - The web container binds only to `127.0.0.1:8000`; Tailscale Serve provides tailnet-only HTTPS. Funnel is not used.
 - PostgreSQL and Redis have no host port mappings and use persistent volumes.
 - DigitalOcean, Backblaze, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.
@@ -129,7 +146,7 @@ The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose
 DATABASE_URL=postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/ai_trader_test pytest tests/ -v
 ```
 
-The suite covers risk gates, fail-closed committee behavior, analyst/journal schemas, execution validation, monitoring, model spend caps, and pipeline event gating. Model HTTP access is mocked; tests do not require a live Callosum call.
+The suite covers risk gates, fail-closed committee behavior, analyst/journal schemas, execution validation, monitoring, model spend caps, pipeline event gating, calendar/holiday boundaries, overnight eligibility, stale quotes, session-specific order payloads, partial fills, and cancellation reconciliation. Model and broker HTTP access are mocked; tests do not require live provider calls or place orders.
 
 ## License
 
