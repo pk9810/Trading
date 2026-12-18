@@ -15,6 +15,10 @@ from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, async_session
 from src.models.schemas import AnalystReport, EventType, PipelineStage, TradeEvent
 
+# Leave room for both model reasoning and the four final JSON desk reports.
+# This is a provider completion budget, not a trading or risk threshold.
+ANALYST_MAX_COMPLETION_TOKENS = 2400
+
 
 class AnalystPanel:
     """News → fundamental / technical / quant → bull vs bear, then hand off to backtest."""
@@ -135,7 +139,7 @@ Confidence must be between 0 and 1. Do not include markdown or any other keys.""
                 prompt,
                 purpose="analysts",
                 model=settings.llm_analyst_model or KIMI,
-                max_tokens=1200,
+                max_tokens=ANALYST_MAX_COMPLETION_TOKENS,
                 system_prompt=system_prompt,
             )
         except Exception as exc:
