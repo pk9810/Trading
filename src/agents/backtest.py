@@ -4,6 +4,7 @@ import math
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
+from src.markets.freshness import require_recent_bars
 from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, async_session
 from src.models.schemas import BacktestResult, EventType, PipelineStage, TradeEvent
@@ -41,8 +42,9 @@ class BacktestAgent:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=120),
                 timeout=20,
             )
+            require_recent_bars(bars, timeframe="1H")
         except Exception as e:  # noqa: BLE001
-            logger.warning("backtest_bars_timeout", symbol=event.symbol, error=str(e))
+            logger.warning("backtest_bars_unavailable", symbol=event.symbol, error=str(e))
             bars = []
 
         entry = levels.get("entry", 0)

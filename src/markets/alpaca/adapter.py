@@ -202,6 +202,9 @@ class AlpacaAdapter(MarketAdapter):
         alpaca_tf = tf_map.get(timeframe, "1Hour")
         days = 45 if timeframe in {"1H", "15Min"} else 400
         start = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
+        # Use only authentic timestamped bars returned by the provider. The IEX
+        # endpoint can include the active extended session; callers independently
+        # require a current final bar instead of assuming session coverage.
         bars = await self._fetch_bars(symbol, alpaca_tf, start, limit)
         if len(bars) < 20:
             raise MarketDataUnavailable(
@@ -218,7 +221,9 @@ class AlpacaAdapter(MarketAdapter):
         bars = await self._fetch_bars(symbol, alpaca_tf, start, limit)
         return bars
 
-    async def _fetch_bars(self, symbol: str, alpaca_tf: str, start: str, limit: int) -> list[Bar]:
+    async def _fetch_bars(
+        self, symbol: str, alpaca_tf: str, start: str, limit: int
+    ) -> list[Bar]:
         out: list[Bar] = []
         seen: set[datetime] = set()
         page = None
@@ -229,6 +234,9 @@ class AlpacaAdapter(MarketAdapter):
                 "start": start,
                 "adjustment": "split",
                 "feed": "iex",
+                # Alpaca otherwise returns the earliest page after start. Fetch the
+                # newest page first, then restore chronological order for indicators.
+                "sort": "desc",
             }
             if page:
                 params["page_token"] = page
