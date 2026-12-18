@@ -125,6 +125,53 @@ async def top_setups(limit: int = 12):
         ]
 
 
+@app.get("/api/analysis-feed")
+async def analysis_feed(limit: int = 40):
+    """Latest durable score/data decisions, including each candidate's selection path."""
+    limit = max(1, min(limit, 200))
+    async with async_session() as session:
+        rows = (
+            await session.execute(
+                select(AgentMemo)
+                .where(AgentMemo.stage == "analyze")
+                .order_by(desc(AgentMemo.created_at), desc(AgentMemo.id))
+                .limit(limit)
+            )
+        ).scalars().all()
+        trace_ids = [row.trace_id for row in rows]
+        research_rows = []
+        if trace_ids:
+            research_rows = (
+                await session.execute(
+                    select(AgentMemo).where(
+                        AgentMemo.stage == "research",
+                        AgentMemo.trace_id.in_(trace_ids),
+                    )
+                )
+            ).scalars().all()
+
+    selection_by_trace = {
+        row.trace_id: (row.payload or {}).get("selection_reason", "mover")
+        for row in research_rows
+    }
+    return [
+        {
+            "symbol": row.symbol,
+            "market": row.market,
+            "created_at": row.created_at.isoformat() if row.created_at else "",
+            "status": (row.payload or {}).get("status", "unknown"),
+            "total_score": (row.payload or {}).get("total_score"),
+            "scores": (row.payload or {}).get("scores") or {},
+            "direction": (row.payload or {}).get("direction"),
+            "rejection_reason": (row.payload or {}).get("rejection_reason"),
+            "latest_bar_at": (row.payload or {}).get("latest_bar_at"),
+            "selection_reason": selection_by_trace.get(row.trace_id, "unknown"),
+            "memo": row.memo,
+        }
+        for row in rows
+    ]
+
+
 @app.get("/api/analysts")
 async def analyst_desk(limit: int = 36):
     roles = ("news", "fundamental", "technical", "quant", "bull", "bear")

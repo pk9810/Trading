@@ -1,8 +1,11 @@
+from datetime import datetime
+
 import pytest
 from fastapi import HTTPException
 
 from src.api import app as api
 from src.markets.alpaca.adapter import AlpacaAdapter
+from src.models.db import AgentMemo
 
 
 @pytest.mark.asyncio
@@ -87,3 +90,88 @@ def test_dashboard_has_responsive_mobile_layout_and_scrollable_tables():
     assert html.count('class="table-wrap"') == 2
     assert "overflow-x: auto" in html
     assert "-webkit-overflow-scrolling: touch" in html
+
+
+@pytest.mark.asyncio
+async def test_analysis_feed_exposes_recent_rejections_and_selection_paths(monkeypatch):
+    created_at = datetime(2026, 12, 18, 13, 50)
+    analyses = [
+        AgentMemo(
+            trace_id="score-trace",
+            stage="analyze",
+            symbol="NEW",
+            market="us_equity",
+            memo="REJECTED: Composite score 54 below required 60",
+            payload={
+                "status": "below_threshold",
+                "total_score": 54,
+                "scores": {"trend": 25},
+                "direction": "LONG",
+                "rejection_reason": "Composite score 54 below required 60",
+                "latest_bar_at": "2026-12-18T13:00:00+00:00",
+            },
+            created_at=created_at,
+        ),
+        AgentMemo(
+            trace_id="data-trace",
+            stage="analyze",
+            symbol="QUIET",
+            market="us_equity",
+            memo="REJECTED: current analysis data unavailable",
+            payload={"status": "data_rejected", "rejection_reason": "stale bars"},
+            created_at=created_at,
+        ),
+    ]
+    research = [
+        AgentMemo(
+            trace_id="score-trace",
+            stage="research",
+            symbol="NEW",
+            market="us_equity",
+            memo="Universe rotation",
+            payload={"selection_reason": "universe_rotation"},
+        ),
+        AgentMemo(
+            trace_id="data-trace",
+            stage="research",
+            symbol="QUIET",
+            market="us_equity",
+            memo="Flagged mover",
+            payload={"selection_reason": "mover"},
+        ),
+    ]
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+    class Session:
+        def __init__(self):
+            self.results = iter([Result(analyses), Result(research)])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _query):
+            return next(self.results)
+
+    monkeypatch.setattr(api, "async_session", Session)
+
+    result = await api.analysis_feed(limit=40)
+
+    assert result[0]["symbol"] == "NEW"
+    assert result[0]["selection_reason"] == "universe_rotation"
+    assert result[0]["total_score"] == 54
+    assert result[0]["latest_bar_at"] == "2026-12-18T13:00:00+00:00"
+    assert result[1]["status"] == "data_rejected"
+    assert result[1]["selection_reason"] == "mover"
+    assert result[1]["total_score"] is None
