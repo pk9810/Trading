@@ -137,7 +137,7 @@ class SystemKPI(Base):
     win_rate: Mapped[float] = mapped_column(Float, default=0.0)
     avg_risk_per_trade: Mapped[float] = mapped_column(Float, default=0.0)
     expectancy: Mapped[float] = mapped_column(Float, default=0.0)
-    system_health: Mapped[str] = mapped_column(String(16), default="GOOD")
+    system_health: Mapped[str] = mapped_column(String(32), default="GOOD")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -189,9 +189,9 @@ engine = create_async_engine(settings.database_url, echo=False)
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
-# Additive-only upgrades for existing paper databases. Destructive schema changes
+# Non-destructive upgrades for existing paper databases. Destructive schema changes
 # require a separately reviewed backup/restore migration; create_all alone cannot
-# add these columns to an existing table.
+# add columns or widen existing varchar values.
 _TRADE_ADDITIONS = {
     "initial_quantity": "FLOAT",
     "realized_pnl": "FLOAT",
@@ -211,13 +211,21 @@ _TRADE_ADDITIONS = {
 
 def _migrate_columns(sync_conn) -> None:
     inspector = inspect(sync_conn)
-    if "trades" not in inspector.get_table_names():
-        return
-    existing = {column["name"] for column in inspector.get_columns("trades")}
-    for name, sql_type in _TRADE_ADDITIONS.items():
-        if name in existing:
-            continue
-        sync_conn.execute(text(f"ALTER TABLE trades ADD COLUMN {name} {sql_type}"))
+    tables = set(inspector.get_table_names())
+    if "trades" in tables:
+        existing = {column["name"] for column in inspector.get_columns("trades")}
+        for name, sql_type in _TRADE_ADDITIONS.items():
+            if name in existing:
+                continue
+            sync_conn.execute(text(f"ALTER TABLE trades ADD COLUMN {name} {sql_type}"))
+
+    if "system_kpis" in tables:
+        columns = {column["name"]: column for column in inspector.get_columns("system_kpis")}
+        health_type = columns["system_health"]["type"]
+        if getattr(health_type, "length", None) is not None and health_type.length < 32:
+            sync_conn.execute(
+                text("ALTER TABLE system_kpis ALTER COLUMN system_health TYPE VARCHAR(32)")
+            )
 
 
 async def init_db() -> None:

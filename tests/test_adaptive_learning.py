@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from src.agents.learn import LearnAgent, performance_health
 from src.learning.adaptive import AdaptiveRules, classify_close, is_canned_insight
+from src.models.db import SystemKPI
 
 
 def test_performance_health_requires_samples_and_positive_expectancy():
@@ -11,6 +12,50 @@ def test_performance_health_requires_samples_and_positive_expectancy():
     assert performance_health(30, 0.0) == "NEEDS_REVIEW"
     assert performance_health(30, -0.1) == "NEEDS_REVIEW"
     assert performance_health(30, 0.1) == "OBSERVING"
+
+
+def test_performance_health_values_fit_database_column():
+    max_length = SystemKPI.__table__.c.system_health.type.length
+    for count, expectancy in ((0, 0.0), (30, float("nan")), (30, -0.1), (30, 0.1)):
+        assert len(performance_health(count, expectancy)) <= max_length
+
+
+def test_existing_kpi_health_column_is_widened_without_trade_changes(monkeypatch):
+    from src.models import db
+
+    class Inspector:
+        health_length = 16
+
+        def get_table_names(self):
+            return ["trades", "system_kpis"]
+
+        def get_columns(self, table):
+            if table == "trades":
+                return [{"name": name} for name in db._TRADE_ADDITIONS]
+            return [
+                {"name": "system_health", "type": SimpleNamespace(length=self.health_length)}
+            ]
+
+    class Connection:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, statement):
+            self.statements.append(str(statement))
+
+    connection = Connection()
+    monkeypatch.setattr(db, "inspect", lambda _connection: Inspector())
+
+    db._migrate_columns(connection)
+
+    assert connection.statements == [
+        "ALTER TABLE system_kpis ALTER COLUMN system_health TYPE VARCHAR(32)"
+    ]
+
+    Inspector.health_length = 32
+    repeated = Connection()
+    db._migrate_columns(repeated)
+    assert repeated.statements == []
 
 
 def test_loss_is_recorded_as_evidence_without_adaptive_controls():
