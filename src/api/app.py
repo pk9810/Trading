@@ -386,6 +386,13 @@ async def research_analysis(limit: int = 100):
     trades = []
     for row in rows:
         symbol_metadata = metadata.get(row.symbol)
+        quantity = row.initial_quantity if row.initial_quantity is not None else row.quantity
+        aggregate_net_pnl = row.realized_pnl if row.status == "closed" else None
+        net_pnl_per_unit = (
+            aggregate_net_pnl / quantity
+            if aggregate_net_pnl is not None and quantity and quantity > 0
+            else None
+        )
         trades.append(
             {
                 "trace_id": row.trace_id,
@@ -395,9 +402,9 @@ async def research_analysis(limit: int = 100):
                 "direction": row.direction,
                 "entry_price": row.entry_price,
                 "exit_price": row.exit_price,
-                "quantity": (
-                    row.initial_quantity if row.initial_quantity is not None else row.quantity
-                ),
+                "net_pnl_per_unit": net_pnl_per_unit,
+                "aggregate_net_pnl": aggregate_net_pnl,
+                "quantity": quantity,
                 "remaining_quantity": row.quantity,
                 "status": row.status,
                 "executed_at": _utc_iso(row.opened_at),
@@ -548,7 +555,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .tab-button.active { background: var(--accent); border-color: var(--accent); color: white; }
   .view[hidden] { display: none !important; }
   .research-meta { color: var(--muted); font-size: 12px; line-height: 1.6; margin-bottom: 12px; }
-  #research-table { min-width: 1240px; }
+  #research-table { min-width: 1480px; }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
   .panel { border: 2px solid var(--dark); padding: 16px; background: white; min-width: 0; overflow-wrap: break-word; }
   .panel h2 { color: var(--accent); font-size: 14px; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 1px; }
@@ -708,8 +715,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div id="research-meta" class="research-meta">Actual Alpaca paper fills; loading execution history...</div>
     <div class="table-wrap" role="region" aria-label="Executed paper position research" tabindex="0">
       <table id="research-table">
-        <thead><tr><th>Symbol</th><th>Company Name</th><th>Type</th><th>Side</th><th>Entry Price</th><th>Exit Price</th><th>Executed Qty</th><th>Remaining</th><th>Status</th><th>Executed At (UTC)</th><th>Exited At (UTC)</th></tr></thead>
-        <tbody id="research-executions"><tr><td colspan="11">Loading executed positions...</td></tr></tbody>
+        <thead><tr><th>Symbol</th><th>Company Name</th><th>Type</th><th>Side</th><th>Entry Price</th><th>Exit Price</th><th>Net P/L / Unit</th><th>Aggregate Net P/L</th><th>Executed Qty</th><th>Remaining</th><th>Status</th><th>Executed At (UTC)</th><th>Exited At (UTC)</th></tr></thead>
+        <tbody id="research-executions"><tr><td colspan="13">Loading executed positions...</td></tr></tbody>
       </table>
     </div>
   </div>
@@ -759,10 +766,10 @@ function fmtUtc(value) {
   return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
 
-function fmtUsd(v, forceSign) {
+function fmtUsd(v, forceSign, digits = 2) {
   if (!finiteNumber(v)) return '<span>unavailable</span>';
   const n = Number(v);
-  const abs = Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const abs = Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: digits, maximumFractionDigits: digits});
   if (forceSign) {
     const cls = n >= 0 ? 'up' : 'down';
     return `<span class="${cls}">${n >= 0 ? '+' : '-'}$${abs}</span>`;
@@ -946,13 +953,15 @@ async function refresh() {
         <td><strong class="${sideCls}">${esc(side)}</strong></td>
         <td>${fmtPrice(t.entry_price)}</td>
         <td>${fmtPrice(t.exit_price)}</td>
+        <td>${fmtUsd(t.net_pnl_per_unit, true, 4)}</td>
+        <td>${fmtUsd(t.aggregate_net_pnl, true)}</td>
         <td>${fmtQuantity(t.quantity)}</td>
         <td>${fmtQuantity(t.remaining_quantity)}</td>
         <td>${esc(String(t.status || '').toUpperCase())}</td>
         <td>${fmtUtc(t.executed_at)}</td>
         <td>${fmtUtc(t.exited_at)}</td>
       </tr>`;
-  }).join('') || `<tr><td colspan="11">${researchValid ? 'No executed paper trades yet' : 'Research analysis unavailable'}</td></tr>`;
+  }).join('') || `<tr><td colspan="13">${researchValid ? 'No executed paper trades yet' : 'Research analysis unavailable'}</td></tr>`;
 
   const riskCls = risk.status === 'SAFE' ? 'risk-safe' : 'risk-warn';
   document.getElementById('risk-panel').innerHTML = `

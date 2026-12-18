@@ -118,6 +118,9 @@ def test_dashboard_research_analysis_tab_shows_actual_execution_fields():
     assert "fetchJSON('/api/research-analysis').catch(() => null)" in html
     assert "<th>Company Name</th><th>Type</th><th>Side</th>" in html
     assert "<th>Entry Price</th><th>Exit Price</th>" in html
+    assert "<th>Exit Price</th><th>Net P/L / Unit</th><th>Aggregate Net P/L</th>" in html
+    assert "fmtUsd(t.net_pnl_per_unit, true, 4)" in html
+    assert "fmtUsd(t.aggregate_net_pnl, true)" in html
     assert "<th>Executed Qty</th><th>Remaining</th><th>Status</th>" in html
     assert "<th>Executed At (UTC)</th><th>Exited At (UTC)</th>" in html
     assert "fmtPrice(t.exit_price)" in html
@@ -146,6 +149,7 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
             quantity=5,
             initial_quantity=12,
             status="open",
+            realized_pnl=40.0,
             opened_at=opened_long,
         ),
         TradeRecord(
@@ -160,6 +164,7 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
             initial_quantity=None,
             status="closed",
             exit_price=171.25,
+            realized_pnl=-16.25,
             opened_at=opened_short,
             closed_at=datetime(2026, 12, 17, 20, 15, 3),
         ),
@@ -224,6 +229,8 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
         "direction": "LONG",
         "entry_price": 201.235,
         "exit_price": None,
+        "net_pnl_per_unit": None,
+        "aggregate_net_pnl": None,
         "quantity": 12,
         "remaining_quantity": 5,
         "status": "open",
@@ -233,10 +240,14 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
     assert result["trades"][1]["direction"] == "SHORT"
     assert result["trades"][1]["entry_price"] == 177.5
     assert result["trades"][1]["exit_price"] == 171.25
+    assert result["trades"][1]["net_pnl_per_unit"] == -6.5
+    assert result["trades"][1]["aggregate_net_pnl"] == -16.25
     assert result["trades"][1]["quantity"] == 2.5
     assert result["trades"][1]["executed_at"] == "2026-12-17T19:45:02+00:00"
     assert result["trades"][1]["exited_at"] == "2026-12-17T20:15:03+00:00"
     assert result["trades"][2]["equity_name"] is None
+    assert result["trades"][2]["net_pnl_per_unit"] is None
+    assert result["trades"][2]["aggregate_net_pnl"] is None
 
 
 @pytest.mark.asyncio
