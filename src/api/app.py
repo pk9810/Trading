@@ -623,7 +623,7 @@ async function refresh() {
 
   const universe = funnel.scan_universe_size || 0;
   const batch = funnel.scan_batch_size || 0;
-  const interval = funnel.scan_interval_sec || 60;
+  const interval = funnel.scan_interval_sec || 30;
   const universeLabel = funnel.full_market || universe <= 0 ? 'full NYSE/Nasdaq' : universe;
   const batchLabel = batch <= 0 ? 'all names/cycle' : (batch + '/cycle');
   document.getElementById('funnel').innerHTML = `
