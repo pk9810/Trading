@@ -527,6 +527,7 @@ def _build_benchmarks(
     shares = Decimal(0)
     fee = config.fee_per_fill
     slip = config.slippage_bps / Decimal(10000)
+    initial_allocation_complete = False
     daily_points = []
     for point in strategy_daily:
         session = data.session_on("SPY", point.session_date)
@@ -541,15 +542,33 @@ def _build_benchmarks(
             if session is not None
             else []
         )
-        if shares == 0:
+        if shares > 0 and session is not None:
+            for action in data.corporate_actions:
+                if (
+                    action.symbol == "SPY"
+                    and action.known_at <= action.effective_at
+                    and session.open_at <= action.effective_at <= session.close_at
+                ):
+                    if action.kind == "CASH_DIVIDEND":
+                        cash += shares * action.value
+                    elif action.kind == "SPLIT":
+                        shares *= action.value
+                    else:
+                        raise ResearchDataError("unsupported SPY benchmark corporate action")
+        if not initial_allocation_complete:
             for quote in quotes:
                 price = quote.ask * (Decimal(1) + slip)
                 capacity = (cash - fee) / price if cash > fee else Decimal(0)
+                if capacity <= 0:
+                    initial_allocation_complete = True
+                    break
                 quantity = min(capacity, quote.ask_size)
                 if quantity > 0:
                     cash -= quantity * price + fee
-                    shares = quantity
-                    break
+                    shares += quantity
+                    if quantity == capacity:
+                        initial_allocation_complete = True
+                        break
         last_quote = quotes[-1] if quotes else None
         if shares > 0 and last_quote is None:
             equity = None

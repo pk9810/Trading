@@ -6,6 +6,9 @@ order endpoint, database access, or live `ExecuteAgent`/`AlpacaAdapter` import.
 Calling `replay()` only reads immutable local records and returns immutable
 results; it never submits an order.
 
+See `docs/research-spy-10y.md` for the separate resumable Alpaca SIP ingestion,
+chronological logistic-filter training, and one-shot terminal-holdout workflow.
+
 The package does **not** include a market dataset or performance claim. Small
 price fixtures in `tests/test_research_replay.py` test execution mechanics only
 and are not research evidence. Experiments require authentic local data with
@@ -137,6 +140,8 @@ for this replay:
 - if and only if that return is positive, create a one-share-long intent;
 - enter at the first executable SPY ask at/after **15:30:01 ET**, never the
   10:00 signal close or a 15:30:00 quote;
+- skip early-close sessions where that frozen entry time does not exist rather
+  than moving the entry to a different time;
 - schedule the regular-close exit at entry and use the last eligible bid at or
   before 16:00 ET.
 
@@ -164,8 +169,8 @@ that a strategy is profitable or deployable.
 
 `benchmark="CASH"` reports unchanged initial cash. `benchmark="SPY"` models an
 offline buy-and-hold allocation using actual SPY asks, quoted capacity, costs,
-cash residual, and daily bids. Missing SPY marks make the benchmark sample
-insufficient. `benchmark="NONE"` disables benchmarks.
+cash residual, daily bids, splits, and cash dividends. Missing SPY marks make the
+benchmark sample insufficient. `benchmark="NONE"` disables benchmarks.
 
 ## Walk-forward and lineage
 

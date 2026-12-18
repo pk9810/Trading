@@ -439,6 +439,34 @@ def test_spy_non_positive_signal_does_not_enter():
     assert result.closed_trades == ()
 
 
+def test_spy_early_close_skips_impossible_frozen_entry_time():
+    original = spy_data("101")
+    sessions = (
+        original.sessions[0],
+        replace(original.sessions[1], close_at=at(DAY, 13)),
+    )
+    manifest = in_memory_manifest(
+        "early-close",
+        MANIFEST_TIME,
+        quotes=original.quotes,
+        bars=original.bars,
+        sessions=sessions,
+        corporate_actions=(),
+        universe=original.universe,
+    )
+    data = MarketData(
+        quotes=original.quotes,
+        bars=original.bars,
+        sessions=sessions,
+        corporate_actions=(),
+        universe=original.universe,
+        manifest=manifest,
+    )
+    result = replay(data, SPYIntradayMomentumStrategy(), config())
+    assert result.fills == ()
+    assert result.closed_trades == ()
+
+
 def test_spy_missing_post_entry_close_quote_is_invalid_not_fabricated():
     data = spy_data("101")
     quotes = tuple(item for item in data.quotes if item.timestamp <= at(DAY, 15, 30, 1))
@@ -532,6 +560,59 @@ def test_corporate_actions_adjust_position_and_credit_dividend():
     assert position.stop == Decimal("47.5")
     assert result.daily_equity[-1].cash == Decimal(9010)
     assert result.daily_equity[-1].equity == Decimal(10010)
+
+
+def test_spy_benchmark_carries_partial_initial_allocation_to_later_quotes():
+    next_day = date(2024, 1, 3)
+    data = make_data(
+        [
+            quote(at(DAY, 16), bid="9.9", ask="10", ask_size="40", symbol="SPY"),
+            quote(at(next_day, 16), bid="10", ask="10", ask_size="100", symbol="SPY"),
+        ],
+        [completed_bar(at(DAY, 10), symbol="SPY")],
+        sessions=[session(DAY, "SPY"), session(next_day, "SPY")],
+    )
+    result = replay(
+        data,
+        technical(entry=lambda _bar, _history: None),
+        config(initial="1000", end=at(next_day, 16), benchmark="SPY"),
+    )
+    benchmark = result.benchmarks[0]
+    assert benchmark.daily[0].cash == Decimal(600)
+    assert benchmark.daily[0].equity == Decimal(996)
+    assert benchmark.daily[-1].cash == Decimal(0)
+    assert benchmark.daily[-1].equity == Decimal(1000)
+
+
+def test_spy_buy_and_hold_benchmark_receives_cash_dividend():
+    next_day = date(2024, 1, 3)
+    quotes = [
+        quote(at(DAY, 16), bid="100", ask="101", symbol="SPY"),
+        quote(at(next_day, 16), bid="100", ask="101", symbol="SPY"),
+    ]
+    dividend = CorporateAction(
+        symbol="SPY",
+        kind="CASH_DIVIDEND",
+        effective_at=at(next_day, 9, 30),
+        known_at=at(DAY, 12),
+        value=Decimal("0.5"),
+    )
+    data = make_data(
+        quotes,
+        [completed_bar(at(DAY, 10), symbol="SPY")],
+        sessions=[session(DAY, "SPY"), session(next_day, "SPY")],
+        actions=[dividend],
+    )
+    result = replay(
+        data,
+        technical(entry=lambda _bar, _history: None),
+        config(end=at(next_day, 16), benchmark="SPY"),
+    )
+    benchmark = result.benchmarks[0]
+    # Buying at 101 and marking at 100 loses 99.0099...; the 0.50/share
+    # dividend adds 49.50495... independently of that bid/ask cost.
+    assert benchmark.daily[-1].equity == Decimal("9950.495049504950495049504950")
+    assert benchmark.daily[-1].cash == Decimal("49.50495049504950495049504950")
 
 
 def test_walk_forward_purge_embargo_sealed_holdout_and_lineage():
