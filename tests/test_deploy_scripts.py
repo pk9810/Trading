@@ -33,6 +33,12 @@ def test_deployer_sets_thirty_second_full_market_scans():
     assert "SCAN_INTERVAL=30" in paper_env
     assert "SCAN_MAX_FLAGGED=200" in script
     assert "SCAN_MAX_FLAGGED=200" in paper_env
+    assert "FLAG_SCORE_THRESHOLD=55" in script
+    assert "FLAG_SCORE_THRESHOLD=55" in paper_env
+    assert "TOP_SETUP_SCORE_THRESHOLD=65" in script
+    assert "TOP_SETUP_SCORE_THRESHOLD=65" in paper_env
+    assert "STRATEGY_VERSION=score-55-65-paper-v1" in script
+    assert "STRATEGY_VERSION=score-55-65-paper-v1" in paper_env
 
 
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():

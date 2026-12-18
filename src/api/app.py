@@ -91,6 +91,9 @@ async def funnel():
             "scan_universe_size": settings.scan_universe_size,
             "scan_interval_sec": settings.scan_interval,
             "scan_max_flagged": settings.scan_max_flagged,
+            "flag_score_threshold": settings.flag_score_threshold,
+            "top_setup_score_threshold": settings.top_setup_score_threshold,
+            "strategy_version": settings.strategy_version,
             "full_market": settings.scan_universe_size <= 0,
         }
 
