@@ -99,6 +99,12 @@ uvicorn src.api.app:app --reload
 
 See `.env.example` for all scan, risk, execution, and scheduler settings.
 
+### Candidate coverage
+
+Each full-universe snapshot scan still publishes at most `SCAN_MAX_FLAGGED` candidates. Cooldown filtering happens before that cap, so recently analyzed leaders cannot consume empty slots. With the default 15-candidate cap, up to 10 slots prioritize eligible movers and 5 rotate through other snapshot-eligible symbols. Never-published symbols are prioritized over repeats, then the longest-waiting symbols; each published symbol keeps its 10-minute cooldown. This improves analysis coverage without increasing the candidate or market-data request ceiling and does not change the 60/70 score gates or any execution rule.
+
+`/api/analysis-feed` reports the latest timestamped score and data-rejection records, including whether each candidate came from mover selection or universe rotation.
+
 ## 24/5 sessions and execution
 
 The Alpaca adapter uses Alpaca's actual trading calendar rather than a weekday-only clock. It refreshes the cached calendar every six hours when available and fails closed when no usable calendar covers the current date.
