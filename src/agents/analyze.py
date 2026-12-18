@@ -1,10 +1,12 @@
 import asyncio
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
+from src.markets.freshness import require_recent_bars
 from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, TradeSetupRecord, async_session
 from src.models.schemas import EventType, PipelineStage, TradeEvent
@@ -34,18 +36,33 @@ class AnalyzeAgent:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=100),
                 timeout=15,
             )
+            require_recent_bars(bars, timeframe="1H")
         except Exception as e:
-            logger.warning("analyze_bars_timeout", symbol=event.symbol, error=str(e))
-            bars = []
-        setup = self.engine.score(event.symbol, bars, sector=sector)
-        setup.market = event.market
-
-        total = setup.scores.total
-        if total < settings.flag_score_threshold:
-            logger.info("setup_below_threshold", symbol=event.symbol, score=total)
+            logger.warning("analyze_bars_unavailable", symbol=event.symbol, error=str(e))
+            await self._record_data_rejection(event, str(e))
             return
 
-        self.setup_count += 1
+        setup = self.engine.score(event.symbol, bars, sector=sector)
+        setup.market = event.market
+        total = setup.scores.total
+        rejection_reason = (
+            f"Composite score {total:.2f} below required {settings.flag_score_threshold}"
+            if total < settings.flag_score_threshold
+            else None
+        )
+        status = "below_threshold" if rejection_reason else "scored"
+        latest_bar_at = max(bar.timestamp for bar in bars).isoformat()
+        payload = {
+            "scores": setup.scores.model_dump(),
+            "levels": setup.levels.model_dump(),
+            "direction": setup.direction.value,
+            "total_score": total,
+            "context": setup.context,
+            "status": status,
+            "rejection_reason": rejection_reason,
+            "timeframe": "1H",
+            "latest_bar_at": latest_bar_at,
+        }
 
         async with async_session() as session:
             record = TradeSetupRecord(
@@ -59,7 +76,7 @@ class AnalyzeAgent:
                 stop=setup.levels.stop,
                 target=setup.levels.target,
                 timeframe=setup.levels.timeframe,
-                status="scored",
+                status=status,
             )
             session.add(record)
             memo = AgentMemo(
@@ -67,14 +84,12 @@ class AnalyzeAgent:
                 stage=PipelineStage.ANALYZE.value,
                 symbol=event.symbol,
                 market=event.market.value,
-                memo=setup.memo,
-                payload={
-                    "scores": setup.scores.model_dump(),
-                    "levels": setup.levels.model_dump(),
-                    "direction": setup.direction.value,
-                    "total_score": total,
-                    "context": setup.context,
-                },
+                memo=(
+                    f"REJECTED: {rejection_reason}. {setup.memo}"
+                    if rejection_reason
+                    else setup.memo
+                ),
+                payload=payload,
             )
             session.add(memo)
             try:
@@ -84,6 +99,17 @@ class AnalyzeAgent:
                 logger.info("setup_already_recorded", symbol=event.symbol, trace_id=event.trace_id)
                 return
 
+        if rejection_reason:
+            logger.info(
+                "setup_below_threshold",
+                symbol=event.symbol,
+                score=total,
+                floor=settings.flag_score_threshold,
+                latest_bar_at=latest_bar_at,
+            )
+            return
+
+        self.setup_count += 1
         await publish_stage_event(
             self.bus,
             trace_id=event.trace_id,
@@ -98,3 +124,31 @@ class AnalyzeAgent:
             memo=setup.memo,
         )
         logger.info("setup_scored", symbol=event.symbol, score=total, direction=setup.direction.value)
+
+    async def _record_data_rejection(self, event: TradeEvent, reason: str) -> None:
+        """Persist data failures without inventing setup levels or publishing a setup."""
+        reason = reason[:500]
+        async with async_session() as session:
+            existing = await session.scalar(
+                select(AgentMemo.id).where(
+                    AgentMemo.trace_id == event.trace_id,
+                    AgentMemo.stage == PipelineStage.ANALYZE.value,
+                )
+            )
+            if existing is not None:
+                return
+            session.add(
+                AgentMemo(
+                    trace_id=event.trace_id,
+                    stage=PipelineStage.ANALYZE.value,
+                    symbol=event.symbol,
+                    market=event.market.value,
+                    memo=f"REJECTED: current analysis data unavailable. {reason}",
+                    payload={
+                        "status": "data_rejected",
+                        "rejection_reason": reason,
+                        "timeframe": "1H",
+                    },
+                )
+            )
+            await session.commit()

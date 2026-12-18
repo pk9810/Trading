@@ -10,6 +10,7 @@ from src.agents.analysts.technical import TechnicalAnalyst
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
+from src.markets.freshness import require_recent_bars
 from src.markets.registry import MarketRegistry
 from src.models.db import AgentMemo, async_session
 from src.models.schemas import AnalystReport, EventType, PipelineStage, TradeEvent
@@ -45,8 +46,9 @@ class AnalystPanel:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=100),
                 timeout=15,
             )
+            require_recent_bars(bars, timeframe="1H")
         except Exception as e:
-            logger.warning("analyst_bars_timeout", symbol=event.symbol, error=str(e))
+            logger.warning("analyst_bars_unavailable", symbol=event.symbol, error=str(e))
             bars = []
         sector = setup.get("sector") or event.payload.get("sector")
 

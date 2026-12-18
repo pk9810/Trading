@@ -80,7 +80,9 @@ async def funnel():
         flagged = await session.scalar(
             select(func.count(ScanResult.id)).where(ScanResult.status == "flagged")
         ) or 0
-        setups = await session.scalar(select(func.count(TradeSetupRecord.id))) or 0
+        setups = await session.scalar(
+            select(func.count(TradeSetupRecord.id)).where(TradeSetupRecord.status == "scored")
+        ) or 0
         return {
             "scanned": scanned,
             "flagged": flagged,
@@ -113,6 +115,11 @@ async def top_setups(limit: int = 12):
                 "target": r.target,
                 "timeframe": r.timeframe,
                 "status": r.status,
+                "rejection_reason": (
+                    f"Composite score {r.total_score:.2f} below required {settings.flag_score_threshold}"
+                    if r.status == "below_threshold"
+                    else None
+                ),
             }
             for r in rows
         ]
@@ -299,6 +306,12 @@ async def pipeline_status():
         ) or 0
         if open_trades:
             counts["monitor"] += open_trades
+        qualified_setups = await session.scalar(
+            select(func.count(TradeSetupRecord.id)).where(
+                TradeSetupRecord.created_at >= cutoff,
+                TradeSetupRecord.status == "scored",
+            )
+        ) or 0
         best = await session.scalar(
             select(func.max(TradeSetupRecord.total_score)).where(
                 TradeSetupRecord.created_at >= cutoff
@@ -308,7 +321,15 @@ async def pipeline_status():
     lit = [s for s in ui_stages if counts[s] > 0]
     active = lit[-1] if lit else "scan"
     if counts["analyze"] and counts["analysts"] == 0:
-        blocked = "Analyze scored names; waiting on specialist desks."
+        if qualified_setups:
+            blocked = "Analyze qualified names; waiting on specialist desks."
+        elif best is not None:
+            blocked = (
+                f"Recent candidates rejected below {settings.flag_score_threshold}; "
+                f"best last 3m: {best:.0f}."
+            )
+        else:
+            blocked = "Recent candidates lacked current valid hourly bars; no setup qualified."
     elif counts["analysts"] and counts["setup"] == 0:
         blocked = f"Analysts reporting; need ≥{settings.top_setup_score_threshold} to reach backtest. Best last 3m: {best:.0f}" if best else f"Analysts reporting; need ≥{settings.top_setup_score_threshold} to reach backtest."
     elif counts["setup"] and counts["risk"] == 0:
@@ -459,10 +480,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
   <div class="panel">
-    <h2>Top Setups</h2>
-    <div class="table-wrap" role="region" aria-label="Top setups" tabindex="0">
+    <h2>Analysis &amp; Qualified Setups</h2>
+    <div class="table-wrap" role="region" aria-label="Analysis and qualified setups" tabindex="0">
       <table>
-        <thead><tr><th>Symbol</th><th>Dir</th><th>Score</th><th>Entry</th><th>Target</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Dir</th><th>Score</th><th>Entry</th><th>Target</th><th>Status</th></tr></thead>
         <tbody id="top-setups"></tbody>
       </table>
     </div>
@@ -631,8 +652,9 @@ async function refresh() {
       <td>${s.total_score.toFixed(0)}/100<div class="score-bar"><div class="score-fill" style="width:${s.total_score}%"></div></div></td>
       <td>${s.entry.toFixed(2)}</td>
       <td>${s.target.toFixed(2)}</td>
+      <td class="${s.status === 'below_threshold' ? 'down' : ''}">${esc(s.status.toUpperCase())}</td>
     </tr>
-  `).join('') || '<tr><td colspan="5">No setups yet</td></tr>';
+  `).join('') || '<tr><td colspan="6">No analyzed setups yet</td></tr>';
 
   const bySymbol = {};
   for (const a of analysts) (bySymbol[a.symbol] ||= []).push(a);
