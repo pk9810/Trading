@@ -771,15 +771,16 @@ async function refresh() {
     ${(learning.journals || []).map(j => `<div style="margin-top:8px;font-size:12px;border-top:1px solid #ddd;padding-top:6px;"><strong>${esc(j.symbol)}</strong> — ${esc(j.insights || '')}</div>`).join('')}
   `;
 
-  const llmCls = llm.cap_reached ? 'risk-warn' : 'risk-safe';
+  const llmUncapped = !llm.hard_cap_enforced;
+  const llmCls = !llmUncapped && llm.cap_reached ? 'risk-warn' : 'risk-safe';
   document.getElementById('llm-panel').innerHTML = `
     <div>Month: <strong>${llm.month}</strong></div>
-    <div>Spent: <strong>$${llm.spent_usd.toFixed(4)}</strong> / $${llm.cap_usd.toFixed(2)} cap</div>
-    <div>Remaining: <strong>$${llm.remaining_usd.toFixed(4)}</strong></div>
+    <div>Estimated spend: <strong>$${llm.spent_usd.toFixed(4)}</strong>${llmUncapped ? ' (no application cap)' : ' / $' + llm.cap_usd.toFixed(2) + ' cap'}</div>
+    <div>Remaining: <strong>${llmUncapped ? 'Unlimited by application' : '$' + llm.remaining_usd.toFixed(4)}</strong></div>
     <div>Calls: <strong>${llm.call_count}</strong></div>
-    <div>Usage: <strong>${llm.usage_pct}%</strong></div>
-    <div>Status: <span class="${llmCls}">${llm.cap_reached ? 'CAP REACHED' : 'ACTIVE'}</span></div>
-    <div class="score-bar" style="margin-top:8px;"><div class="score-fill" style="width:${llm.usage_pct}%"></div></div>
+    <div>Usage: <strong>${llmUncapped ? 'Uncapped' : llm.usage_pct + '%'}</strong></div>
+    <div>Status: <span class="${llmCls}">${llmUncapped ? 'ACTIVE · NO APP CAP' : (llm.cap_reached ? 'CAP REACHED' : 'ACTIVE')}</span></div>
+    <div class="score-bar" style="margin-top:8px;"><div class="score-fill" style="width:${llmUncapped ? 0 : llm.usage_pct}%"></div></div>
   `;
 }
 

@@ -55,7 +55,7 @@ Backblaze publishes the first **10 GB of B2 storage as free**. Storage above tha
 
 Two GB is a small production allocation. Swap reduces out-of-memory failures during builds and spikes, but sustained swapping can interrupt monitoring. Check memory after deployment and deliberately upgrade to 4 GB if needed; do not treat swap as additional RAM.
 
-**Callosum is separate from hosting and B2 charges.** `LLM_MONTHLY_CAP_USD=5.0` is an internal accounting estimate enforced by the application, not a Callosum billing limit or guarantee. Alpaca credentials must belong to a paper account.
+**Callosum is separate from hosting and B2 charges.** `LLM_MONTHLY_CAP_USD=0` disables the application-side estimate cap; a positive value enables an optional internal cap. Neither setting is a Callosum billing limit or guarantee, and estimated usage accounting remains enabled. Configure provider billing alerts independently. Alpaca credentials must belong to a paper account.
 
 ## 1. Prerequisites
 

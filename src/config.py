@@ -1,4 +1,4 @@
-from pydantic import Field, field_validator
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 KIMI_MODEL = "kimi-k3.1:nvidia-b300"
@@ -47,17 +47,12 @@ class Settings(BaseSettings):
     scan_max_spread_pct: float = 0.5
     scan_max_flagged: int = Field(default=200, ge=1, le=200)
     extended_max_entry_slippage_pct: float = Field(default=0.5, gt=0, le=2.0)
-    llm_monthly_cap_usd: float = Field(default=5.0, le=5.0)
+    # Zero disables only the application-side estimate cap. Provider limits,
+    # usage accounting, and billing-error handling remain independent.
+    llm_monthly_cap_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     llm_learn_model: str = KIMI_MODEL
     llm_committee_model: str = KIMI_MODEL
     llm_analyst_model: str = KIMI_MODEL
-
-    @field_validator("llm_monthly_cap_usd")
-    @classmethod
-    def enforce_llm_cap(cls, v: float) -> float:
-        if v > 5.0:
-            return 5.0
-        return max(0.0, v)
 
     @property
     def is_paper(self) -> bool:

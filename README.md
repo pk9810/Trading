@@ -78,7 +78,7 @@ uvicorn src.api.app:app --reload
 | `LLM_ANALYST_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for analyst enrichment |
 | `LLM_COMMITTEE_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for committee decisions |
 | `LLM_LEARN_MODEL` | `kimi-k3.1:nvidia-b300` | Model ID for post-trade journals |
-| `LLM_MONTHLY_CAP_USD` | `5.0` | Shared monthly accounting cap, limited to $5 |
+| `LLM_MONTHLY_CAP_USD` | `0` | Application-side monthly estimate cap; `0` disables the cap, while a positive value enables it. Usage tracking remains enabled |
 | `ALPACA_API_KEY` | — | Alpaca market data and trading key |
 | `ALPACA_SECRET_KEY` | — | Alpaca secret key |
 | `ALPACA_PAPER` | `true` | Use Alpaca paper trading |
