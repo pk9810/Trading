@@ -95,7 +95,7 @@ rsync -az --delete \
   --exclude='/.ruff_cache/' \
   --exclude='/.mypy_cache/' \
   --exclude='.DS_Store' \
-  -e 'tailscale ssh' \
+  -e "$ROOT/deploy/tailscale-rsync-ssh.sh" \
   "$ROOT/" "$DEPLOY_USER@$DEPLOY_HOST:/opt/ai-trader/app/"
 
 # Secrets cross stdin, never command-line arguments. The file is outside the
