@@ -154,7 +154,7 @@ Rejected broker orders retain their failure status. The adapter never removes pr
 
 The production deployment uses a DigitalOcean droplet, Terraform, Docker Compose, Tailscale Serve/SSH, Backblaze B2 backups, and GitHub Actions. Follow [docs/deployment-digitalocean.md](docs/deployment-digitalocean.md) for setup, private dashboard access, validation, backups, restart recovery, and rollback.
 
-- One continuous worker runs 24/5 with `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=false`, using the holiday-aware sessions and execution safeguards above without submitting new entries.
+- One continuous worker runs 24/5 with `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=true`. It may submit new **paper** entries only after fresh-quote, eligibility, committee, risk, sizing, and execution checks all pass; live trading remains disabled.
 - The web container binds only to `127.0.0.1:8000`; Tailscale Serve provides tailnet-only HTTPS. Funnel is not used.
 - PostgreSQL and Redis have no host port mappings and use persistent volumes.
 - DigitalOcean, Backblaze, Tailscale, Alpaca, Callosum, SSH, and database credentials remain outside Git and container images.

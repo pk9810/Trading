@@ -117,8 +117,8 @@ ALPACA_API_KEY=$ALPACA_API_KEY
 ALPACA_SECRET_KEY=$ALPACA_SECRET_KEY
 ALPACA_PAPER=true
 TRADING_MODE=paper
-# Safe default: persist intents without submitting any new entry order.
-ORDER_SUBMISSION_ENABLED=false
+# Submission-enabled paper release: eligible entries may go to Alpaca paper only.
+ORDER_SUBMISSION_ENABLED=true
 STRATEGY_VERSION=integrity-v1
 QUOTE_MAX_AGE_SECONDS=900
 EXTENDED_MAX_ENTRY_SLIPPAGE_PCT=$extended_max_entry_slippage_pct

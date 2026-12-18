@@ -4,15 +4,23 @@ import subprocess
 from pathlib import Path
 
 
-def test_deployer_explicitly_preserves_shadow_paper_mode():
+def test_deployer_explicitly_enables_paper_submission_without_live_trading():
     script = (
         Path(__file__).resolve().parents[1] / "deploy" / "deploy.sh"
     ).read_text()
 
     assert "TRADING_MODE=paper" in script
     assert "ALPACA_PAPER=true" in script
-    assert "ORDER_SUBMISSION_ENABLED=false" in script
-    assert "ORDER_SUBMISSION_ENABLED=true" not in script
+    assert "ORDER_SUBMISSION_ENABLED=true" in script
+    assert "ORDER_SUBMISSION_ENABLED=false" not in script
+    assert "TRADING_MODE=live" not in script
+    assert "ALPACA_PAPER=false" not in script
+
+    launcher = (
+        Path(__file__).resolve().parents[1] / "deploy" / "remote-start.sh"
+    ).read_text()
+    assert 'data.get("execution_mode") == "paper"' in launcher
+    assert 'data.get("order_submission_enabled") is True' in launcher
 
 
 def test_backup_script_uses_aws_cli_v1_compatible_pager_setting():

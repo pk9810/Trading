@@ -238,7 +238,7 @@ Add repository configuration variables, because the job-level deployment gate mu
 - `DEPLOY_ENABLED=false` until every infrastructure check above is complete
 - Optional: `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT=0.5`. This is the maximum adverse percentage difference between the approved setup entry and the extended-hours limit price; the application accepts values greater than 0 and at most 2. If unset, deployment writes `0.5`.
 
-The generated application environment explicitly sets `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=false`. In shadow mode the worker can scan, evaluate, and persist execution intents, but it does not submit new entry orders. Recovery may cancel stale entry orders, and monitoring may cancel related orders or submit risk-reducing paper exits to flatten/reconcile pre-existing positions; these are not new entries. Do not enable submission by editing the VM file: enablement requires a separately reviewed paper-parity code/deployment change and never permits live trading.
+The generated application environment explicitly sets `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=true`. This submission-enabled paper release may place new **Alpaca paper** entries after fresh-quote, eligibility, committee, risk, sizing, and execution checks all pass. Recovery may cancel stale entry orders, and monitoring may cancel related orders or submit risk-reducing paper exits to flatten/reconcile positions. Never enable submission by editing only the VM file: use a reviewed code/deployment change so the setting persists. Live trading remains prohibited.
 
 Keep the database password stable across normal deploys. The PostgreSQL image uses `POSTGRES_PASSWORD` to initialize a new volume; changing only GitHub/.env later does not change an existing database role password.
 
@@ -255,7 +255,7 @@ After pushing the deployment files to `main`, set `DEPLOY_ENABLED=true`. Run **V
 
 Take and verify a PostgreSQL backup before starting a revision containing this integrity release. Startup uses `create_all` for the new `execution_intents` and `risk_reservations` tables, then applies additive-only `ALTER TABLE ... ADD COLUMN` statements for new nullable trade lineage/accounting fields. It does not drop or rewrite existing trades. Existing open trades still require broker-fill reconciliation; nullable new fields are not backfilled with quotes, current timestamps, or estimated PnL.
 
-After startup, inspect the schema and logs before allowing any future submission-enabled release. Confirm both new tables, the added `trades` columns, exactly one worker, and no migration errors. Do not manually populate missing fill timestamps, prices, quantities, or PnL to make old rows appear complete.
+After startup, inspect the schema and logs before relying on submission-enabled operation. Confirm both new tables, the added `trades` columns, exactly one worker, and no migration errors. Do not manually populate missing fill timestamps, prices, quantities, or PnL to make old rows appear complete.
 
 Subsequent pushes to `main` deploy only when `DEPLOY_ENABLED=true` and environment approval passes. Set it to `false` to freeze application deployments without stopping the existing worker.
 
@@ -278,7 +278,7 @@ cd /opt/ai-trader/app/deploy
 docker compose --env-file ../.env -f compose.yaml ps
 test "$(docker compose --env-file ../.env -f compose.yaml ps --status running -q worker | wc -l)" -eq 1
 docker compose --env-file ../.env -f compose.yaml exec -T worker \
-  python -c 'from src.config import settings; assert settings.is_paper and settings.alpaca_paper and not settings.order_submission_enabled; print("paper shadow safeguards verified")'
+  python -c 'from src.config import settings; assert settings.is_paper and settings.alpaca_paper and settings.order_submission_enabled; print("paper submission safeguards verified")'
 sudo systemctl list-timers ai-trader-backup.timer
 sudo systemctl status ai-trader-backup.service --no-pager
 sudo -n ls -l /opt/ai-trader/backups
@@ -332,7 +332,7 @@ https://ai-trader-paper.YOUR-TAILNET.ts.net/health
 https://ai-trader-paper.YOUR-TAILNET.ts.net/dashboard
 ```
 
-The health response must include `"mode":"paper"`, `"execution_mode":"shadow"`, and `"order_submission_enabled":false`. If broker PnL is unavailable, `/api/pnl` returns HTTP 503 and the dashboard displays **PnL unavailable**, not zeroes or a database estimate. Disconnect Tailscale on the browser device and confirm the dashboard becomes unreachable; reconnect and confirm it returns. Disconnecting the browser does not stop the droplet worker. From outside the tailnet, the public IPv4 must not respond on ports `443`, `8000`, `5432`, or `6379`.
+The health response must include `"mode":"paper"`, `"execution_mode":"paper"`, and `"order_submission_enabled":true`. If broker PnL is unavailable, `/api/pnl` returns HTTP 503 and the dashboard displays **PnL unavailable**, not zeroes or a database estimate. Disconnect Tailscale on the browser device and confirm the dashboard becomes unreachable; reconnect and confirm it returns. Disconnecting the browser does not stop the droplet worker. From outside the tailnet, the public IPv4 must not respond on ports `443`, `8000`, `5432`, or `6379`.
 
 Useful logs:
 
@@ -345,7 +345,7 @@ sudo journalctl -u tailscale-serve.service --since today --no-pager
 
 Watch for `entry_cancel_unconfirmed`, `alpaca_cancel_unconfirmed`, `execute_uncertain_entry_cleanup`, and `extended_close_not_filled`. If cancellation or cleanup fails, inspect the Alpaca paper account's open orders and positions before replaying any event or deploying again; an ambiguous order can fill after the last API response. Do not create a duplicate database trade to make the dashboard agree with the broker.
 
-If memory remains under pressure or swap is continually active, take a verified backup and deliberately resize to `s-2vcpu-4gb` after reviewing the current price and plan. Under the default shadow configuration the worker places no new entry orders, while existing-position reconciliation and risk-reducing exits remain active. Only a separately reviewed submission-enabled paper release may place new **paper** entries under the deterministic risk and execution rules. Callosum failures still make committee decisions fail closed; learning remains evidence-only.
+If memory remains under pressure or swap is continually active, take a verified backup and deliberately resize to `s-2vcpu-4gb` after reviewing the current price and plan. This submission-enabled release may place new **paper** entries only under the deterministic risk and execution rules; it never enables live trading. Callosum failures still make committee decisions fail closed; learning remains evidence-only.
 
 ## 8. Restart recovery
 
