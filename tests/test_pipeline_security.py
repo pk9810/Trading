@@ -136,8 +136,9 @@ class TestConfigSafetyDefaults:
         assert s.scan_batch_size == 0
         assert s.scan_universe_size == 0
         assert s.scan_max_flagged == 200
-        assert s.flag_score_threshold == 60
-        assert s.top_setup_score_threshold == 70
+        assert s.flag_score_threshold == 55
+        assert s.top_setup_score_threshold == 65
+        assert s.strategy_version == "score-55-65-paper-v1"
 
 
 class TestBacktestGate:

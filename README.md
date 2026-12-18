@@ -86,7 +86,9 @@ uvicorn src.api.app:app --reload
 | `REDIS_URL` | local Redis | Redis event-bus URL |
 | `TRADING_MODE` | `paper` | Documented deployments are paper-only; the worker launcher refuses live mode |
 | `ORDER_SUBMISSION_ENABLED` | `false` | Persist shadow intents without new entries; separate review required before paper submission |
-| `STRATEGY_VERSION` | `integrity-v1` | Lineage recorded with execution/trade configuration |
+| `STRATEGY_VERSION` | `score-55-65-paper-v1` | Lineage recorded with execution/trade configuration |
+| `FLAG_SCORE_THRESHOLD` | `55` | Minimum composite score for analyst review in the paper experiment |
+| `TOP_SETUP_SCORE_THRESHOLD` | `65` | Minimum composite score for historical validation in the paper experiment |
 | `QUOTE_MAX_AGE_SECONDS` | `900` | Maximum quote age, additionally capped at 15 minutes |
 | `SCAN_INTERVAL` | `30` | Delay between full-universe snapshot scans; snapshots use 100-symbol batches |
 | `RISK_PER_TRADE` | `0.01` | Maximum risk per trade |
@@ -101,7 +103,7 @@ See `.env.example` for all scan, risk, execution, and scheduler settings.
 
 ### Candidate coverage
 
-Each full-universe snapshot scan publishes at most `SCAN_MAX_FLAGGED` candidates, with a default and enforced maximum of 200. Cooldown filtering and explicitly stale snapshot-activity deferral happen before that cap, so recently analyzed leaders and names with previous-session minute bars cannot consume useful slots. Up to 195 slots prioritize eligible movers and 5 are reserved for other snapshot-eligible symbols; unused mover capacity backfills the rotation without exceeding 200 total. Never-published symbols are prioritized over repeats, then the longest-waiting symbols, with mover strength as the tie-breaker so near-movers precede arbitrary flat names. Each published symbol keeps its 10-minute cooldown, and AnalyzeAgent still performs the authoritative hourly-bar freshness check. Alpaca data-response rate headers can lower the actual candidate count to preserve capacity for the next snapshot scan and 20 downstream data requests; the live budget can never raise the 200-candidate hard cap. The 60/70 score gates and execution rules are unchanged.
+Each full-universe snapshot scan publishes at most `SCAN_MAX_FLAGGED` candidates, with a default and enforced maximum of 200. Cooldown filtering and explicitly stale snapshot-activity deferral happen before that cap, so recently analyzed leaders and names with previous-session minute bars cannot consume useful slots. Up to 195 slots prioritize eligible movers and 5 are reserved for other snapshot-eligible symbols; unused mover capacity backfills the rotation without exceeding 200 total. Never-published symbols are prioritized over repeats, then the longest-waiting symbols, with mover strength as the tie-breaker so near-movers precede arbitrary flat names. Each published symbol keeps its 10-minute cooldown, and AnalyzeAgent still performs the authoritative hourly-bar freshness check. Alpaca data-response rate headers can lower the actual candidate count to preserve capacity for the next snapshot scan and 20 downstream data requests; the live budget can never raise the 200-candidate hard cap. The paper experiment uses 55/65 score gates under the distinct `score-55-65-paper-v1` lineage; freshness, risk, committee, and execution rules are unchanged. Lower scores increase downstream evaluation coverage but do not guarantee order submission.
 
 `/api/analysis-feed` reports the latest timestamped score and data-rejection records, including whether each candidate came from mover selection or universe rotation.
 

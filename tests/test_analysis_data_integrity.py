@@ -123,6 +123,7 @@ def _setup(total: float) -> TradeSetup:
 def _agent(monkeypatch, bars, database):
     agent = AnalyzeAgent(MarketRegistry(), EventBus())
     monkeypatch.setattr(agent.registry, "get", lambda _market: _Adapter(bars))
+    monkeypatch.setattr("src.agents.analyze.settings.flag_score_threshold", 55)
     monkeypatch.setattr("src.agents.analyze.async_session", database.session)
     return agent
 
@@ -159,7 +160,7 @@ async def test_below_threshold_score_is_visible_but_does_not_advance(monkeypatch
     async def publish(*_args, **kwargs):
         published.append(kwargs)
 
-    monkeypatch.setattr(agent.engine, "score", lambda *_args, **_kwargs: _setup(59))
+    monkeypatch.setattr(agent.engine, "score", lambda *_args, **_kwargs: _setup(54))
     monkeypatch.setattr("src.agents.analyze.publish_stage_event", publish)
     await agent.handle(_event())
 
@@ -167,14 +168,14 @@ async def test_below_threshold_score_is_visible_but_does_not_advance(monkeypatch
     assert agent.setup_count == 0
     assert len(database.records) == 1
     assert database.records[0].status == "below_threshold"
-    assert database.records[0].total_score == 59
+    assert database.records[0].total_score == 54
     assert database.memos[0].payload["status"] == "below_threshold"
-    assert "below required 60" in database.memos[0].payload["rejection_reason"]
+    assert "below required 55" in database.memos[0].payload["rejection_reason"]
     assert "latest_bar_at" in database.memos[0].payload
 
 
 @pytest.mark.asyncio
-async def test_qualifying_score_still_publishes_with_unchanged_threshold(monkeypatch):
+async def test_qualifying_score_publishes_at_configured_threshold(monkeypatch):
     database = _MemoryDatabase()
     agent = _agent(monkeypatch, _bars(datetime.now(UTC)), database)
     published = []
@@ -182,7 +183,7 @@ async def test_qualifying_score_still_publishes_with_unchanged_threshold(monkeyp
     async def publish(*_args, **kwargs):
         published.append(kwargs)
 
-    monkeypatch.setattr(agent.engine, "score", lambda *_args, **_kwargs: _setup(60))
+    monkeypatch.setattr(agent.engine, "score", lambda *_args, **_kwargs: _setup(55))
     monkeypatch.setattr("src.agents.analyze.publish_stage_event", publish)
     await agent.handle(_event())
 
