@@ -75,9 +75,64 @@ def _capture_tasks(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_learning_catch_up_failure_does_not_block_recovery_or_monitor_tasks(monkeypatch):
+async def test_blocked_learning_does_not_delay_recovery_or_initial_protection(monkeypatch):
+    worker, _calls = _worker()
+    init_db = AsyncMock()
+    restore_rules = AsyncMock()
+    monkeypatch.setattr("src.main.init_db", init_db)
+    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
+    monkeypatch.setattr(main_module.settings, "monitor_interval", 0)
+    monkeypatch.setattr(main_module.settings, "alpaca_stream_enabled", False)
+    _capture_tasks(monkeypatch)
+
+    order = []
+    learning_started = asyncio.Event()
+    release_learning = asyncio.Event()
+    worker.bus.connect.side_effect = lambda: order.append("connect")
+    worker.execute.recover.side_effect = lambda: order.append("recover")
+    worker.monitor.reconcile_open_trades.side_effect = lambda: order.append("reconcile")
+
+    async def blocked_catch_up():
+        order.append("learning")
+        learning_started.set()
+        await release_learning.wait()
+        raise RuntimeError("learning unavailable")
+
+    async def learning_loop():
+        await Orchestrator._learning_loop(worker)
+
+    worker.learn.catch_up.side_effect = blocked_catch_up
+    worker._learning_loop = learning_loop
+    start_task = asyncio.create_task(Orchestrator.start(worker))
+    try:
+        await asyncio.wait_for(learning_started.wait(), timeout=1)
+
+        # The sole cursor-equipped catch-up is blocked, yet all critical startup
+        # work has completed. No uncursored restore or second catch-up competes.
+        assert order == ["connect", "recover", "reconcile", "learning"]
+        assert restore_rules.await_count == 0
+        assert worker.learn.catch_up.await_count == 1
+        assert worker.execute.recover.await_count == 1
+        assert worker.monitor.reconcile_open_trades.await_count == 1
+        assert worker.bus.consume.await_count == 2
+        assert worker.bus.ensure_group.await_count == 1
+        assert worker._running is True
+
+        release_learning.set()
+        worker._running = False
+        # The supervised loop contains the learning failure and startup finishes.
+        await asyncio.wait_for(start_task, timeout=1)
+        assert worker.learn.catch_up.await_count == 1
+    finally:
+        release_learning.set()
+        worker._running = False
+        start_task.cancel()
+        await asyncio.gather(start_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_startup_does_not_run_a_synchronous_learning_pass(monkeypatch):
     worker, calls = _worker()
-    worker.learn.catch_up.side_effect = RuntimeError("corrupt learning state")
     init_db = AsyncMock()
     restore_rules = AsyncMock()
     monkeypatch.setattr("src.main.init_db", init_db)
@@ -87,8 +142,8 @@ async def test_learning_catch_up_failure_does_not_block_recovery_or_monitor_task
     await Orchestrator.start(worker)
 
     assert init_db.await_count == 1
-    assert restore_rules.await_count == 1
-    assert worker.learn.catch_up.await_count == 1
+    assert restore_rules.await_count == 0
+    assert worker.learn.catch_up.await_count == 0
     assert worker.bus.connect.await_count == 1
     assert worker.execute.recover.await_count == 1
     assert worker.monitor.reconcile_open_trades.await_count == 1
@@ -101,42 +156,16 @@ async def test_learning_catch_up_failure_does_not_block_recovery_or_monitor_task
 
 
 @pytest.mark.asyncio
-async def test_rule_restore_failure_isolated_from_recovery_and_protection(monkeypatch):
-    worker, calls = _worker()
-    init_db = AsyncMock()
-    restore_rules = AsyncMock(side_effect=RuntimeError("rule database unavailable"))
-    monkeypatch.setattr("src.main.init_db", init_db)
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
-    tasks = _capture_tasks(monkeypatch)
-
-    await Orchestrator.start(worker)
-
-    assert restore_rules.await_count == 1
-    # The two learning steps share one failure domain; neither is retried in a
-    # tight startup loop and neither installs a fallback approval path.
-    assert worker.learn.catch_up.await_count == 0
-    assert worker.bus.connect.await_count == 1
-    assert worker.execute.recover.await_count == 1
-    assert worker.monitor.reconcile_open_trades.await_count == 1
-    assert calls == {"scan": 1, "monitor": 1}
-    assert len(tasks) == 6
-    assert all(task.done() for task in tasks)
-
-
-@pytest.mark.asyncio
 async def test_database_initialization_remains_an_essential_startup_failure(monkeypatch):
     worker, _calls = _worker()
     init_db = AsyncMock(side_effect=RuntimeError("database unavailable"))
-    restore_rules = AsyncMock()
     monkeypatch.setattr("src.main.init_db", init_db)
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
     tasks = _capture_tasks(monkeypatch)
 
     with pytest.raises(RuntimeError, match="database unavailable"):
         await Orchestrator.start(worker)
 
     assert init_db.await_count == 1
-    assert restore_rules.await_count == 0
     assert worker.learn.catch_up.await_count == 0
     assert worker.bus.connect.await_count == 0
     assert worker.execute.recover.await_count == 0
@@ -149,17 +178,14 @@ async def test_bus_connection_remains_an_essential_startup_failure(monkeypatch):
     worker, _calls = _worker()
     worker.bus.connect.side_effect = ConnectionError("redis unavailable")
     init_db = AsyncMock()
-    restore_rules = AsyncMock()
     monkeypatch.setattr("src.main.init_db", init_db)
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
     tasks = _capture_tasks(monkeypatch)
 
     with pytest.raises(ConnectionError, match="redis unavailable"):
         await Orchestrator.start(worker)
 
     assert init_db.await_count == 1
-    assert restore_rules.await_count == 1
-    assert worker.learn.catch_up.await_count == 1
+    assert worker.learn.catch_up.await_count == 0
     assert worker.bus.connect.await_count == 1
     assert worker.execute.recover.await_count == 0
     assert worker.monitor.reconcile_open_trades.await_count == 0
@@ -172,7 +198,6 @@ async def test_start_retains_tasks_and_stop_awaits_consumer_before_redis_close(
 ):
     worker, _calls = _worker()
     monkeypatch.setattr("src.main.init_db", AsyncMock())
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", AsyncMock())
     consume_started = asyncio.Event()
     consume_cancelled = asyncio.Event()
     close_order = []
@@ -216,33 +241,34 @@ async def test_start_retains_tasks_and_stop_awaits_consumer_before_redis_close(
 
 
 @pytest.mark.asyncio
-async def test_stop_between_restore_and_catch_up_blocks_the_next_startup_await(
-    monkeypatch,
-):
+async def test_stop_during_bus_connection_blocks_remaining_startup(monkeypatch):
     worker, _calls = _worker()
     monkeypatch.setattr("src.main.init_db", AsyncMock())
-    restore_started = asyncio.Event()
-    restore_cancelled = asyncio.Event()
+    connection_started = asyncio.Event()
+    connection_cancelled = asyncio.Event()
 
-    async def restore_rules():
-        restore_started.set()
+    async def connect():
+        connection_started.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            restore_cancelled.set()
+            connection_cancelled.set()
             # Deliberately suppress cancellation to exercise the individual gate
-            # between restore_rules() and learn.catch_up().
+            # before group creation, recovery, and protective reconciliation.
             return
 
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
+    worker.bus.connect.side_effect = connect
     start_task = asyncio.create_task(Orchestrator.start(worker))
     try:
-        await asyncio.wait_for(restore_started.wait(), timeout=1)
+        await asyncio.wait_for(connection_started.wait(), timeout=1)
         await asyncio.wait_for(Orchestrator.stop(worker), timeout=1)
         await asyncio.wait_for(start_task, timeout=1)
-        assert restore_cancelled.is_set()
+        assert connection_cancelled.is_set()
+        assert worker.bus.connect.await_count == 1
+        assert worker.bus.ensure_group.await_count == 0
+        assert worker.execute.recover.await_count == 0
+        assert worker.monitor.reconcile_open_trades.await_count == 0
         assert worker.learn.catch_up.await_count == 0
-        assert worker.bus.connect.await_count == 0
         assert worker.bus.consume.await_count == 0
         assert worker._consumer_task is None
         assert worker._stopped and worker._stop_requested
@@ -259,7 +285,6 @@ async def test_direct_stop_cancels_paused_start_and_duplicate_lifecycle_calls(
 ):
     worker, _calls = _worker()
     monkeypatch.setattr("src.main.init_db", AsyncMock())
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", AsyncMock())
     recover_started = asyncio.Event()
     recover_cancelled = asyncio.Event()
 
@@ -323,7 +348,6 @@ async def test_consumer_failure_cancels_siblings_and_cleans_up_before_raising(
 ):
     worker, _calls = _worker()
     monkeypatch.setattr("src.main.init_db", AsyncMock())
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", AsyncMock())
     scan_started = asyncio.Event()
     monitor_started = asyncio.Event()
     siblings_cancelled = []
@@ -418,7 +442,6 @@ async def test_sigterm_sets_permanent_gate_before_suppressed_recovery_cancellati
 ):
     worker, _calls = _worker()
     monkeypatch.setattr("src.main.init_db", AsyncMock())
-    monkeypatch.setattr("src.learning.adaptive.restore_rules", AsyncMock())
     recover_started = asyncio.Event()
     recover_cancelled = asyncio.Event()
 

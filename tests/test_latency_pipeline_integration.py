@@ -91,6 +91,26 @@ def test_bus_observer_finishes_success_only_after_ack():
     assert observer._states == {}
 
 
+def test_bus_observer_records_queue_wait_for_production_naive_utc_event():
+    metrics = LatencyObserver()
+    observer = LatencyEventObserver(metrics)
+    event = _event()
+    assert event.timestamp.tzinfo is None  # TradeEvent's production datetime.utcnow shape
+    details = _details(event)
+
+    observer("dequeue", details)
+    observer("start", details)
+    observer("end", {**details, "success": True})
+    observer("ack", {**details, "result": True})
+
+    snapshot = metrics.snapshot()
+    queue_wait = snapshot["records"][0]["queue_wait_seconds"]
+    assert queue_wait is not None
+    assert queue_wait >= 0.0
+    assert snapshot["stages"]["analysts"]["queue_wait_seconds"]["count"] == 1
+    assert snapshot["counters"]["invalid_timestamp"] == 0
+
+
 def test_bus_observer_failure_is_payload_free_and_redelivery_is_counted_once():
     metrics = LatencyObserver()
     observer = LatencyEventObserver(metrics)

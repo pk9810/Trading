@@ -100,18 +100,9 @@ class Orchestrator:
         try:
             await init_db()
             self._ensure_start_allowed()
-            from src.learning.adaptive import restore_rules
-
-            try:
-                await restore_rules()
-                self._ensure_start_allowed()
-                await self.learn.catch_up()
-            except Exception as exc:  # noqa: BLE001
-                # Learning restores evidence only. It must never prevent bus
-                # recovery, exact-order reconciliation, or protective monitoring.
-                # No learned-rule or approval fallback is installed on failure.
-                logger.error("startup_learning_failed", error=str(exc))
-            self._ensure_start_allowed()
+            # Historical learning stays on the supervised, cursor-equipped loop
+            # below. Bus recovery and protective reconciliation must not await it,
+            # and startup must not launch a competing uncursored restore.
             await self.bus.connect()
             self._ensure_start_allowed()
             # The independent learning group must exist before recovery or scans

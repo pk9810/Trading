@@ -144,7 +144,7 @@ def test_nearest_rank_percentiles_over_one_through_one_hundred():
     assert stats["mean"] == 50.5
 
 
-def test_timestamp_validation_future_clamp_and_timezone_conversion():
+def test_timestamp_validation_naive_utc_future_clamp_and_timezone_conversion():
     metrics = observer()
 
     valid = metrics.record_stage(
@@ -170,11 +170,14 @@ def test_timestamp_validation_future_clamp_and_timezone_conversion():
 
     assert valid.queue_wait_seconds == 2.0
     assert valid.published_at == WALL_NOW - timedelta(seconds=2)
-    assert naive.queue_wait_seconds is None
-    assert naive.published_at is None
+    assert naive.queue_wait_seconds == 2.0
+    assert naive.published_at == valid.published_at
     assert future.queue_wait_seconds == 0.0
     assert malformed.queue_wait_seconds is None
-    assert metrics.snapshot()["counters"]["invalid_timestamp"] == 3
+    assert malformed.published_at is None
+    # Future clamping and malformed input remain invalid; naive production UTC
+    # is normalized and must not increment the counter.
+    assert metrics.snapshot()["counters"]["invalid_timestamp"] == 2
 
 
 def test_local_durations_do_not_read_wall_clock():

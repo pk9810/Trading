@@ -32,7 +32,11 @@ async def startup():
     await init_db()
     from src.learning.adaptive import restore_rules
 
-    await restore_rules()
+    try:
+        await restore_rules(persist_replay=False)
+    except Exception as exc:  # noqa: BLE001
+        # Learning evidence is nonessential to serving the read-only dashboard.
+        logger.error("startup_learning_failed", error=str(exc))
     await bus.connect()
 
 
@@ -70,6 +74,7 @@ async def latency():
 
 @app.get("/api/scan-feed")
 async def scan_feed(limit: int = 20):
+    limit = max(1, min(limit, 200))
     async with async_session() as session:
         result = await session.execute(
             select(ScanResult).order_by(desc(ScanResult.scanned_at)).limit(limit)
@@ -116,6 +121,7 @@ async def funnel():
 
 @app.get("/api/top-setups")
 async def top_setups(limit: int = 12):
+    limit = max(1, min(limit, 200))
     async with async_session() as session:
         result = await session.execute(
             select(TradeSetupRecord)
@@ -198,6 +204,7 @@ async def analysis_feed(limit: int = 40):
 
 @app.get("/api/analysts")
 async def analyst_desk(limit: int = 36):
+    limit = max(1, min(limit, 200))
     roles = ("news", "fundamental", "technical", "quant", "bull", "bear")
     async with async_session() as session:
         result = await session.execute(
@@ -297,7 +304,7 @@ async def pnl_summary():
 async def active_trades():
     async with async_session() as session:
         result = await session.execute(
-            select(TradeRecord).where(TradeRecord.status == "open")
+            select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
         )
         rows = result.scalars().all()
         trades = []
@@ -305,10 +312,15 @@ async def active_trades():
             from src.models.schemas import MarketType
 
             adapter = registry.get(MarketType(r.market))
-            quote = await adapter.get_quote(r.symbol)
-            pnl = (quote.price - r.entry_price) / r.entry_price * 100
-            if r.direction == "SHORT":
-                pnl = -pnl
+            quote = None
+            pnl = None
+            try:
+                quote = await adapter.get_quote(r.symbol)
+                pnl = (quote.price - r.entry_price) / r.entry_price * 100
+                if r.direction == "SHORT":
+                    pnl = -pnl
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("active_trade_quote_unavailable", symbol=r.symbol, error=str(exc))
             risk = abs(r.entry_price - r.stop_loss)
             reward = abs(r.target_price - r.entry_price)
             rr = reward / risk if risk > 0 else 0
@@ -352,11 +364,12 @@ async def active_trades():
                     "symbol": r.symbol,
                     "market": r.market,
                     "direction": r.direction,
+                    "status": r.status,
                     "entry": r.entry_price,
-                    "current": quote.price,
+                    "current": quote.price if quote else None,
                     "stop": r.stop_loss,
                     "target": r.target_price,
-                    "pnl_pct": round(pnl, 2),
+                    "pnl_pct": round(pnl, 2) if pnl is not None else None,
                     "risk_reward": round(rr, 1),
                     "timeframe": "1H",
                     "thesis": payload.get("thesis") or (committee.memo if committee else ""),
@@ -497,7 +510,9 @@ async def pipeline_status():
             elif stage == "execute":
                 execution_events += n
         open_trades = await session.scalar(
-            select(func.count(TradeRecord.id)).where(TradeRecord.status == "open")
+            select(func.count(TradeRecord.id)).where(
+                TradeRecord.status.in_(("open", "reconcile"))
+            )
         ) or 0
         if open_trades:
             counts["monitor"] += open_trades
@@ -548,6 +563,8 @@ async def pipeline_status():
         "active": active,
         "blocked": blocked,
         "mode": settings.trading_mode,
+        "execution_mode": "paper" if settings.order_submission_enabled else "shadow",
+        "order_submission_enabled": settings.order_submission_enabled,
     }
 
 
@@ -658,9 +675,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div style="font-size:12px;margin-top:4px;">BUILT WITH CLAUDE CODE · v1.0</div>
   </div>
   <div class="meta">
-    <div><span class="status-dot"></span>ACTIVE</div>
+    <div><span class="status-dot"></span><span id="refresh-status">STARTING</span></div>
     <div id="mode">MODE: PAPER</div>
-    <div id="timestamp"></div>
+    <div id="timestamp">LAST FULL UPDATE: NONE</div>
   </div>
 </div>
 
@@ -754,10 +771,34 @@ const STAGES = [
   {id: 'learn', label: 'LEARN'},
 ];
 
+const FETCH_TIMEOUT_MS = 8000;
 async function fetchJSON(url) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(`${url} returned HTTP ${r.status}`);
-  return r.json();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const r = await fetch(url, {signal: controller.signal});
+    if (!r.ok) throw new Error(`${url} returned HTTP ${r.status}`);
+    return await r.json();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function loadSection(url, render, renderUnavailable = false) {
+  try {
+    render(await fetchJSON(url));
+    return true;
+  } catch (error) {
+    console.error(`Dashboard section failed: ${url}`, error);
+    if (renderUnavailable) {
+      try {
+        render(null);
+      } catch (renderError) {
+        console.error(`Dashboard unavailable-state rendering failed: ${url}`, renderError);
+      }
+    }
+    return false;
+  }
 }
 
 function fmtPct(v) {
@@ -847,190 +888,201 @@ function selectView(view) {
 document.getElementById('overview-tab').addEventListener('click', () => selectView('overview'));
 document.getElementById('research-tab').addEventListener('click', () => selectView('research'));
 
+let lastSuccessfulRefresh = null;
+function updateRefreshHealth(results) {
+  const succeeded = results.filter(Boolean).length;
+  const fullSuccess = succeeded === results.length;
+  if (fullSuccess) lastSuccessfulRefresh = new Date();
+  document.getElementById('refresh-status').textContent = fullSuccess
+    ? 'ACTIVE'
+    : (succeeded > 0 ? `DEGRADED · ${succeeded}/${results.length} SECTIONS` : 'STALE');
+  const stamp = lastSuccessfulRefresh
+    ? lastSuccessfulRefresh.toISOString().slice(0,19) + 'Z'
+    : 'NONE';
+  document.getElementById('timestamp').textContent =
+    (fullSuccess ? 'UPDATED: ' : 'LAST FULL UPDATE: ') + stamp;
+}
+
 async function refreshDashboard() {
-  document.getElementById('timestamp').textContent = new Date().toISOString().slice(0,19) + 'Z';
-
-  // PnL can be unavailable when the authoritative broker ledger cannot be
-  // loaded. Keep the rest of the dashboard live and never render that as zero.
-  const pnlRequest = fetchJSON('/api/pnl').catch(() => null);
-  const researchRequest = fetchJSON('/api/research-analysis').catch(() => null);
-  const [funnel, scans, setups, analysts, trades, risk, learning, llm, pipeline, pnl, research] = await Promise.all([
-    fetchJSON('/api/funnel'),
-    fetchJSON('/api/scan-feed'),
-    fetchJSON('/api/top-setups'),
-    fetchJSON('/api/analysts'),
-    fetchJSON('/api/active-trades'),
-    fetchJSON('/api/risk'),
-    fetchJSON('/api/learning'),
-    fetchJSON('/api/llm-usage'),
-    fetchJSON('/api/pipeline'),
-    pnlRequest,
-    researchRequest,
-  ]);
-
-  const shadow = pipeline.execution_mode === 'shadow';
-  document.getElementById('mode').textContent =
-    'MODE: ' + pipeline.mode.toUpperCase() + (shadow ? ' · SHADOW' : '');
-  const pnlSnapshot = validPnlSnapshot(pnl) ? pnl : null;
-  document.getElementById('pnl-panel').innerHTML = pnlSnapshot ? (
-    pnlBlock('Today (NY)', pnlSnapshot.daily) + pnlBlock('This month (NY)', pnlSnapshot.monthly) +
-    `<div class="pnl-block" style="grid-column:1/-1;">
-      <div class="pnl-row"><span>Open positions (unrealized)</span>${fmtUsd(pnlSnapshot.unrealized, true)}</div>
-      <div class="pnl-row"><span>Closed round-trips this month</span><span>${pnlSnapshot.monthly.trades}</span></div>
-    </div>`
-  ) : `<div class="pnl-block" style="grid-column:1/-1;">
-      <h3>PnL unavailable</h3>
-      <div class="pnl-row"><span>The authoritative broker ledger could not be loaded or validated. No estimate or zero-value substitute is shown.</span></div>
-    </div>`;
-
-  const lit = new Set(pipeline.lit || [pipeline.active]);
-  document.getElementById('pipeline').innerHTML = STAGES.map(stage => {
-    const id = stage.id;
-    const cls = id === pipeline.active ? 'active' : (lit.has(id) ? 'lit' : '');
-    const n = (pipeline.counts && pipeline.counts[id]) || 0;
-    const detail = id === 'paper_trade'
-      ? `COMMITTEE ${pipeline.committee_decisions || 0} · EXECUTE ${pipeline.execution_events || 0}`
-      : `${stage.label}${n ? ' · ' + n : ''}`;
-    return `<div class="pipe-step ${cls}">${detail}</div>`;
-  }).join('');
-  document.getElementById('pipeline-note').textContent = pipeline.blocked || '';
-
-  const universe = funnel.scan_universe_size || 0;
-  const batch = funnel.scan_batch_size || 0;
-  const interval = funnel.scan_interval_sec || 30;
-  const universeLabel = funnel.full_market || universe <= 0 ? 'full NYSE/Nasdaq' : universe;
-  const batchLabel = batch <= 0 ? 'all names/cycle' : (batch + '/cycle');
-  document.getElementById('funnel').innerHTML = `
-    <div class="funnel-step">${funnel.scanned.toLocaleString()} SCANNED</div>
-    <div class="funnel-arrow">→</div>
-    <div class="funnel-step">${funnel.flagged} FLAGGED</div>
-    <div class="funnel-arrow">→</div>
-    <div class="funnel-step">${funnel.setups} SETUPS</div>
-    <div class="funnel-meta">${batchLabel} · ${universeLabel} · every ${interval}s</div>
-  `;
-
-  document.getElementById('scan-feed').innerHTML = scans.map(s => `
-    <tr>
-      <td><strong>${s.symbol}</strong></td>
-      <td>$${s.price.toFixed(2)}</td>
-      <td>${fmtPct(s.volume_change_pct)}</td>
-      <td>${fmtPct(s.momentum_pct)}</td>
-      <td>${s.status.toUpperCase()}</td>
-    </tr>
-  `).join('') || '<tr><td colspan="5">Scanning markets...</td></tr>';
-
-  document.getElementById('top-setups').innerHTML = setups.map(s => `
-    <tr>
-      <td><strong>${esc(s.symbol)}</strong></td>
-      <td>${esc(s.direction)}</td>
-      <td>${s.total_score.toFixed(0)}/100<div class="score-bar"><div class="score-fill" style="width:${s.total_score}%"></div></div></td>
-      <td>${s.entry.toFixed(2)}</td>
-      <td>${s.target.toFixed(2)}</td>
-      <td class="${s.status === 'below_threshold' ? 'down' : ''}">${esc(s.status.toUpperCase())}</td>
-    </tr>
-  `).join('') || '<tr><td colspan="6">No analyzed setups yet</td></tr>';
-
-  const bySymbol = {};
-  for (const a of analysts) (bySymbol[a.symbol] ||= []).push(a);
-  const symbols = Object.keys(bySymbol);
-  document.getElementById('analyst-desk').innerHTML = symbols.map(sym => {
-    const cards = bySymbol[sym].map(a => `
-      <div class="desk-role">
-        <strong class="${stanceCls(a.stance)}">${esc((a.role || '').toUpperCase())} · ${esc((a.stance || '').toUpperCase())}</strong>
-        <span style="font-size:11px;color:#555;"> · ${Math.round((Number(a.confidence) || 0) * 100)}%</span>
-        <div style="font-size:12px;margin-top:4px;">${esc(a.memo || '')}</div>
-        ${a.points && a.points.length ? `<ul class="desk-points">${bullets(a.points)}</ul>` : ''}
-      </div>`).join('');
-    return `<div class="desk-card"><h3>${esc(sym)}</h3>${cards}</div>`;
-  }).join('') || 'Waiting on specialist desks...';
-
-  document.getElementById('active-trades').innerHTML = trades.map(t => `
-    <div class="trade-card">
-      <div><strong>${esc(t.symbol)}</strong> ${esc(t.direction)} · ${fmtPct(t.pnl_pct)} · 1:${Number(t.risk_reward).toFixed(1)}</div>
-      <div style="font-size:12px;">Entry ${Number(t.entry).toFixed(2)} · Now ${Number(t.current).toFixed(2)} · Stop ${Number(t.stop).toFixed(2)} · Target ${Number(t.target).toFixed(2)}</div>
-      ${t.thesis ? `<div class="thesis">${esc(t.thesis)}</div>` : ''}
-      ${t.risk_summary ? `<div style="font-size:12px;color:#555;">${esc(t.risk_summary)}</div>` : ''}
-      <div class="case-grid">
-        <div><div class="up">Bull case</div><ul class="desk-points">${bullets(t.bull_case) || '<li>No bull notes</li>'}</ul></div>
-        <div><div class="down">Bear case</div><ul class="desk-points">${bullets(t.bear_case) || '<li>No bear notes</li>'}</ul></div>
-      </div>
-    </div>
-  `).join('') || 'No active trades';
-
-  const researchValid = research && Array.isArray(research.trades) && typeof research.as_of === 'string';
-  const researchRows = researchValid ? research.trades : [];
-  document.getElementById('research-meta').textContent = researchValid
-    ? `${researchRows.length} executed paper trade${researchRows.length === 1 ? '' : 's'} · Original fill quantities and UTC execution times · As of ${fmtUtc(research.as_of)}`
-    : 'Research analysis is temporarily unavailable; no execution data has been substituted.';
-  document.getElementById('research-executions').innerHTML = researchRows.map(t => {
-    const side = String(t.direction || '').toUpperCase();
-    const sideCls = side === 'SHORT' ? 'down' : 'up';
-    return `
-      <tr>
-        <td><strong>${esc(t.symbol)}</strong></td>
-        <td>${esc(t.equity_name || 'Name unavailable')}</td>
-        <td>${esc(String(t.market || '').replaceAll('_', ' ').toUpperCase())}</td>
-        <td><strong class="${sideCls}">${esc(side)}</strong></td>
-        <td>${fmtPrice(t.entry_price)}</td>
-        <td>${fmtPrice(t.exit_price)}</td>
-        <td>${fmtUsd(t.net_pnl_per_unit, true, 4)}</td>
-        <td>${fmtUsd(t.aggregate_net_pnl, true)}</td>
-        <td>${fmtQuantity(t.quantity)}</td>
-        <td>${fmtQuantity(t.remaining_quantity)}</td>
-        <td>${esc(String(t.status || '').toUpperCase())}</td>
-        <td>${fmtUtc(t.executed_at)}</td>
-        <td>${fmtUtc(t.exited_at)}</td>
-      </tr>`;
-  }).join('') || `<tr><td colspan="13">${researchValid ? 'No executed paper trades yet' : 'Research analysis unavailable'}</td></tr>`;
-
-  const riskCls = risk.status === 'SAFE' ? 'risk-safe' : 'risk-warn';
-  document.getElementById('risk-panel').innerHTML = `
-    <div>Account Risk: <strong>${risk.account_risk_pct}%</strong></div>
-    <div>Daily Limit: <strong>${risk.daily_risk_limit_pct}%</strong></div>
-    <div>Open Positions: <strong>${risk.open_positions}</strong></div>
-    <div>Total Exposure: <strong>${risk.total_exposure_pct}%</strong></div>
-    <div>Status: <span class="${riskCls}">${risk.status}</span></div>
-  `;
-
-  const tradesAnalyzed = Number(learning.trades_analyzed);
-  const hasTradeEvidence = Number.isSafeInteger(tradesAnalyzed) && tradesAnalyzed > 0 &&
-    finiteNumber(learning.win_rate) && finiteNumber(learning.expectancy);
-  const recentTrades = Number(learning.recent_trades);
-  const hasRecentEvidence = Number.isSafeInteger(recentTrades) && recentTrades > 0 &&
-    finiteNumber(learning.recent_win_rate);
-  document.getElementById('learning-panel').innerHTML = `
-    <div>Trades Analyzed: <strong>${Number.isSafeInteger(tradesAnalyzed) && tradesAnalyzed >= 0 ? tradesAnalyzed : 'unavailable'}</strong></div>
-    <div>Win Rate: <strong>${hasTradeEvidence ? `${Number(learning.win_rate).toFixed(2)}%` : 'Insufficient evidence'}</strong></div>
-    <div>Avg Risk/Trade: <strong>${finiteNumber(learning.avg_risk_per_trade) ? `${Number(learning.avg_risk_per_trade).toFixed(2)}%` : 'unavailable'}</strong></div>
-    <div>Expectancy: <strong>${hasTradeEvidence ? `${Number(learning.expectancy).toFixed(3)}R` : 'Insufficient evidence'}</strong></div>
-    <div>History mode: <strong>Evidence only — Kimi decides; fixed risk gates enforce</strong></div>
-    <div>Recent history: <strong>${hasRecentEvidence ? `${recentTrades} trades · ${Number(learning.recent_win_rate).toFixed(2)}% win rate` : 'Insufficient evidence'}</strong></div>
-    ${learning.train && Number(learning.train.trades) > 0 && finiteNumber(learning.train.win_rate) && finiteNumber(learning.train.expectancy) ? `<div style="margin-top:8px;font-size:12px;">Legacy in-sample gross study: ${learning.train.trades} trades, WR ${Number(learning.train.win_rate).toFixed(2)}%, gross EV ${Number(learning.train.expectancy).toFixed(3)}R · fitted threshold ${learning.train.min_score ?? '-'} (not applied; no holdout, costs, or proof of profitability)</div>` : ''}
-    ${Object.entries(learning.chart_book || {}).map(([tag, row]) => {
-      const n = row.n || 0;
-      if (!n) return '';
-      const wr = n ? ((row.wins || 0) / n * 100).toFixed(0) : '0';
-      const avg = n ? ((row.pnl || 0) / n).toFixed(2) : '0';
-      return `<div style="margin-top:4px;font-size:12px;">Chart ${esc(tag)}: n=${n}, WR ${wr}%, avg ${avg}%</div>`;
-    }).join('')}
-    ${(learning.playbook_observations || []).map(r => `<div style="margin-top:4px;font-size:12px;">• ${esc(r)}</div>`).join('')}
-    ${(learning.playbook_objections || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#8a1f1f;">• ${esc(r)}</div>`).join('')}
-    ${(learning.playbook_supports || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#1f6a3a;">• ${esc(r)}</div>`).join('')}
-    <div style="margin-top:8px;font-size:12px;">${esc(learning.last_lesson || '')}</div>
-    ${(learning.journals || []).map(j => `<div style="margin-top:8px;font-size:12px;border-top:1px solid #ddd;padding-top:6px;"><strong>${esc(j.symbol)}</strong> — ${esc(j.insights || '')}</div>`).join('')}
-  `;
-
-  const llmUncapped = !llm.hard_cap_enforced;
-  const llmCls = !llmUncapped && llm.cap_reached ? 'risk-warn' : 'risk-safe';
-  document.getElementById('llm-panel').innerHTML = `
-    <div>Month: <strong>${llm.month}</strong></div>
-    <div>Estimated spend: <strong>$${llm.spent_usd.toFixed(4)}</strong>${llmUncapped ? ' (no application cap)' : ' / $' + llm.cap_usd.toFixed(2) + ' cap'}</div>
-    <div>Remaining: <strong>${llmUncapped ? 'Unlimited by application' : '$' + llm.remaining_usd.toFixed(4)}</strong></div>
-    <div>Calls: <strong>${llm.call_count}</strong></div>
-    <div>Usage: <strong>${llmUncapped ? 'Uncapped' : llm.usage_pct + '%'}</strong></div>
-    <div>Status: <span class="${llmCls}">${llmUncapped ? 'ACTIVE · NO APP CAP' : (llm.cap_reached ? 'CAP REACHED' : 'ACTIVE')}</span></div>
-    <div class="score-bar" style="margin-top:8px;"><div class="score-fill" style="width:${llmUncapped ? 0 : llm.usage_pct}%"></div></div>
-  `;
+  const sections = [
+    loadSection('/api/pipeline', pipeline => {
+      const shadow = pipeline.execution_mode === 'shadow';
+      document.getElementById('mode').textContent =
+        'MODE: ' + pipeline.mode.toUpperCase() + (shadow ? ' · SHADOW' : '');
+      const lit = new Set(pipeline.lit || [pipeline.active]);
+      document.getElementById('pipeline').innerHTML = STAGES.map(stage => {
+        const id = stage.id;
+        const cls = id === pipeline.active ? 'active' : (lit.has(id) ? 'lit' : '');
+        const n = (pipeline.counts && pipeline.counts[id]) || 0;
+        const detail = id === 'paper_trade'
+          ? `COMMITTEE ${pipeline.committee_decisions || 0} · EXECUTE ${pipeline.execution_events || 0}`
+          : `${stage.label}${n ? ' · ' + n : ''}`;
+        return `<div class="pipe-step ${cls}">${detail}</div>`;
+      }).join('');
+      document.getElementById('pipeline-note').textContent = pipeline.blocked || '';
+    }),
+    loadSection('/api/pnl', pnl => {
+      // Never replace an unavailable authoritative ledger with zeroes.
+      const pnlSnapshot = validPnlSnapshot(pnl) ? pnl : null;
+      document.getElementById('pnl-panel').innerHTML = pnlSnapshot ? (
+        pnlBlock('Today (NY)', pnlSnapshot.daily) + pnlBlock('This month (NY)', pnlSnapshot.monthly) +
+        `<div class="pnl-block" style="grid-column:1/-1;">
+          <div class="pnl-row"><span>Open positions (unrealized)</span>${fmtUsd(pnlSnapshot.unrealized, true)}</div>
+          <div class="pnl-row"><span>Closed round-trips this month</span><span>${pnlSnapshot.monthly.trades}</span></div>
+        </div>`
+      ) : `<div class="pnl-block" style="grid-column:1/-1;">
+          <h3>PnL unavailable</h3>
+          <div class="pnl-row"><span>The authoritative broker ledger could not be loaded or validated. No estimate or zero-value substitute is shown.</span></div>
+        </div>`;
+    }, true),
+    loadSection('/api/funnel', funnel => {
+      const universe = funnel.scan_universe_size || 0;
+      const batch = funnel.scan_batch_size || 0;
+      const interval = funnel.scan_interval_sec || 30;
+      const universeLabel = funnel.full_market || universe <= 0 ? 'full NYSE/Nasdaq' : universe;
+      const batchLabel = batch <= 0 ? 'all names/cycle' : (batch + '/cycle');
+      document.getElementById('funnel').innerHTML = `
+        <div class="funnel-step">${funnel.scanned.toLocaleString()} SCANNED</div>
+        <div class="funnel-arrow">→</div>
+        <div class="funnel-step">${funnel.flagged} FLAGGED</div>
+        <div class="funnel-arrow">→</div>
+        <div class="funnel-step">${funnel.setups} SETUPS</div>
+        <div class="funnel-meta">${batchLabel} · ${universeLabel} · every ${interval}s</div>
+      `;
+    }),
+    loadSection('/api/scan-feed', scans => {
+      document.getElementById('scan-feed').innerHTML = scans.map(s => `
+        <tr>
+          <td><strong>${s.symbol}</strong></td>
+          <td>$${s.price.toFixed(2)}</td>
+          <td>${fmtPct(s.volume_change_pct)}</td>
+          <td>${fmtPct(s.momentum_pct)}</td>
+          <td>${s.status.toUpperCase()}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="5">Scanning markets...</td></tr>';
+    }),
+    loadSection('/api/top-setups', setups => {
+      document.getElementById('top-setups').innerHTML = setups.map(s => `
+        <tr>
+          <td><strong>${esc(s.symbol)}</strong></td>
+          <td>${esc(s.direction)}</td>
+          <td>${s.total_score.toFixed(0)}/100<div class="score-bar"><div class="score-fill" style="width:${s.total_score}%"></div></div></td>
+          <td>${s.entry.toFixed(2)}</td>
+          <td>${s.target.toFixed(2)}</td>
+          <td class="${s.status === 'below_threshold' ? 'down' : ''}">${esc(s.status.toUpperCase())}</td>
+        </tr>
+      `).join('') || '<tr><td colspan="6">No analyzed setups yet</td></tr>';
+    }),
+    loadSection('/api/analysts', analysts => {
+      const bySymbol = {};
+      for (const a of analysts) (bySymbol[a.symbol] ||= []).push(a);
+      const symbols = Object.keys(bySymbol);
+      document.getElementById('analyst-desk').innerHTML = symbols.map(sym => {
+        const cards = bySymbol[sym].map(a => `
+          <div class="desk-role">
+            <strong class="${stanceCls(a.stance)}">${esc((a.role || '').toUpperCase())} · ${esc((a.stance || '').toUpperCase())}</strong>
+            <span style="font-size:11px;color:#555;"> · ${Math.round((Number(a.confidence) || 0) * 100)}%</span>
+            <div style="font-size:12px;margin-top:4px;">${esc(a.memo || '')}</div>
+            ${a.points && a.points.length ? `<ul class="desk-points">${bullets(a.points)}</ul>` : ''}
+          </div>`).join('');
+        return `<div class="desk-card"><h3>${esc(sym)}</h3>${cards}</div>`;
+      }).join('') || 'Waiting on specialist desks...';
+    }),
+    loadSection('/api/active-trades', trades => {
+      document.getElementById('active-trades').innerHTML = trades.map(t => `
+        <div class="trade-card">
+          <div><strong>${esc(t.symbol)}</strong> ${esc(t.direction)} · ${esc((t.status || 'unknown').toUpperCase())} · ${finiteNumber(t.pnl_pct) ? fmtPct(Number(t.pnl_pct)) : 'unavailable'} · 1:${Number(t.risk_reward).toFixed(1)}</div>
+          <div style="font-size:12px;">Entry ${Number(t.entry).toFixed(2)} · Now ${finiteNumber(t.current) ? Number(t.current).toFixed(2) : 'unavailable'} · Stop ${Number(t.stop).toFixed(2)} · Target ${Number(t.target).toFixed(2)}</div>
+          ${t.thesis ? `<div class="thesis">${esc(t.thesis)}</div>` : ''}
+          ${t.risk_summary ? `<div style="font-size:12px;color:#555;">${esc(t.risk_summary)}</div>` : ''}
+          <div class="case-grid">
+            <div><div class="up">Bull case</div><ul class="desk-points">${bullets(t.bull_case) || '<li>No bull notes</li>'}</ul></div>
+            <div><div class="down">Bear case</div><ul class="desk-points">${bullets(t.bear_case) || '<li>No bear notes</li>'}</ul></div>
+          </div>
+        </div>
+      `).join('') || 'No active trades';
+    }),
+    loadSection('/api/research-analysis', research => {
+      const researchValid = research && Array.isArray(research.trades) && typeof research.as_of === 'string';
+      const researchRows = researchValid ? research.trades : [];
+      document.getElementById('research-meta').textContent = researchValid
+        ? `${researchRows.length} executed paper trade${researchRows.length === 1 ? '' : 's'} · Original fill quantities and UTC execution times · As of ${fmtUtc(research.as_of)}`
+        : 'Research analysis is temporarily unavailable; no execution data has been substituted.';
+      document.getElementById('research-executions').innerHTML = researchRows.map(t => {
+        const side = String(t.direction || '').toUpperCase();
+        const sideCls = side === 'SHORT' ? 'down' : 'up';
+        return `
+          <tr>
+            <td><strong>${esc(t.symbol)}</strong></td>
+            <td>${esc(t.equity_name || 'Name unavailable')}</td>
+            <td>${esc(String(t.market || '').replaceAll('_', ' ').toUpperCase())}</td>
+            <td><strong class="${sideCls}">${esc(side)}</strong></td>
+            <td>${fmtPrice(t.entry_price)}</td>
+            <td>${fmtPrice(t.exit_price)}</td>
+            <td>${fmtUsd(t.net_pnl_per_unit, true, 4)}</td>
+            <td>${fmtUsd(t.aggregate_net_pnl, true)}</td>
+            <td>${fmtQuantity(t.quantity)}</td>
+            <td>${fmtQuantity(t.remaining_quantity)}</td>
+            <td>${esc(String(t.status || '').toUpperCase())}</td>
+            <td>${fmtUtc(t.executed_at)}</td>
+            <td>${fmtUtc(t.exited_at)}</td>
+          </tr>`;
+      }).join('') || `<tr><td colspan="13">${researchValid ? 'No executed paper trades yet' : 'Research analysis unavailable'}</td></tr>`;
+    }, true),
+    loadSection('/api/risk', risk => {
+      const riskCls = risk.status === 'SAFE' ? 'risk-safe' : 'risk-warn';
+      document.getElementById('risk-panel').innerHTML = `
+        <div>Account Risk: <strong>${risk.account_risk_pct}%</strong></div>
+        <div>Daily Limit: <strong>${risk.daily_risk_limit_pct}%</strong></div>
+        <div>Open Positions: <strong>${risk.open_positions}</strong></div>
+        <div>Total Exposure: <strong>${risk.total_exposure_pct}%</strong></div>
+        <div>Status: <span class="${riskCls}">${risk.status}</span></div>
+      `;
+    }),
+    loadSection('/api/learning', learning => {
+      const tradesAnalyzed = Number(learning.trades_analyzed);
+      const hasTradeEvidence = Number.isSafeInteger(tradesAnalyzed) && tradesAnalyzed > 0 &&
+        finiteNumber(learning.win_rate) && finiteNumber(learning.expectancy);
+      const recentTrades = Number(learning.recent_trades);
+      const hasRecentEvidence = Number.isSafeInteger(recentTrades) && recentTrades > 0 &&
+        finiteNumber(learning.recent_win_rate);
+      document.getElementById('learning-panel').innerHTML = `
+        <div>Trades Analyzed: <strong>${Number.isSafeInteger(tradesAnalyzed) && tradesAnalyzed >= 0 ? tradesAnalyzed : 'unavailable'}</strong></div>
+        <div>Win Rate: <strong>${hasTradeEvidence ? `${Number(learning.win_rate).toFixed(2)}%` : 'Insufficient evidence'}</strong></div>
+        <div>Avg Risk/Trade: <strong>${finiteNumber(learning.avg_risk_per_trade) ? `${Number(learning.avg_risk_per_trade).toFixed(2)}%` : 'unavailable'}</strong></div>
+        <div>Expectancy: <strong>${hasTradeEvidence ? `${Number(learning.expectancy).toFixed(3)}R` : 'Insufficient evidence'}</strong></div>
+        <div>History mode: <strong>Evidence only — Kimi decides; fixed risk gates enforce</strong></div>
+        <div>Recent history: <strong>${hasRecentEvidence ? `${recentTrades} trades · ${Number(learning.recent_win_rate).toFixed(2)}% win rate` : 'Insufficient evidence'}</strong></div>
+        ${learning.train && Number(learning.train.trades) > 0 && finiteNumber(learning.train.win_rate) && finiteNumber(learning.train.expectancy) ? `<div style="margin-top:8px;font-size:12px;">Legacy in-sample gross study: ${learning.train.trades} trades, WR ${Number(learning.train.win_rate).toFixed(2)}%, gross EV ${Number(learning.train.expectancy).toFixed(3)}R · fitted threshold ${learning.train.min_score ?? '-'} (not applied; no holdout, costs, or proof of profitability)</div>` : ''}
+        ${Object.entries(learning.chart_book || {}).map(([tag, row]) => {
+          const n = row.n || 0;
+          if (!n) return '';
+          const wr = n ? ((row.wins || 0) / n * 100).toFixed(0) : '0';
+          const avg = n ? ((row.pnl || 0) / n).toFixed(2) : '0';
+          return `<div style="margin-top:4px;font-size:12px;">Chart ${esc(tag)}: n=${n}, WR ${wr}%, avg ${avg}%</div>`;
+        }).join('')}
+        ${(learning.playbook_observations || []).map(r => `<div style="margin-top:4px;font-size:12px;">• ${esc(r)}</div>`).join('')}
+        ${(learning.playbook_objections || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#8a1f1f;">• ${esc(r)}</div>`).join('')}
+        ${(learning.playbook_supports || []).map(r => `<div style="margin-top:4px;font-size:12px;color:#1f6a3a;">• ${esc(r)}</div>`).join('')}
+        <div style="margin-top:8px;font-size:12px;">${esc(learning.last_lesson || '')}</div>
+        ${(learning.journals || []).map(j => `<div style="margin-top:8px;font-size:12px;border-top:1px solid #ddd;padding-top:6px;"><strong>${esc(j.symbol)}</strong> — ${esc(j.insights || '')}</div>`).join('')}
+      `;
+    }),
+    loadSection('/api/llm-usage', llm => {
+      const llmUncapped = !llm.hard_cap_enforced;
+      const llmCls = !llmUncapped && llm.cap_reached ? 'risk-warn' : 'risk-safe';
+      document.getElementById('llm-panel').innerHTML = `
+        <div>Month: <strong>${llm.month}</strong></div>
+        <div>Estimated spend: <strong>$${llm.spent_usd.toFixed(4)}</strong>${llmUncapped ? ' (no application cap)' : ' / $' + llm.cap_usd.toFixed(2) + ' cap'}</div>
+        <div>Remaining: <strong>${llmUncapped ? 'Unlimited by application' : '$' + llm.remaining_usd.toFixed(4)}</strong></div>
+        <div>Calls: <strong>${llm.call_count}</strong></div>
+        <div>Usage: <strong>${llmUncapped ? 'Uncapped' : llm.usage_pct + '%'}</strong></div>
+        <div>Status: <span class="${llmCls}">${llmUncapped ? 'ACTIVE · NO APP CAP' : (llm.cap_reached ? 'CAP REACHED' : 'ACTIVE')}</span></div>
+        <div class="score-bar" style="margin-top:8px;"><div class="score-fill" style="width:${llmUncapped ? 0 : llm.usage_pct}%"></div></div>
+      `;
+    }),
+  ];
+  updateRefreshHealth(await Promise.all(sections));
 }
 
 let refreshInFlight = false;

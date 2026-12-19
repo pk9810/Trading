@@ -1,8 +1,9 @@
 """Low-overhead, in-process latency instrumentation.
 
 Local elapsed times always come from ``perf_counter``. Wall-clock timestamps are
-only used to calculate queue/backlog age from an external, timezone-aware event
-timestamp. No payloads, exception messages, queries, or prompts are retained.
+only used to calculate queue/backlog age from an external event timestamp. Naive
+values are normalized as UTC for compatibility with the production TradeEvent
+producer. No payloads, exception messages, queries, or prompts are retained.
 
 The hot path is O(1): bounded deques retain recent samples and an OrderedDict
 bounds the number of label series. Percentiles are calculated only by snapshot().
@@ -242,7 +243,11 @@ class LatencyObserver:
                 parsed = datetime.fromtimestamp(value, timezone.utc)
             else:
                 raise ValueError("unsupported timestamp")
-            if parsed.tzinfo is None or parsed.utcoffset() is None:
+            if parsed.tzinfo is None:
+                # TradeEvent.timestamp is produced with datetime.utcnow(). Treat
+                # that persisted naive-UTC contract as UTC at this telemetry edge.
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            elif parsed.utcoffset() is None:
                 raise ValueError("timestamp has no valid timezone")
             return parsed.astimezone(timezone.utc)
         except (ValueError, TypeError, OverflowError, OSError):

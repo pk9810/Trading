@@ -1,11 +1,93 @@
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.dialects import postgresql
 
 from src.api import app as api
 from src.markets.alpaca.adapter import AlpacaAdapter
 from src.models.db import AgentMemo
+
+
+@pytest.mark.asyncio
+async def test_active_trades_include_reconcile_and_isolate_quote_failures(monkeypatch):
+    from src.models.db import TradeRecord
+
+    rows = [
+        TradeRecord(
+            trace_id="open-trace",
+            symbol="AAPL",
+            market="us_equity",
+            direction="LONG",
+            entry_price=100.0,
+            stop_loss=95.0,
+            target_price=110.0,
+            quantity=1,
+            status="open",
+        ),
+        TradeRecord(
+            trace_id="reconcile-trace",
+            symbol="NVDA",
+            market="us_equity",
+            direction="LONG",
+            entry_price=200.0,
+            stop_loss=190.0,
+            target_price=220.0,
+            quantity=1,
+            status="reconcile",
+        ),
+    ]
+    queries = []
+
+    class Result:
+        def __init__(self, values=()):
+            self.values = list(values)
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return self.values
+
+        def scalar_one_or_none(self):
+            return None
+
+    class Session:
+        def __init__(self):
+            self.results = iter([Result(rows), Result(), Result(), Result(), Result()])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, query):
+            queries.append(query)
+            return next(self.results)
+
+    class Adapter:
+        async def get_quote(self, symbol):
+            if symbol == "NVDA":
+                raise RuntimeError("quote unavailable")
+            return SimpleNamespace(price=105.0)
+
+    monkeypatch.setattr(api, "async_session", Session)
+    monkeypatch.setattr(api.registry, "get", lambda _market: Adapter())
+
+    result = await api.active_trades()
+
+    trades_query = queries[0].compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    assert "trades.status IN ('open', 'reconcile')" in str(trades_query)
+    assert [trade["status"] for trade in result] == ["open", "reconcile"]
+    assert result[0]["current"] == 105.0
+    assert result[0]["pnl_pct"] == 5.0
+    assert result[1]["current"] is None
+    assert result[1]["pnl_pct"] is None
 
 
 @pytest.mark.asyncio
@@ -53,6 +135,96 @@ async def test_health_reports_shadow_mode_explicitly(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_web_startup_uses_read_only_restore_and_isolates_learning_failure(monkeypatch):
+    calls = []
+    init_db = AsyncMock(side_effect=lambda: calls.append("init_db"))
+    connect = AsyncMock(side_effect=lambda: calls.append("bus.connect"))
+    restore_rules = AsyncMock(side_effect=RuntimeError("learning state unavailable"))
+    monkeypatch.setattr(api, "init_db", init_db)
+    monkeypatch.setattr(api.bus, "connect", connect)
+    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
+
+    await api.startup()
+
+    init_db.assert_awaited_once_with()
+    restore_rules.assert_awaited_once_with(persist_replay=False)
+    connect.assert_awaited_once_with()
+    assert calls == ["init_db", "bus.connect"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_reports_reconcile_positions_and_execution_settings(monkeypatch):
+    scalar_queries = []
+
+    class MemoResult:
+        def all(self):
+            return []
+
+    class Session:
+        def __init__(self):
+            self.scalars = iter([0, 2, 0, None])
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def scalar(self, query):
+            scalar_queries.append(query)
+            return next(self.scalars)
+
+        async def execute(self, _query):
+            return MemoResult()
+
+    monkeypatch.setattr(api, "async_session", Session)
+    monkeypatch.setattr(api.settings, "order_submission_enabled", False)
+
+    result = await api.pipeline_status()
+
+    open_trades_query = scalar_queries[1].compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    )
+    assert "trades.status IN ('open', 'reconcile')" in str(open_trades_query)
+    assert result["counts"]["monitor"] == 2
+    assert result["execution_mode"] == "shadow"
+    assert result["order_submission_enabled"] is False
+
+
+@pytest.mark.parametrize("endpoint", [api.scan_feed, api.top_setups, api.analyst_desk])
+@pytest.mark.parametrize(("requested", "expected"), [(0, 1), (1000, 200)])
+@pytest.mark.asyncio
+async def test_dashboard_list_limits_are_clamped(monkeypatch, endpoint, requested, expected):
+    queries = []
+
+    class EmptyResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, query):
+            queries.append(query)
+            return EmptyResult()
+
+    monkeypatch.setattr(api, "async_session", Session)
+
+    assert await endpoint(limit=requested) == []
+
+    compiled = queries[0].compile(dialect=postgresql.dialect())
+    limit_key = next(key for key in compiled.params if key.startswith("param_"))
+    assert compiled.params[limit_key] == expected
+
+
+@pytest.mark.asyncio
 async def test_learning_snapshot_uses_read_only_durable_restore(monkeypatch):
     restore_calls = []
 
@@ -93,7 +265,7 @@ def test_dashboard_keeps_pnl_unavailable_instead_of_displaying_zeroes():
     html = api.DASHBOARD_HTML
 
     assert "if (!r.ok) throw new Error" in html
-    assert "fetchJSON('/api/pnl').catch(() => null)" in html
+    assert "loadSection('/api/pnl', pnl => {" in html
     assert "const pnlSnapshot = validPnlSnapshot(pnl) ? pnl : null" in html
     assert "['profit', 'loss', 'net', 'wins', 'losses', 'trades']" in html
     assert "finiteNumber(value.unrealized)" in html
@@ -121,6 +293,32 @@ def test_dashboard_does_not_overlap_automatic_refreshes():
     assert "await refreshDashboard();" in html
     assert "console.error('Dashboard refresh failed', error);" in html
     assert "finally {\n    refreshInFlight = false;" in html
+
+
+def test_dashboard_bounds_requests_and_isolates_section_failures():
+    html = api.DASHBOARD_HTML
+
+    assert "const FETCH_TIMEOUT_MS = 8000;" in html
+    assert "const controller = new AbortController();" in html
+    assert "setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)" in html
+    assert "fetch(url, {signal: controller.signal})" in html
+    assert "clearTimeout(timeout);" in html
+    assert html.count("loadSection('/api/") == 11
+    assert "updateRefreshHealth(await Promise.all(sections));" in html
+    assert "console.error(`Dashboard section failed: ${url}`, error);" in html
+    assert "finiteNumber(t.current) ? Number(t.current).toFixed(2) : 'unavailable'" in html
+    assert "finiteNumber(t.pnl_pct) ? fmtPct(Number(t.pnl_pct)) : 'unavailable'" in html
+
+
+def test_dashboard_refresh_health_uses_last_full_success_not_last_attempt():
+    html = api.DASHBOARD_HTML
+
+    assert '<span id="refresh-status">STARTING</span>' in html
+    assert "if (fullSuccess) lastSuccessfulRefresh = new Date();" in html
+    assert "`DEGRADED · ${succeeded}/${results.length} SECTIONS`" in html
+    assert ": 'STALE');" in html
+    assert "(fullSuccess ? 'UPDATED: ' : 'LAST FULL UPDATE: ') + stamp" in html
+    assert '<span class="status-dot"></span>ACTIVE</div>' not in html
 
 
 def test_dashboard_distinguishes_uncapped_llm_usage_from_a_zero_budget():
@@ -161,7 +359,7 @@ def test_dashboard_research_analysis_tab_shows_actual_execution_fields():
     assert 'id="research-tab"' in html
     assert '>Research Analysis</button>' in html
     assert 'id="research-view" class="view" role="tabpanel"' in html
-    assert "fetchJSON('/api/research-analysis').catch(() => null)" in html
+    assert "loadSection('/api/research-analysis', research => {" in html
     assert "<th>Company Name</th><th>Type</th><th>Side</th>" in html
     assert "<th>Entry Price</th><th>Exit Price</th>" in html
     assert "<th>Exit Price</th><th>Net P/L / Unit</th><th>Aggregate Net P/L</th>" in html
