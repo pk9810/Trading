@@ -77,6 +77,10 @@ class TradeRecord(Base):
     config_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Closed trades are refreshed for late fees in bounded round-robin batches.
+    # A durable timestamp prevents restarts from starving older history or
+    # refetching every closed trade on every protection pass.
+    accounting_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class ExecutionIntent(Base):
@@ -190,6 +194,10 @@ class TradeJournal(Base):
     setup_valid: Mapped[bool] = mapped_column(Boolean, default=True)
     risk_rules_worked: Mapped[bool] = mapped_column(Boolean, default=True)
     insights: Mapped[str] = mapped_column(Text, default="")
+    # Only deterministic fallbacks may be regenerated after accounting changes.
+    # Legacy rows default to authored so an unknown LLM observation is preserved.
+    origin: Mapped[str] = mapped_column(String(16), default="authored", server_default="authored")
+    chart_context: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -209,6 +217,9 @@ class RuleProposal(Base):
     __tablename__ = "rule_proposals"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trace_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, unique=True, index=True
+    )
     rule_name: Mapped[str] = mapped_column(String(64))
     description: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(16), default="pending")
@@ -220,7 +231,19 @@ class AdaptiveState(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class CloseEventReceipt(Base):
+    """Completion record and canonical close facts committed with learned effects."""
+
+    __tablename__ = "close_event_receipts"
+
+    trace_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32))
+    payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 engine = create_async_engine(settings.database_url, echo=False)
@@ -230,6 +253,14 @@ async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit
 # Non-destructive upgrades for existing paper databases. Destructive schema changes
 # require a separately reviewed backup/restore migration; create_all alone cannot
 # add columns or widen existing varchar values.
+_JOURNAL_ADDITIONS = {
+    "origin": "VARCHAR(16) NOT NULL DEFAULT 'authored'",
+    "chart_context": "JSON",
+}
+_RECEIPT_ADDITIONS = {"payload": "JSON"}
+_ADAPTIVE_ADDITIONS = {"version": "INTEGER NOT NULL DEFAULT 0"}
+_PROPOSAL_ADDITIONS = {"trace_id": "VARCHAR(36)"}
+
 _TRADE_ADDITIONS = {
     "initial_quantity": "FLOAT",
     "realized_pnl": "FLOAT",
@@ -247,12 +278,36 @@ _TRADE_ADDITIONS = {
     "peak_price": "FLOAT",
     "strategy_version": "VARCHAR(64)",
     "config_fingerprint": "VARCHAR(64)",
+    "accounting_checked_at": "TIMESTAMP",
 }
 
 
 def _migrate_columns(sync_conn) -> None:
     inspector = inspect(sync_conn)
     tables = set(inspector.get_table_names())
+
+    def add_columns(table: str, additions: dict[str, str]) -> None:
+        if table not in tables:
+            return
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name, sql_type in additions.items():
+            if name not in existing:
+                sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))
+
+    add_columns("trade_journals", _JOURNAL_ADDITIONS)
+    add_columns("close_event_receipts", _RECEIPT_ADDITIONS)
+    add_columns("adaptive_state", _ADAPTIVE_ADDITIONS)
+    add_columns("rule_proposals", _PROPOSAL_ADDITIONS)
+    if "rule_proposals" in tables:
+        indexes = {index["name"] for index in inspector.get_indexes("rule_proposals")}
+        if "ix_rule_proposals_trace_id" not in indexes:
+            sync_conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_rule_proposals_trace_id "
+                    "ON rule_proposals (trace_id)"
+                )
+            )
+
     if "risk_reservations" in tables:
         existing = {column["name"] for column in inspector.get_columns("risk_reservations")}
         if "position_size" not in existing:
@@ -290,6 +345,16 @@ def _migrate_columns(sync_conn) -> None:
 
 async def init_db() -> None:
     async with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":
+            # Inspect-then-ALTER is not concurrency safe on a legacy schema. Keep
+            # all cooperating starters on one short transaction-scoped advisory
+            # lock, including the initially absent unique index. No external I/O
+            # occurs here; cancellation releases the lock with the transaction,
+            # and a retry safely resumes whether the DDL response committed or was lost.
+            await conn.execute(
+                text("SELECT pg_advisory_xact_lock(:namespace, 0)"),
+                {"namespace": 0x4C45524E},  # "LERN", migration rather than snapshot key
+            )
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_migrate_columns)
 

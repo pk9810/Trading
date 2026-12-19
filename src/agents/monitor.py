@@ -26,6 +26,11 @@ STALL_MIN_PNL_PCT = 0.40
 TIME_BOOK_SECONDS = 1800
 TIME_BOOK_MIN_PNL_PCT = 0.35
 
+CLOSE_PUBLISH_PENDING = "close_publish_pending"
+CLOSE_PUBLISHED = "close_published"
+CLOSE_ROTATION_STATUSES = (CLOSE_PUBLISHED, "reconciled")
+CLOSED_ACCOUNTING_BATCH_SIZE = 1
+
 
 def should_software_exit(
     opened_at: datetime | None,
@@ -180,21 +185,121 @@ class MonitorAgent:
         self.bus = bus
 
     async def reconcile_open_trades(self) -> int:
-        """Apply actual FILL activities, including partial and external exits."""
-        closed_events: list[dict] = []
+        """Reconcile owned fills and retry durable close publication."""
+        closed_publications: list[tuple[TradeRecord, dict]] = []
         protection_resolved: list[str] = []
         ownership_resolved: list[str] = []
         async with async_session() as session:
+            # Active risk and every unpublished close always run immediately.
             rows = await session.execute(
-                select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
+                select(TradeRecord).where(
+                    TradeRecord.status.in_(("open", "reconcile"))
+                    | (
+                        (TradeRecord.status == "closed")
+                        & (TradeRecord.reconciliation_status == CLOSE_PUBLISH_PENDING)
+                    )
+                )
             )
-            trades = rows.scalars().all()
+            trades = [
+                row
+                for row in rows.scalars().all()
+                if row.status in {"open", "reconcile"}
+                or (
+                    row.status == "closed"
+                    and row.reconciliation_status == CLOSE_PUBLISH_PENDING
+                )
+            ]
+            # Historical late-fee refresh is a durable one-row rotation. NULLS
+            # FIRST seeds unseen rows; checked_at moves each attempted row behind
+            # its peers so a broken broker feed cannot monopolize monitor passes.
+            rotation_rows = await session.execute(
+                select(TradeRecord)
+                .where(
+                    (TradeRecord.status == "closed")
+                    & TradeRecord.reconciliation_status.in_(CLOSE_ROTATION_STATUSES)
+                )
+                .order_by(
+                    TradeRecord.accounting_checked_at.asc().nulls_first(),
+                    TradeRecord.id.asc(),
+                )
+                .limit(CLOSED_ACCOUNTING_BATCH_SIZE)
+            )
+            trades.extend(
+                row
+                for row in rotation_rows.scalars().all()
+                if row.status == "closed"
+                and row.reconciliation_status in CLOSE_ROTATION_STATUSES
+            )
             symbol_counts = {}
             for row in trades:
+                if row.status == "closed":
+                    continue
                 key = (row.market, row.symbol.upper())
                 symbol_counts[key] = symbol_counts.get(key, 0) + 1
             for trade in trades:
                 from src.models.schemas import MarketType
+
+                if trade.status == "closed":
+                    # Every attempted refresh advances the durable rotation cursor,
+                    # including unavailable, ambiguous, and poisoned broker rows.
+                    trade.accounting_checked_at = datetime.now(UTC).replace(tzinfo=None)
+                    # A closed row remains accounting-active: direct fees can arrive
+                    # late, and an unpublished close must survive process restarts.
+                    prior_status = trade.reconciliation_status or ""
+                    try:
+                        adapter = self.registry.get(MarketType(trade.market))
+                        ledger = await self._ledger_for_trade(adapter, trade)
+                        cycle = self._matching_cycle(trade, ledger)
+                        if cycle is None or cycle[0] != "closed":
+                            logger.error(
+                                "closed_trade_fill_cycle_unavailable",
+                                symbol=trade.symbol,
+                                status=prior_status,
+                            )
+                            continue
+                        item = cycle[1]
+                        if self._unowned_entry_fill_ids(trade, item, ledger):
+                            # Never publish or adopt accounting from an ambiguous
+                            # cycle, even if an earlier feed snapshot looked complete.
+                            logger.error(
+                                "closed_trade_cycle_ownership_ambiguous",
+                                symbol=trade.symbol,
+                            )
+                            continue
+                        previous_accounting = (
+                            trade.realized_pnl,
+                            trade.fees,
+                            trade.pnl_pct,
+                            trade.r_multiple,
+                        )
+                        self._apply_round_trip(
+                            trade, item, publication_status=prior_status
+                        )
+                        if prior_status == CLOSE_PUBLISH_PENDING:
+                            closed_publications.append((trade, self._close_event(trade)))
+                        elif previous_accounting != (
+                            trade.realized_pnl,
+                            trade.fees,
+                            trade.pnl_pct,
+                            trade.r_multiple,
+                        ):
+                            # LearnAgent.catch_up rereads this durable correction.
+                            # A second ordinary TRADE_CLOSED would double-count it.
+                            logger.info(
+                                "closed_trade_accounting_corrected",
+                                symbol=trade.symbol,
+                                net_pnl=trade.realized_pnl,
+                                fees=trade.fees,
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        # Accounting recovery must never reopen a closed trade or
+                        # erase its durable publication state.
+                        logger.error(
+                            "closed_trade_reconcile_failed",
+                            symbol=trade.symbol,
+                            error=str(exc),
+                        )
+                    continue
 
                 if symbol_counts[(trade.market, trade.symbol.upper())] != 1:
                     trade.status = "reconcile"
@@ -231,6 +336,22 @@ class MonitorAgent:
                         continue
 
                     kind, item = cycle
+                    unowned_entries = self._unowned_entry_fill_ids(trade, item, ledger)
+                    if unowned_entries:
+                        # Entries from the original order may arrive as multiple
+                        # fills, but this strategy has no scale-in path. Any other
+                        # same-side entry makes weighted-average ownership unsafe.
+                        trade.status = "reconcile"
+                        trade.reconciliation_status = "ambiguous_cycle_ownership"
+                        trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                            UTC
+                        ).replace(tzinfo=None)
+                        logger.error(
+                            "trade_cycle_ownership_ambiguous",
+                            symbol=trade.symbol,
+                            fill_ids=unowned_entries,
+                        )
+                        continue
                     if kind == "closed":
                         if position is not None:
                             trade.status = "reconcile"
@@ -240,7 +361,7 @@ class MonitorAgent:
                             ).replace(tzinfo=None)
                             continue
                         self._apply_round_trip(trade, item)
-                        closed_events.append(self._close_event(trade))
+                        closed_publications.append((trade, self._close_event(trade)))
                         continue
 
                     if position is None:
@@ -263,7 +384,8 @@ class MonitorAgent:
 
                     prior_status = trade.reconciliation_status or ""
                     trade.entry_price = float(item.average_entry_price)
-                    trade.initial_quantity = float(item.entry_quantity)
+                    if trade.initial_quantity is None:
+                        trade.initial_quantity = float(item.entry_quantity)
                     trade.quantity = float(item.remaining_quantity)
                     trade.opened_at = _naive_utc(item.opened_at)
                     trade.realized_pnl = float(item.net_realized_pnl)
@@ -275,11 +397,10 @@ class MonitorAgent:
                         trading_session = await adapter.trading_session(require_known=True)
                     if (
                         trading_session is not MarketSession.REGULAR
-                        and trade.entry_session is not None
-                        and trade.entry_session != MarketSession.REGULAR.value
+                        and trade.protection == "broker_stop"
                     ):
-                        # A regular-session native stop does not protect an
-                        # extended-hours entry after that session ends.
+                        # App-created Alpaca stops are day-only. Entry session does
+                        # not extend native protection beyond regular hours.
                         trade.protection = "software"
                     if trade.protection == "broker_stop" and trading_session is MarketSession.REGULAR:
                         restore_stop = getattr(adapter, "restore_protective_stop", None)
@@ -359,18 +480,37 @@ class MonitorAgent:
                             UTC
                         ).replace(tzinfo=None)
                     logger.error("trade_reconcile_failed", symbol=trade.symbol, error=str(exc))
+            # The closed row and pending marker commit before any external side
+            # effect. A process crash can therefore only retry, never lose, it.
             await session.commit()
+            for closed_trade, event in closed_publications:
+                await resolve_incident(
+                    f"protection:{event['trace_id']}", session_factory=async_session
+                )
+                await resolve_incident(
+                    f"entry_risk:{event['trace_id']}", session_factory=async_session
+                )
+                await resolve_incident(
+                    f"execution:{event['trace_id']}", session_factory=async_session
+                )
+                try:
+                    await self._publish_close(event)
+                except Exception as exc:  # noqa: BLE001
+                    # Keep the durable pending marker for the next monitor pass.
+                    logger.error(
+                        "trade_close_publication_failed",
+                        symbol=event["symbol"],
+                        error=str(exc),
+                    )
+                    continue
+                closed_trade.reconciliation_status = CLOSE_PUBLISHED
+                await session.commit()
 
         for key in ownership_resolved:
             await resolve_incident(key, session_factory=async_session)
         for trace_id in protection_resolved:
             await resolve_incident(f"protection:{trace_id}", session_factory=async_session)
-        for event in closed_events:
-            await resolve_incident(f"protection:{event['trace_id']}", session_factory=async_session)
-            await resolve_incident(f"entry_risk:{event['trace_id']}", session_factory=async_session)
-            await resolve_incident(f"execution:{event['trace_id']}", session_factory=async_session)
-            await self._publish_close(event)
-        return len(closed_events)
+        return len(closed_publications)
 
     async def _ledger_for_trade(self, adapter, trade: TradeRecord):
         symbol = trade.symbol.upper()
@@ -424,18 +564,18 @@ class MonitorAgent:
         fees = []
         for row in fee_rows:
             fee = FeeActivity.from_activity(row)
-            if fee.fill_id in fill_ids or fee.order_id in order_ids:
-                fees.append(fee)
-            elif (
+            direct_attribution = fee.fill_id in fill_ids or fee.order_id in order_ids
+            symbol_only = (
                 fee.fill_id is None
                 and fee.order_id is None
                 and fee.symbol == symbol
                 and fee.timestamp >= cycle_start
-            ):
-                # Symbol-only fees from an earlier position are not charges on
-                # this cycle. Direct fill/order evidence remains authoritative.
+            )
+            if direct_attribution or symbol_only:
                 fees.append(fee)
-        return reconstruct(fills, fees)
+        # Symbol-only fees remain visible as unallocated, never pro-rata across
+        # adjacent cycles. Direct fill/order evidence remains authoritative.
+        return reconstruct(fills, fees, allocate_symbol_fees=False)
 
     @staticmethod
     def _matching_cycle(trade: TradeRecord, ledger):
@@ -470,17 +610,90 @@ class MonitorAgent:
         return candidates[0] if len(candidates) == 1 else None
 
     @staticmethod
-    def _apply_round_trip(trade: TradeRecord, trip) -> None:
+    def _unowned_entry_fill_ids(trade: TradeRecord, cycle, ledger) -> list[str]:
+        """Identify entries outside the durable order and quantity boundary."""
+        entries = list(cycle.entries)
+        if not entries:
+            return []
+
+        def normalized_order(value) -> str | None:
+            if not isinstance(value, str) or not value.strip():
+                return None
+            return value.strip()
+
+        order_by_fill = {
+            item.fill.activity_id: normalized_order(item.fill.order_id)
+            for item in ledger.fills
+        }
+        broker_order = normalized_order(trade.broker_order_id)
+        if broker_order:
+            owned_entries = [
+                component
+                for component in entries
+                if order_by_fill.get(component.fill_id) == broker_order
+            ]
+            conflicts = [
+                component.fill_id
+                for component in entries
+                if order_by_fill.get(component.fill_id) != broker_order
+            ]
+        else:
+            # Legacy rows can accept multiple fills only from one non-blank,
+            # evidenced order. Blank IDs provide no same-order evidence.
+            first_order = order_by_fill.get(entries[0].fill_id)
+            if first_order is None:
+                owned_entries = entries[:1]
+                conflicts = [component.fill_id for component in entries[1:]]
+            else:
+                owned_entries = [
+                    component
+                    for component in entries
+                    if order_by_fill.get(component.fill_id) == first_order
+                ]
+                conflicts = [
+                    component.fill_id
+                    for component in entries
+                    if order_by_fill.get(component.fill_id) != first_order
+                ]
+
+        if owned_entries and trade.initial_quantity is not None:
+            try:
+                initial = Decimal(str(trade.initial_quantity))
+                owned_quantity = sum(
+                    (component.quantity for component in owned_entries), Decimal(0)
+                )
+                invalid_quantity = (
+                    not initial.is_finite()
+                    or initial < 0
+                    or owned_quantity > initial + Decimal("0.0000001")
+                )
+            except (ArithmeticError, TypeError, ValueError):
+                invalid_quantity = True
+            if invalid_quantity:
+                # An overfill beyond the durable intent is not owned scale-in,
+                # even when every component carries the original order ID.
+                return [component.fill_id for component in entries]
+        return conflicts
+
+    @staticmethod
+    def _apply_round_trip(
+        trade: TradeRecord,
+        trip,
+        publication_status: str = CLOSE_PUBLISH_PENDING,
+    ) -> None:
         entry = float(trip.average_entry_price)
         quantity = float(trip.quantity)
         net_pnl = float(trip.net_pnl)
         trade.entry_price = entry
-        trade.initial_quantity = quantity
+        if trade.initial_quantity is None:
+            trade.initial_quantity = quantity
         trade.quantity = 0.0
         trade.exit_price = float(trip.average_exit_price)
         trade.realized_pnl = net_pnl
         trade.fees = float(trip.fees)
-        trade.pnl_pct = round(net_pnl / (entry * quantity) * 100, 4) if entry and quantity else 0.0
+        trade.pnl_pct = (
+            round(net_pnl / (entry * quantity) * 100, 4) if entry and quantity else 0.0
+        )
         initial_risk = abs(entry - trade.stop_loss) * quantity
         trade.r_multiple = round(net_pnl / initial_risk, 4) if initial_risk > 0 else 0.0
         trade.opened_at = _naive_utc(trip.opened_at)
@@ -488,7 +701,7 @@ class MonitorAgent:
         trade.last_fill_id = trip.exits[-1].fill_id
         trade.close_reason = trade.close_reason or "broker_exit"
         trade.status = "closed"
-        trade.reconciliation_status = "reconciled"
+        trade.reconciliation_status = publication_status
 
     @staticmethod
     def _close_event(trade: TradeRecord) -> dict:
@@ -600,6 +813,13 @@ class MonitorAgent:
                             "monitor_session_failed", symbol=trade.symbol, error=str(exc)
                         )
                         continue
+                    if (
+                        trading_session is not MarketSession.REGULAR
+                        and trade.protection == "broker_stop"
+                    ):
+                        # Alpaca day stops are software-only outside regular hours,
+                        # including for positions originally entered in regular hours.
+                        trade.protection = "software"
                     if trading_session is MarketSession.CLOSED:
                         continue
 
@@ -644,12 +864,6 @@ class MonitorAgent:
                     logger.error("monitor_position_ownership_mismatch", symbol=trade.symbol)
                     continue
 
-                if (
-                    trading_session is not MarketSession.REGULAR
-                    and trade.entry_session is not None
-                    and trade.entry_session != MarketSession.REGULAR.value
-                ):
-                    trade.protection = "software"
                 if trading_session is MarketSession.REGULAR and trade.protection == "software":
                     # Upgrade software-only entries when native protection becomes
                     # available; failure never disables the software checks below.

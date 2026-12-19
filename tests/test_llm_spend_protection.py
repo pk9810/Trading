@@ -22,11 +22,6 @@ class TestKimiFallbackSafety:
         monkeypatch.setattr("src.agents.learn.async_session", _mock_session)
         monkeypatch.setattr("src.agents.learn.LearnAgent._update_kpis", _noop_kpis)
 
-        async def _noop_persist():
-            return None
-
-        monkeypatch.setattr("src.agents.learn.persist_rules", _noop_persist)
-
         agent = LearnAgent(EventBus())
         event = TradeEvent(
             trace_id="t1",

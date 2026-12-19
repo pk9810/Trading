@@ -237,6 +237,24 @@ def test_order_and_symbol_fees_allocate_deterministically_and_account_fee_is_vis
     assert result.total_net_pnl == D("-3.20")
 
 
+def test_trade_ledger_can_leave_symbol_fee_unallocated_without_losing_it():
+    rows = [
+        fill("fill-1", qty="1", price="10", minute=0, order_id="order-1"),
+        fill("fill-2", qty="3", price="10", minute=1, order_id="order-2"),
+    ]
+    fees = [
+        fee("order-fee", "0.40", order_id="order-1"),
+        fee("symbol-fee", "0.80", symbol="abc"),
+    ]
+
+    result = reconstruct(rows, fees, allocate_symbol_fees=False)
+
+    assert [item.fee for item in result.fills] == [D("0.40"), D("0")]
+    assert result.unallocated_fee_ids == ("symbol-fee",)
+    assert result.unallocated_fees == D("0.80")
+    assert result.total_fees == D("1.20")
+
+
 def test_fee_with_target_outside_fill_window_is_unallocated_not_dropped():
     result = reconstruct(
         [fill("known", qty="1", price="10")],

@@ -2,12 +2,14 @@ import json
 import math
 from collections.abc import Callable
 
+from sqlalchemy import select
+
 from src.agents.risk import release_daily_risk
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.llm.common import LLMResponse
 from src.logging_config import logger
-from src.models.db import AgentMemo, async_session
+from src.models.db import AgentMemo, ExecutionIntent, async_session
 from src.models.schemas import CommitteeDecision, EventType, PipelineStage, TradeEvent
 from src.scoring.levels import levels_are_sane
 
@@ -24,6 +26,22 @@ class InvestmentCommittee:
 
     async def handle(self, event: TradeEvent) -> None:
         if event.event_type != EventType.RISK_APPROVED:
+            return
+
+        # RISK_APPROVED is at-least-once. Once execution has a durable intent,
+        # another deliberation cannot be allowed to contradict its ownership or
+        # resize/release the reservation behind ExecuteAgent's back.
+        async with async_session() as session:
+            existing = await session.execute(
+                select(ExecutionIntent).where(ExecutionIntent.trace_id == event.trace_id)
+            )
+            intent = existing.scalars().first()
+        if intent is not None:
+            logger.info(
+                "committee_duplicate_execution_intent",
+                symbol=event.symbol,
+                status=intent.status,
+            )
             return
 
         setup = event.payload.get("setup", {})
@@ -64,7 +82,11 @@ class InvestmentCommittee:
         else:
             # Risk is reserved before deliberation to serialize the daily budget.
             # A decision not to enter must not consume that budget for the day.
-            await release_daily_risk(event.trace_id, async_session)
+            await release_daily_risk(
+                event.trace_id,
+                async_session,
+                allow_unsubmitted_intent=False,
+            )
             await publish_stage_event(
                 self.bus,
                 trace_id=event.trace_id,
@@ -84,8 +106,6 @@ class InvestmentCommittee:
         )
 
     async def _gather_memos(self, trace_id: str) -> list[dict]:
-        from sqlalchemy import select
-
         async with async_session() as session:
             result = await session.execute(select(AgentMemo).where(AgentMemo.trace_id == trace_id))
             memos = result.scalars().all()

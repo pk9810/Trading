@@ -146,7 +146,9 @@ def _validate_fee_target(fee: FeeActivity, fill: Fill) -> None:
 
 
 def _allocate_fees(
-    fills: list[Fill], fees: list[FeeActivity]
+    fills: list[Fill],
+    fees: list[FeeActivity],
+    allocate_symbol_fees: bool,
 ) -> tuple[dict[str, Decimal], list[str]]:
     """Allocate direct fees, then order/symbol fees pro-rata by filled quantity.
 
@@ -176,6 +178,12 @@ def _allocate_fees(
             for candidate in candidates:
                 _validate_fee_target(fee, candidate)
         elif fee.symbol is not None:
+            if not allocate_symbol_fees:
+                # A symbol does not identify a position cycle. Trade-owned
+                # accounting leaves these fees visible but unallocated rather
+                # than spreading a later cycle's charge across earlier fills.
+                unallocated.append(fee.activity_id)
+                continue
             candidates = [fill for fill in fills if fill.symbol == fee.symbol]
             if not candidates:
                 unallocated.append(fee.activity_id)
@@ -370,6 +378,8 @@ def _build_ledger(
 def reconstruct(
     fills: Iterable[Fill | Mapping[str, Any]],
     fees: Iterable[FeeActivity | Mapping[str, Any]] = (),
+    *,
+    allocate_symbol_fees: bool = True,
 ) -> Ledger:
     """Reconstruct closed round trips and open residuals from broker activities.
 
@@ -382,6 +392,10 @@ def reconstruct(
     (a conservative reversal split).  External/broker-initiated exits therefore
     need no special order metadata.
 
+    ``allocate_symbol_fees=False`` keeps symbol-only fees visible as unallocated.
+    Trade-owned reconciliation uses this because a symbol alone cannot identify
+    one cycle; direct fill/order fees remain allocated in either mode.
+
     ``Decimal`` arithmetic uses a local precision of 50 and half-even rounding
     without changing the caller's decimal context.
     """
@@ -391,7 +405,9 @@ def reconstruct(
         context.rounding = ROUND_HALF_EVEN
         normalized_fills, normalized_fees = _normalize_activities(fills, fees)
         fee_allocations, unallocated_fee_ids = _allocate_fees(
-            normalized_fills, normalized_fees
+            normalized_fills,
+            normalized_fees,
+            allocate_symbol_fees,
         )
         return _build_ledger(
             normalized_fills,

@@ -2,7 +2,7 @@ import math
 from collections import defaultdict
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 
 from src.agents.safety import entry_halt_state, refresh_entry_halt_state, unresolved_incidents
 from src.bus.events import EventBus, publish_stage_event
@@ -10,7 +10,7 @@ from src.config import settings
 from src.logging_config import logger
 from src.markets.alpaca.sessions import NY_TZ
 from src.markets.registry import MarketRegistry
-from src.models.db import AgentMemo, RiskReservation, async_session
+from src.models.db import AgentMemo, ExecutionIntent, RiskReservation, async_session
 from src.models.schemas import EventType, PipelineStage, RiskAssessment, TradeEvent
 
 _UNKNOWN_SECTORS = {"other", "unknown", "unavailable"}
@@ -25,15 +25,52 @@ def sector_key(value: object) -> str | None:
     return cleaned.casefold()
 
 
-async def release_daily_risk(trace_id: str, session_factory) -> bool:
-    """Release an unused reservation; filled/ambiguous executions never call this."""
+async def release_daily_risk(
+    trace_id: str,
+    session_factory,
+    *,
+    allow_unsubmitted_intent: bool | None = None,
+) -> bool:
+    """Release a reservation only when no durable execution still needs its risk.
+
+    A clean rejection is proof that no fill is owned. Every other submitted,
+    accepted, ambiguous, or unknown intent pins the reservation. ExecuteAgent's
+    shadow path is the sole exception: its approved, unsubmitted intent must be
+    released before it can be marked as shadow. Committee redelivery explicitly
+    disables that exception so an approved-but-unsubmitted intent fails closed.
+
+    The intent predicate is part of the reservation UPDATE, not a separate
+    check. PostgreSQL also shares ExecuteAgent's final-submission advisory lock:
+    if a concurrent intent insert is not visible, its final gate must observe the
+    released reservation and reject before any broker submission.
+    """
+    if allow_unsubmitted_intent is None:
+        allow_unsubmitted_intent = not settings.order_submission_enabled
     try:
         async with session_factory() as session:
+            if session.bind and session.bind.dialect.name == "postgresql":
+                await session.execute(text("SELECT pg_advisory_xact_lock(741852963)"))
+
+            safe_intent = ExecutionIntent.status == "rejected"
+            if allow_unsubmitted_intent:
+                safe_intent = or_(
+                    safe_intent,
+                    and_(
+                        ExecutionIntent.status == "approved",
+                        ExecutionIntent.submitted_at.is_(None),
+                    ),
+                )
+            blocking_intent = (
+                select(ExecutionIntent.id)
+                .where(ExecutionIntent.trace_id == trace_id)
+                .where(~safe_intent)
+            )
             result = await session.execute(
                 update(RiskReservation)
                 .where(
                     RiskReservation.trace_id == trace_id,
                     RiskReservation.status == "reserved",
+                    ~blocking_intent.exists(),
                 )
                 .values(status="released")
             )

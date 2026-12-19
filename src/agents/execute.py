@@ -2,6 +2,8 @@ import asyncio
 import hashlib
 import json
 import math
+import os
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select, text
@@ -47,8 +49,17 @@ RECOVERABLE_INTENT_STATUSES = (
     "protection_failed",
 )
 PROTECTION_CONFIRMATION_ATTEMPTS = 3
-CLEANUP_RETRY_STATUSES = {"failed", "rejected", "canceled", "expired"}
+CLEANUP_RETRY_STATUSES = {
+    "failed",
+    "rejected",
+    "canceled",
+    "expired",
+    "partial",
+    "unverified",
+    "submitting",
+}
 PROTECTION_CONFIRMATION_INTERVAL_SECONDS = 0.5
+QUANTITY_TOLERANCE = 1e-7
 
 
 class ExecuteAgent:
@@ -57,6 +68,125 @@ class ExecuteAgent:
     def __init__(self, registry: MarketRegistry, bus: EventBus) -> None:
         self.registry = registry
         self.bus = bus
+
+    @staticmethod
+    def _recovery_lock_key(value: str) -> int:
+        digest = hashlib.sha256(value.encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big", signed=True)
+
+    @asynccontextmanager
+    async def _recovery_claim(self, trace_id: str):
+        """Own one recovery without keeping a DB transaction open over I/O.
+
+        PostgreSQL session advisory locks and SQLite sidecar file locks are both
+        released by the OS after a process crash. The commit before yielding is
+        intentional: only the lock, never a stale database transaction, survives
+        broker reads and order requests.
+        """
+        async with async_session() as db:
+            bind = db.bind
+            dialect = bind.dialect.name if bind is not None else None
+            if dialect == "postgresql":
+                key = self._recovery_lock_key(f"execute-recovery:{trace_id}")
+                # A session-level advisory lock belongs to the physical DBAPI
+                # connection, not to an AsyncSession transaction. Keep this exact
+                # AsyncConnection checked out until unlock; Session.commit() could
+                # otherwise return the locked connection to the pool for reentrant
+                # reuse or run pg_advisory_unlock on a different connection.
+                async with bind.connect() as connection:
+                    acquired = False
+                    try:
+                        acquired = bool(
+                            await connection.scalar(
+                                text("SELECT pg_try_advisory_lock(:key)"), {"key": key}
+                            )
+                        )
+                        # End only the transaction. The connection context remains
+                        # open and pinned throughout broker I/O below.
+                        await connection.commit()
+                    except BaseException as exc:
+                        # The server may have acquired the lock before a query or
+                        # commit response was lost. Do not pool that connection,
+                        # including when cancellation interrupted the response.
+                        acquired = False
+                        await connection.invalidate()
+                        if not isinstance(exc, Exception):
+                            raise
+                        logger.error("execution_recovery_claim_failed", error=str(exc))
+                    if not acquired:
+                        yield False
+                        return
+                    try:
+                        yield True
+                    finally:
+                        try:
+                            unlocked = bool(
+                                await connection.scalar(
+                                    text("SELECT pg_advisory_unlock(:key)"), {"key": key}
+                                )
+                            )
+                            if not unlocked:
+                                raise RuntimeError("PostgreSQL did not hold the recovery lock")
+                            await connection.commit()
+                        except BaseException as exc:
+                            # A failed/ambiguous unlock must never return a possibly
+                            # locked physical session to the engine's pool. Preserve
+                            # cancellation and other process-control exceptions.
+                            await connection.invalidate()
+                            if not isinstance(exc, Exception):
+                                raise
+                            logger.error("execution_recovery_unlock_failed", error=str(exc))
+                return
+
+            if dialect == "sqlite":
+                database = getattr(getattr(bind, "url", None), "database", None)
+                if not database or database == ":memory:":
+                    # A private in-memory database cannot be shared cross-process.
+                    yield True
+                    return
+                suffix = hashlib.sha256(trace_id.encode("utf-8")).hexdigest()[:24]
+                path = f"{database}.execute-recovery-{suffix}.lock"
+                descriptor = None
+                try:
+                    import fcntl
+
+                    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+                    try:
+                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        os.close(descriptor)
+                        descriptor = None
+                except Exception as exc:  # noqa: BLE001
+                    if descriptor is not None:
+                        os.close(descriptor)
+                        descriptor = None
+                    logger.error("execution_recovery_claim_failed", error=str(exc))
+                try:
+                    yield descriptor is not None
+                finally:
+                    if descriptor is not None:
+                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        os.close(descriptor)
+                return
+
+            # Existing unit fakes have no engine. Real unsupported databases fail
+            # closed rather than pretending a process-local lock is sufficient.
+            if bind is None:
+                yield True
+            else:
+                logger.error("execution_recovery_claim_unsupported", dialect=dialect)
+                yield False
+
+    @staticmethod
+    async def _begin_fill_write(db, trace_id: str) -> None:
+        """Serialize the short select-and-insert transaction across processes."""
+        bind = db.bind
+        dialect = bind.dialect.name if bind is not None else None
+        if dialect == "postgresql":
+            key = ExecuteAgent._recovery_lock_key(f"execute-fill:{trace_id}")
+            await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
+        elif dialect == "sqlite":
+            await db.execute(text("BEGIN IMMEDIATE"))
 
     async def handle(self, event: TradeEvent) -> None:
         if event.event_type != EventType.COMMITTEE_GO:
@@ -523,7 +653,13 @@ class ExecuteAgent:
         # A buy limit is a ceiling: round downward without weakening it.
         return math.floor(reference * (1 + fraction) * 100 + 1e-9) / 100
 
-    async def _record_fill(self, intent: ExecutionIntent, result: OrderResult) -> bool:
+    async def _record_fill(
+        self,
+        intent: ExecutionIntent,
+        result: OrderResult,
+        *,
+        recovery_claimed: bool = False,
+    ) -> bool:
         """Persist an exact broker fill, bounded risk, and confirmed protection."""
         event = TradeEvent.model_validate(intent.request["event"])
         adapter = self.registry.get(event.market)
@@ -669,6 +805,7 @@ class ExecuteAgent:
             failure = None
         now = datetime.now(UTC).replace(tzinfo=None)
         async with async_session() as db:
+            await self._begin_fill_write(db, intent.trace_id)
             existing = await db.execute(select(TradeRecord).where(TradeRecord.trace_id == event.trace_id))
             trade = existing.scalars().first()
             if trade:
@@ -721,10 +858,15 @@ class ExecuteAgent:
                     "fill_risk_limit_exceeded",
                     "protection_or_levels_failed",
                 }
+                durable_reason = (intent.result or {}).get("reason")
                 rejection_failure = (
                     intent.error
                     if intent.error in known_failures
-                    else reconciliation if reconciliation in known_failures else failure
+                    else durable_reason
+                    if durable_reason in known_failures
+                    else reconciliation
+                    if reconciliation in known_failures
+                    else failure
                 ) or "entry_validation_failed"
                 protection_rejected = rejection_failure == "protection_or_levels_failed" or (
                     rejection_failure == "entry_validation_failed"
@@ -744,7 +886,11 @@ class ExecuteAgent:
                 )
                 if retry_cleanup:
                     await self._request_owned_close(
-                        intent, adapter, result, rejection_failure
+                        intent,
+                        adapter,
+                        result,
+                        rejection_failure,
+                        recovery_claimed=recovery_claimed,
                     )
                 else:
                     logger.info(
@@ -823,7 +969,13 @@ class ExecuteAgent:
                 failure or "entry_validation_failed",
                 session_factory=async_session,
             )
-            await self._request_owned_close(intent, adapter, result, failure or "entry_failed")
+            await self._request_owned_close(
+                intent,
+                adapter,
+                result,
+                failure or "entry_failed",
+                recovery_claimed=recovery_claimed,
+            )
             return False
 
         await self._publish_trade_opened(event, intent, trade)
@@ -883,94 +1035,385 @@ class ExecuteAgent:
         adapter,
         result: OrderResult,
         reason: str,
+        *,
+        recovery_claimed: bool = False,
     ) -> bool:
-        """Close only a sole position proved to belong to this exact entry fill."""
+        """Close only the residual proved to belong to this exact entry cycle."""
+        if recovery_claimed:
+            return await self._request_owned_close_claimed(intent, adapter, result, reason)
+        async with self._recovery_claim(intent.trace_id) as claimed:
+            if not claimed:
+                return False
+            return await self._request_owned_close_claimed(intent, adapter, result, reason)
+
+    async def _request_owned_close_claimed(
+        self,
+        intent: ExecutionIntent,
+        adapter,
+        result: OrderResult,
+        reason: str,
+    ) -> bool:
+        # Re-read after claiming so a stale recover() selection cannot repeat a
+        # cleanup that another process has already completed.
+        async with async_session() as db:
+            stored = await db.scalar(
+                select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
+            )
+            trade = await db.scalar(
+                select(TradeRecord).where(TradeRecord.trace_id == intent.trace_id)
+            )
+            if stored is None or trade is None:
+                return False
+            if stored.status == "cleanup_complete" or trade.status == "closed":
+                return False
+            intent = stored
+            rows = await db.execute(
+                select(TradeRecord).where(
+                    TradeRecord.symbol == intent.symbol,
+                    TradeRecord.status.in_(("open", "reconcile")),
+                )
+            )
+            owners = list(rows.scalars().all())
+        if len(owners) != 1 or owners[0].trace_id != intent.trace_id:
+            logger.error("owned_entry_cleanup_blocked", symbol=intent.symbol, error="owner conflict")
+            return False
+
         try:
-            positions = await adapter.get_positions()
-            owned = [p for p in positions if p.symbol.upper() == intent.symbol.upper()]
-            if len(owned) != 1:
-                raise ValueError("Owned broker position is absent or ambiguous")
-            position = owned[0]
-            if (
-                float(result.filled_qty) > float(intent.quantity) + 1e-9
-                or position.direction.value != intent.direction
-                or abs(float(position.quantity) - float(result.filled_qty)) > 1e-7
-            ):
-                raise ValueError("Broker position/fill quantity is not exact and bounded")
-
-            async with async_session() as db:
-                rows = await db.execute(
-                    select(TradeRecord).where(
-                        TradeRecord.symbol == intent.symbol,
-                        TradeRecord.status.in_(("open", "reconcile")),
-                    )
-                )
-                owners = list(rows.scalars().all())
-            if len(owners) != 1 or owners[0].trace_id != intent.trace_id:
-                raise ValueError("Another durable trade may own the symbol")
-
-            after = result.filled_at - timedelta(minutes=5)
-            fills = await adapter.get_fills(after)
-            matching = [
-                row
-                for row in fills
-                if row.get("order_id") == result.order_id
-                and str(row.get("symbol", "")).upper() == intent.symbol.upper()
-            ]
-            if not matching or len({row.get("id") for row in matching}) != len(matching):
-                raise ValueError("Unique FILL activities must prove this entry owns the position")
-            expected_side = "buy" if intent.direction == TradeDirection.LONG.value else "sell"
-            quantities = [float(row["qty"]) for row in matching]
-            prices = [float(row["price"]) for row in matching]
-            if (
-                any(row.get("side") != expected_side for row in matching)
-                or any(
-                    not math.isfinite(value) or value <= 0
-                    for value in quantities + prices
-                )
-            ):
-                raise ValueError("Entry FILL activities have invalid side, quantity, or price")
-            fill_quantity = sum(quantities)
-            fill_price = sum(
-                quantity * price for quantity, price in zip(quantities, prices, strict=True)
-            ) / fill_quantity
-            if (
-                abs(fill_quantity - float(result.filled_qty)) > 1e-7
-                or abs(fill_price - float(result.filled_price)) > 1e-6
-            ):
-                raise ValueError("FILL activities do not match the terminal entry quantity/price")
-
-            if isinstance(adapter, AlpacaAdapter):
-                cleanup = await adapter.close_position(
-                    intent.symbol,
-                    expected_direction=TradeDirection(intent.direction),
-                    expected_quantity=float(result.filled_qty),
-                )
-            else:
-                cleanup = await adapter.close_position(intent.symbol)
+            residual = await self._owned_cycle_residual(intent, adapter, result)
         except Exception as exc:  # noqa: BLE001
             logger.error("owned_entry_cleanup_blocked", symbol=intent.symbol, error=str(exc))
             return False
 
+        previous = dict((intent.result or {}).get("cleanup") or {})
+        if residual <= QUANTITY_TOLERANCE:
+            # Crash recovery can observe the close fill before its local outcome
+            # was committed. The closed cycle plus an actually flat account is
+            # authoritative; no second order is necessary.
+            cleanup = OrderResult(
+                order_id=(
+                    previous.get("order_id")
+                    or previous.get("client_order_id")
+                    or f"ledger-{intent.trace_id}"
+                ),
+                symbol=intent.symbol,
+                status="closed",
+                filled_qty=float(result.filled_qty),
+                client_order_id=previous.get("client_order_id"),
+            )
+            await self._persist_cleanup(
+                intent, result, reason, cleanup, previous, residual=0.0, complete=True
+            )
+            return True
+
+        try:
+            attempt = max(1, int(previous.get("attempt") or 1))
+        except (TypeError, ValueError):
+            attempt = 1
+        previous_status = str(previous.get("status") or "")
+        previous_filled = float(previous.get("filled_qty") or 0)
+        previous_requested = float(previous.get("requested_qty") or 0)
+        terminal_retry = previous_status in {"canceled", "rejected", "expired"}
+        partial_retry = previous_filled > 0 and (
+            previous_status != "filled"
+            or (
+                previous_requested > 0
+                and previous_filled + QUANTITY_TOLERANCE < previous_requested
+            )
+        )
+        if not previous.get("client_order_id") or terminal_retry or partial_retry:
+            attempt = max(1, int(previous.get("attempt") or 0) + 1)
+        client_order_id = self._cleanup_client_order_id(intent.trace_id, attempt)
+        request_state = {
+            "attempt": attempt,
+            "client_order_id": client_order_id,
+            "requested_qty": residual,
+        }
+        try:
+            await self._persist_cleanup_request(
+                intent, result, reason, client_order_id, attempt, residual
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("owned_entry_cleanup_request_not_durable", error=str(exc))
+            return False
+
+        try:
+            if isinstance(adapter, AlpacaAdapter):
+                cleanup = await adapter.close_position(
+                    intent.symbol,
+                    expected_direction=TradeDirection(intent.direction),
+                    expected_quantity=residual,
+                    client_order_id=client_order_id,
+                )
+            else:
+                cleanup = await adapter.close_position(intent.symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("owned_entry_cleanup_request_failed", error=str(exc))
+            cleanup = OrderResult(
+                order_id=previous.get("order_id") or client_order_id,
+                symbol=intent.symbol,
+                status="failed",
+                client_order_id=client_order_id,
+            )
+
+        try:
+            remaining = await self._owned_cycle_residual(intent, adapter, result)
+        except Exception as exc:  # noqa: BLE001
+            await self._persist_cleanup(
+                intent,
+                result,
+                reason,
+                cleanup,
+                request_state,
+                residual=None,
+                complete=False,
+                outcome="unverified",
+                detail=str(exc)[:500],
+            )
+            return False
+
+        if remaining <= QUANTITY_TOLERANCE:
+            await self._persist_cleanup(
+                intent,
+                result,
+                reason,
+                cleanup,
+                request_state,
+                residual=0.0,
+                complete=True,
+            )
+            return True
+
+        outcome = (
+            "partial"
+            if remaining < residual - QUANTITY_TOLERANCE or cleanup.filled_qty
+            else cleanup.status
+            if cleanup.status in {"failed", "rejected", "canceled", "expired"}
+            else "unverified"
+        )
+        await self._persist_cleanup(
+            intent,
+            result,
+            reason,
+            cleanup,
+            request_state,
+            residual=remaining,
+            complete=False,
+            outcome=outcome,
+        )
+        return False
+
+    async def _owned_cycle_residual(
+        self, intent: ExecutionIntent, adapter, result: OrderResult
+    ) -> float:
+        """Match the broker position to one complete, unreplaced entry cycle."""
+        positions = await adapter.get_positions()
+        after = result.filled_at - timedelta(minutes=5)
+        fills = await adapter.get_fills(after)
+        symbol = intent.symbol.upper()
+        owned = [row for row in positions if row.symbol.upper() == symbol]
+        if len(owned) > 1:
+            raise ValueError("Broker position is ambiguous")
+        activities = [
+            row for row in fills if str(row.get("symbol", "")).upper() == symbol
+        ]
+        if not activities or len({row.get("id") for row in activities}) != len(activities):
+            raise ValueError("Symbol FILL activities are missing or duplicated")
+        matching = [row for row in activities if row.get("order_id") == result.order_id]
+        if not matching:
+            raise ValueError("Original entry FILL activity is absent")
+
+        expected_side = "buy" if intent.direction == TradeDirection.LONG.value else "sell"
+        entry_quantities = [float(row["qty"]) for row in matching]
+        entry_prices = [float(row["price"]) for row in matching]
+        if (
+            any(row.get("side") != expected_side for row in matching)
+            or any(
+                not math.isfinite(value) or value <= 0
+                for value in entry_quantities + entry_prices
+            )
+        ):
+            raise ValueError("Entry FILL activities have invalid side, quantity, or price")
+        entry_quantity = sum(entry_quantities)
+        entry_price = sum(
+            quantity * price
+            for quantity, price in zip(entry_quantities, entry_prices, strict=True)
+        ) / entry_quantity
+        if (
+            entry_quantity > float(intent.quantity) + QUANTITY_TOLERANCE
+            or abs(entry_quantity - float(result.filled_qty)) > QUANTITY_TOLERANCE
+            or abs(entry_price - float(result.filled_price)) > 1e-6
+        ):
+            raise ValueError("FILL activities do not match the terminal entry")
+
+        normalized = []
+        for row in activities:
+            try:
+                activity_id = str(row["id"])
+                side = str(row["side"]).lower()
+                quantity = float(row["qty"])
+                price = float(row["price"])
+                stamp = row["time"]
+                if not isinstance(stamp, datetime):
+                    raise TypeError("missing activity time")
+                stamp = stamp.replace(tzinfo=UTC) if stamp.tzinfo is None else stamp.astimezone(UTC)
+                if (
+                    not activity_id
+                    or side not in {"buy", "sell"}
+                    or not math.isfinite(quantity)
+                    or not math.isfinite(price)
+                    or quantity <= 0
+                    or price <= 0
+                ):
+                    raise ValueError("invalid activity fields")
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid symbol FILL activity: {exc}") from exc
+            normalized.append((stamp, activity_id, row, side, quantity))
+        entry_ids = {str(row["id"]) for row in matching}
+        entry_start = min(item[0] for item in normalized if item[1] in entry_ids)
+        batches = {}
+        for stamp, activity_id, row, side, quantity in normalized:
+            if stamp >= entry_start:
+                batches.setdefault(stamp, []).append((activity_id, row, side, quantity))
+
+        signed_quantity = 0.0
+        flat = False
+        for stamp in sorted(batches):
+            batch = batches[stamp]
+            if flat:
+                raise ValueError("Original entry cycle was replaced after becoming flat")
+            for activity_id, row, side, _quantity in batch:
+                is_entry = activity_id in entry_ids and row.get("order_id") == result.order_id
+                if not is_entry and side == expected_side:
+                    raise ValueError("External same-direction fill added to the entry cycle")
+
+            # Activity IDs are identifiers, not execution chronology. Fills with
+            # one timestamp are an unordered batch: reject external additions,
+            # then validate only the batch's net residual and final broker state.
+            batch_signed = sum(
+                quantity if side == "buy" else -quantity
+                for _activity_id, _row, side, quantity in batch
+            )
+            signed_quantity += batch_signed
+            residual = (
+                signed_quantity
+                if intent.direction == TradeDirection.LONG.value
+                else -signed_quantity
+            )
+            if residual < -QUANTITY_TOLERANCE or residual > entry_quantity + QUANTITY_TOLERANCE:
+                raise ValueError("Entry cycle crossed flat or exceeded its original quantity")
+            flat = abs(residual) <= QUANTITY_TOLERANCE
+
+        residual = (
+            signed_quantity
+            if intent.direction == TradeDirection.LONG.value
+            else -signed_quantity
+        )
+        if not owned:
+            if residual > QUANTITY_TOLERANCE:
+                raise ValueError("Open entry-cycle ledger has no broker position")
+            return 0.0
+        position = owned[0]
+        if residual <= QUANTITY_TOLERANCE:
+            raise ValueError("A different broker position replaced the closed entry cycle")
+        if (
+            position.direction.value != intent.direction
+            or not math.isfinite(float(position.quantity))
+            or abs(float(position.quantity) - residual) > QUANTITY_TOLERANCE
+        ):
+            raise ValueError("Broker position does not match the entry-cycle residual")
+        return residual
+
+    @staticmethod
+    def _cleanup_client_order_id(trace_id: str, attempt: int) -> str:
+        digest = hashlib.sha256(f"cleanup:{trace_id}".encode()).hexdigest()[:26]
+        return f"aitc-{digest}-{attempt:04d}"
+
+    async def _persist_cleanup_request(
+        self,
+        intent: ExecutionIntent,
+        result: OrderResult,
+        reason: str,
+        client_order_id: str,
+        attempt: int,
+        residual: float,
+    ) -> None:
+        payload = {
+            "status": "submitting",
+            "order_id": client_order_id,
+            "symbol": intent.symbol,
+            "client_order_id": client_order_id,
+            "attempt": attempt,
+            "requested_qty": residual,
+        }
         async with async_session() as db:
-            trade = await db.scalar(select(TradeRecord).where(TradeRecord.trace_id == intent.trace_id))
-            stored_intent = await db.scalar(
+            stored = await db.scalar(
                 select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
             )
-            if trade:
-                trade.reconciliation_status = f"entry_cleanup_{cleanup.status}"
-            if stored_intent:
-                stored_intent.result = {
-                    "entry": result.model_dump(mode="json"),
-                    "cleanup": cleanup.model_dump(mode="json"),
-                    "reason": reason,
-                }
-                if cleanup.status in {"filled", "closed"}:
-                    # A confirmed terminal cleanup leaves recovery permanently;
-                    # the monitor still reconciles actual exit fills and incidents.
-                    stored_intent.status = "cleanup_complete"
+            trade = await db.scalar(
+                select(TradeRecord).where(TradeRecord.trace_id == intent.trace_id)
+            )
+            if stored is None or trade is None or stored.status == "cleanup_complete":
+                raise ValueError("Cleanup ownership changed before request")
+            stored.status = "protection_failed"
+            stored.result = {
+                "entry": result.model_dump(mode="json"),
+                "cleanup": payload,
+                "reason": reason,
+            }
+            trade.reconciliation_status = "entry_cleanup_submitting"
             await db.commit()
-        return cleanup.status in {"filled", "closed"}
+        intent.status = "protection_failed"
+        intent.result = {"entry": result.model_dump(mode="json"), "cleanup": payload, "reason": reason}
+
+    async def _persist_cleanup(
+        self,
+        intent: ExecutionIntent,
+        result: OrderResult,
+        reason: str,
+        cleanup: OrderResult,
+        request_state: dict,
+        *,
+        residual: float | None,
+        complete: bool,
+        outcome: str | None = None,
+        detail: str | None = None,
+    ) -> None:
+        cleanup_payload = cleanup.model_dump(mode="json")
+        cleanup_payload.update(
+            {
+                "attempt": request_state.get("attempt"),
+                "client_order_id": cleanup.client_order_id or request_state.get("client_order_id"),
+                "requested_qty": request_state.get("requested_qty", result.filled_qty),
+                "verified_residual_qty": residual,
+                "verified_flat": complete,
+            }
+        )
+        if detail:
+            cleanup_payload["verification_error"] = detail
+        status = outcome or ("filled" if complete else cleanup.status)
+        async with async_session() as db:
+            stored = await db.scalar(
+                select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
+            )
+            trade = await db.scalar(
+                select(TradeRecord).where(TradeRecord.trace_id == intent.trace_id)
+            )
+            if stored is None or trade is None:
+                return
+            stored.status = "cleanup_complete" if complete else "protection_failed"
+            stored.result = {
+                "entry": result.model_dump(mode="json"),
+                "cleanup": cleanup_payload,
+                "reason": reason,
+            }
+            trade.reconciliation_status = f"entry_cleanup_{status}"
+            await db.commit()
+        intent.status = "cleanup_complete" if complete else "protection_failed"
+        intent.result = {
+            "entry": result.model_dump(mode="json"),
+            "cleanup": cleanup_payload,
+            "reason": reason,
+        }
 
     async def _resolve_closed_cleanup_incidents(self) -> None:
         """Finish DB-only cleanup reconciliation without another broker request."""
@@ -1003,99 +1446,52 @@ class ExecuteAgent:
             )
             intents = rows.scalars().all()
 
-        for intent in intents:
-            adapter = self.registry.get(MarketType(intent.market))
-            try:
-                data = await adapter.get_order_by_client_order_id(intent.client_order_id)
-                if data is None:
-                    stamp = intent.submitted_at or intent.created_at or datetime.now(UTC)
-                    if stamp.tzinfo is not None:
-                        stamp = stamp.astimezone(UTC).replace(tzinfo=None)
-                    age = datetime.now(UTC).replace(tzinfo=None) - stamp
-                    if age < timedelta(seconds=settings.recovery_grace_seconds):
-                        continue
-                    if intent.status == "approved":
-                        await self._set_intent_status(
-                            intent,
-                            "rejected",
-                            error="No broker order exists for an unsubmitted durable intent",
-                        )
-                        await release_daily_risk(intent.trace_id, async_session)
-                        await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
-                    else:
-                        await self._set_intent_status(
-                            intent,
-                            "uncertain",
-                            error="No broker order found after submission; ownership remains unresolved",
-                        )
-                        await self._quarantine_intent(
-                            intent,
-                            "order_not_found",
-                            "Submitted client order is absent after the recovery grace period",
-                        )
+        for selected in intents:
+            async with self._recovery_claim(selected.trace_id) as claimed:
+                if not claimed:
                     continue
-
-                order = OrderRequest.model_validate(intent.request["order"])
-                if data.get("status") not in TERMINAL_ORDER_STATUSES:
-                    data = await adapter._cancel_and_fetch(data.get("id"), data)
-                result = adapter._entry_result(order, data)
-                complete_fill = bool(
-                    result.status == "filled"
-                    and result.filled_price
-                    and result.filled_qty
-                    and result.filled_at
-                )
-                if complete_fill:
-                    async with async_session() as db:
-                        conflict = await db.execute(
-                            select(TradeRecord).where(
-                                TradeRecord.symbol == intent.symbol,
-                                TradeRecord.trace_id != intent.trace_id,
-                                TradeRecord.status.in_(("open", "reconcile")),
-                            )
+                async with async_session() as db:
+                    intent = await db.scalar(
+                        select(ExecutionIntent).where(
+                            ExecutionIntent.trace_id == selected.trace_id
                         )
-                        if conflict.scalars().first() is not None:
-                            await self._set_intent_status(
-                                intent,
-                                "uncertain",
-                                result=result.model_dump(mode="json"),
-                                broker_order_id=result.order_id,
-                                error="Another active trade may own the broker position",
-                            )
-                            await self._quarantine_intent(
-                                intent,
-                                "ownership_conflict",
-                                "Exact entry filled, but another active trade owns the symbol",
-                            )
-                            continue
-                    recovery_status = (
-                        "protection_failed"
-                        if intent.status == "protection_failed"
-                        else "fill_received"
                     )
-                    await self._set_intent_status(
-                        intent,
-                        recovery_status,
-                        result=result.model_dump(mode="json"),
-                        broker_order_id=result.order_id,
-                        error=intent.error if recovery_status == "protection_failed" else None,
-                    )
-                    if await self._record_fill(intent, result):
-                        recovered += 1
+                if intent is None or intent.status not in RECOVERABLE_INTENT_STATUSES:
                     continue
+                if await self._recover_claimed_intent(intent):
+                    recovered += 1
 
-                clean_rejection = (
-                    result.status in {"rejected", "canceled", "expired"}
-                    and not result.filled_qty
-                    and not result.filled_price
-                    and data.get("status") in TERMINAL_ORDER_STATUSES
-                )
-                if clean_rejection:
+        await self._detect_orphan_positions()
+        return recovered
+
+    @staticmethod
+    def _entry_recovery_result(intent: ExecutionIntent, result: OrderResult) -> dict:
+        """Refresh entry evidence without erasing durable cleanup evidence."""
+        entry = result.model_dump(mode="json")
+        existing = intent.result or {}
+        if existing and (intent.status == "protection_failed" or "cleanup" in existing):
+            # Transient recovery failures can change protection_failed to
+            # uncertain. Cleanup preservation must depend on the durable evidence,
+            # not on whichever status the latest broker read happened to produce.
+            return {**existing, "entry": entry}
+        return entry
+
+    async def _recover_claimed_intent(self, intent: ExecutionIntent) -> bool:
+        adapter = self.registry.get(MarketType(intent.market))
+        try:
+            data = await adapter.get_order_by_client_order_id(intent.client_order_id)
+            if data is None:
+                stamp = intent.submitted_at or intent.created_at or datetime.now(UTC)
+                if stamp.tzinfo is not None:
+                    stamp = stamp.astimezone(UTC).replace(tzinfo=None)
+                age = datetime.now(UTC).replace(tzinfo=None) - stamp
+                if age < timedelta(seconds=settings.recovery_grace_seconds):
+                    return False
+                if intent.status == "approved":
                     await self._set_intent_status(
                         intent,
                         "rejected",
-                        result=result.model_dump(mode="json"),
-                        broker_order_id=result.order_id,
+                        error="No broker order exists for an unsubmitted durable intent",
                     )
                     await release_daily_risk(intent.trace_id, async_session)
                     await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
@@ -1103,27 +1499,99 @@ class ExecuteAgent:
                     await self._set_intent_status(
                         intent,
                         "uncertain",
-                        result=result.model_dump(mode="json"),
-                        broker_order_id=result.order_id,
-                        error="Broker order is not terminal or its fill is malformed",
+                        error="No broker order found after submission; ownership remains unresolved",
                     )
                     await self._quarantine_intent(
                         intent,
-                        "order_reconciliation",
-                        "Exact order cancellation/fill state is not yet authoritative",
+                        "order_not_found",
+                        "Submitted client order is absent after the recovery grace period",
                     )
-            except Exception as exc:  # noqa: BLE001
-                logger.error(
-                    "execution_recovery_failed",
-                    symbol=intent.symbol,
-                    client_order_id=intent.client_order_id,
-                    error=str(exc),
-                )
-                await self._set_intent_status(intent, "uncertain", error=str(exc)[:500])
-                await self._quarantine_intent(intent, "recovery_unavailable", str(exc)[:500])
+                return False
 
-        await self._detect_orphan_positions()
-        return recovered
+            order = OrderRequest.model_validate(intent.request["order"])
+            if data.get("status") not in TERMINAL_ORDER_STATUSES:
+                data = await adapter._cancel_and_fetch(data.get("id"), data)
+            result = adapter._entry_result(order, data)
+            complete_fill = bool(
+                result.status == "filled"
+                and result.filled_price
+                and result.filled_qty
+                and result.filled_at
+            )
+            if complete_fill:
+                async with async_session() as db:
+                    conflict = await db.execute(
+                        select(TradeRecord).where(
+                            TradeRecord.symbol == intent.symbol,
+                            TradeRecord.trace_id != intent.trace_id,
+                            TradeRecord.status.in_(("open", "reconcile")),
+                        )
+                    )
+                    if conflict.scalars().first() is not None:
+                        await self._set_intent_status(
+                            intent,
+                            "uncertain",
+                            result=self._entry_recovery_result(intent, result),
+                            broker_order_id=result.order_id,
+                            error="Another active trade may own the broker position",
+                        )
+                        await self._quarantine_intent(
+                            intent,
+                            "ownership_conflict",
+                            "Exact entry filled, but another active trade owns the symbol",
+                        )
+                        return False
+                recovery_status = (
+                    "protection_failed" if intent.status == "protection_failed" else "fill_received"
+                )
+                recovery_result = self._entry_recovery_result(intent, result)
+                await self._set_intent_status(
+                    intent,
+                    recovery_status,
+                    result=recovery_result,
+                    broker_order_id=result.order_id,
+                    error=intent.error if recovery_status == "protection_failed" else None,
+                )
+                return await self._record_fill(intent, result, recovery_claimed=True)
+
+            clean_rejection = (
+                result.status in {"rejected", "canceled", "expired"}
+                and not result.filled_qty
+                and not result.filled_price
+                and data.get("status") in TERMINAL_ORDER_STATUSES
+            )
+            if clean_rejection:
+                await self._set_intent_status(
+                    intent,
+                    "rejected",
+                    result=self._entry_recovery_result(intent, result),
+                    broker_order_id=result.order_id,
+                )
+                await release_daily_risk(intent.trace_id, async_session)
+                await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
+            else:
+                await self._set_intent_status(
+                    intent,
+                    "uncertain",
+                    result=self._entry_recovery_result(intent, result),
+                    broker_order_id=result.order_id,
+                    error="Broker order is not terminal or its fill is malformed",
+                )
+                await self._quarantine_intent(
+                    intent,
+                    "order_reconciliation",
+                    "Exact order cancellation/fill state is not yet authoritative",
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "execution_recovery_failed",
+                symbol=intent.symbol,
+                client_order_id=intent.client_order_id,
+                error=str(exc),
+            )
+            await self._set_intent_status(intent, "uncertain", error=str(exc)[:500])
+            await self._quarantine_intent(intent, "recovery_unavailable", str(exc)[:500])
+        return False
 
     async def _detect_orphan_positions(self) -> None:
         """Quarantine unowned broker exposure without sending any order."""

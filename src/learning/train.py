@@ -234,7 +234,7 @@ def fit_report(trades: list[SimTrade], symbols_ok: int, symbols_tried: int) -> d
 
 
 async def fetch_and_train(days: int = 365, timeframe: str = "1H") -> dict:
-    from src.learning.adaptive import persist_rules, rules
+    from src.learning.adaptive import persist_rules
     from src.markets.alpaca.adapter import AlpacaAdapter
 
     adapter = AlpacaAdapter()
@@ -255,8 +255,7 @@ async def fetch_and_train(days: int = 365, timeframe: str = "1H") -> dict:
         await adapter.close()
 
     report = fit_report(all_trades, ok, len(TRAIN_UNIVERSE))
-    rules.apply_train_fit(report)
-    await persist_rules()
+    await persist_rules(train_report=report)
     logger.info("train_complete", **{k: report[k] for k in ("trades", "win_rate", "expectancy", "min_score", "require_candle")})
     return report
 

@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from .data import MarketData
+from .data import MarketData, PointInTimeMarketData
 from .models import (
     Bar,
     Direction,
@@ -28,8 +28,13 @@ ET = ZoneInfo("America/New_York")
 
 @dataclass(frozen=True, slots=True)
 class StrategyContext:
-    data: MarketData
+    data: MarketData | PointInTimeMarketData
     now: datetime
+
+    def __post_init__(self) -> None:
+        # Never retain the source dataset in a public strategy callback. The
+        # detached view has no private back-reference that can bypass filtering.
+        object.__setattr__(self, "data", self.data.visible_at(self.now))
 
     def completed_bars(self, symbol: str, timeframe: str | None = None) -> tuple[Bar, ...]:
         return self.data.bars_until(symbol, self.now, timeframe)

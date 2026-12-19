@@ -4,7 +4,7 @@ No module in this package imports live execution agents, broker adapters, or
 network clients.  Public helpers operate on immutable local records only.
 """
 
-from .data import MarketData, in_memory_manifest, load_market_data
+from .data import MarketData, PointInTimeMarketData, in_memory_manifest, load_market_data
 from .engine import ReplayResult, replay
 from .models import (
     Bar,
@@ -24,6 +24,7 @@ __all__ = [
     "Direction",
     "EntryDecision",
     "MarketData",
+    "PointInTimeMarketData",
     "Quote",
     "ReplayConfig",
     "ReplayResult",

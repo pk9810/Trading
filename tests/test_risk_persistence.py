@@ -94,8 +94,13 @@ class _RiskSession:
             raise RuntimeError("database unavailable")
         matched = list(self.database.reservations)
         for criterion in getattr(query, "_where_criteria", ()):
-            left = criterion.left
-            right = criterion.right.value
+            left = getattr(criterion, "left", None)
+            right_expression = getattr(criterion, "right", None)
+            if left is None or not hasattr(right_expression, "value"):
+                # The real-database regression cases exercise NOT EXISTS. This
+                # lightweight reservation-only fake has no intents to exclude.
+                continue
+            right = right_expression.value
             if getattr(left, "key", None):
                 matched = [row for row in matched if getattr(row, left.key) == right]
             elif getattr(getattr(left, "left", None), "key", None):

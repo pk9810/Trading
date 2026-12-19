@@ -14,6 +14,7 @@ from src.research.data import (
     MarketData,
     in_memory_manifest,
     load_market_data,
+    record_digest,
     with_source_checksum,
 )
 from src.research.engine import replay
@@ -26,6 +27,8 @@ from src.research.models import (
     DailyEquity,
     Direction,
     EntryDecision,
+    EntrySignal,
+    ExitSignal,
     FillSide,
     LookaheadError,
     MissingDataError,
@@ -195,6 +198,68 @@ def target_exit(**kwargs):
     return None
 
 
+class NoEntryStrategy:
+    name = "no-entry"
+    version = "1"
+
+    def on_bar(self, current, context):
+        return None
+
+    def on_quote(self, quote, position, context):
+        return None
+
+
+class FutureReadingStrategy:
+    name = "future-reader"
+    version = "1"
+
+    def __init__(self):
+        self.snapshot = None
+
+    def on_bar(self, current, context):
+        if current.end == at(DAY, 10):
+            self.snapshot = context.data
+            future = [item for item in context.data.bars if item.end > context.now]
+            if future and future[0].close == Decimal(500):
+                return EntrySignal(
+                    symbol="AAA",
+                    signal_at=current.end,
+                    quantity=Decimal(1),
+                    stop=Decimal(90),
+                    target=Decimal(1000),
+                    not_before=current.end,
+                    expires_at=at(DAY, 16),
+                    direction=Direction.LONG,
+                )
+        return None
+
+    def on_quote(self, quote, position, context):
+        if quote.timestamp == at(DAY, 10, 2):
+            return ExitSignal(symbol="AAA", signal_at=quote.timestamp, reason="take_profit")
+        return None
+
+
+class ExpiringEntryStrategy:
+    name = "expiring-entry"
+    version = "1"
+
+    def on_bar(self, current, context):
+        expiry = at(DAY, 10, 5) if current.end == at(DAY, 10) else at(DAY, 16)
+        return EntrySignal(
+            symbol="AAA",
+            signal_at=current.end,
+            quantity=Decimal(1),
+            stop=Decimal(90),
+            target=Decimal(200),
+            not_before=current.end,
+            expires_at=expiry,
+            direction=Direction.LONG,
+        )
+
+    def on_quote(self, quote, position, context):
+        return None
+
+
 def test_production_style_technical_strategy_requires_full_exit_evaluator():
     def entry(bar, history):
         return None
@@ -273,6 +338,75 @@ def test_next_quote_entry_never_signal_close_and_completed_bars_only():
     assert fill.signal_at == at(DAY, 10)
     # The open long is valued at the final bid, not its ask or mid.
     assert result.daily_equity[-1].equity == Decimal(10000) - Decimal(102) + Decimal(103)
+
+
+def test_public_strategy_context_is_detached_and_point_in_time():
+    tomorrow = DAY + timedelta(days=1)
+    previous = session(PREVIOUS_DAY)
+    current = session()
+    not_yet_known = replace(session(tomorrow), known_at=at(DAY, 11))
+    announced = CorporateAction(
+        symbol="AAA",
+        kind="CASH_DIVIDEND",
+        effective_at=at(tomorrow, 11),
+        known_at=at(DAY, 8),
+        value=Decimal(1),
+    )
+    unknown = CorporateAction(
+        symbol="AAA",
+        kind="CASH_DIVIDEND",
+        effective_at=at(tomorrow, 12),
+        known_at=at(DAY, 11),
+        value=Decimal(2),
+    )
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1)),
+            quote(at(DAY, 10, 2), bid="400", ask="401"),
+            quote(at(DAY, 10, 3), bid="400", ask="401"),
+            quote(at(DAY, 15, 59, 30)),
+        ],
+        [completed_bar(at(DAY, 10)), completed_bar(at(DAY, 11), close="500")],
+        sessions=[previous, current, not_yet_known],
+        actions=[announced, unknown],
+    )
+    data = replace(
+        data,
+        manifest=replace(data.manifest, source_manifest_sha256="f" * 64),
+    )
+    strategy = FutureReadingStrategy()
+
+    result = replay(data, strategy, config(benchmark="NONE"))
+
+    assert result.fills == ()
+    assert result.closed_trades == ()
+    snapshot = strategy.snapshot
+    assert snapshot is not None
+    assert snapshot.as_of == at(DAY, 10)
+    assert snapshot.bars == (data.bars[0],)
+    assert snapshot.quotes == ()
+    assert snapshot.sessions == (previous, current)
+    # A genuinely announced future action is legitimate public information;
+    # an action that is not known until 11:00 remains invisible at 10:00.
+    assert snapshot.corporate_actions == (announced,)
+    visible_manifest = snapshot.manifest
+    assert visible_manifest is snapshot.manifest
+    assert visible_manifest.source("bars").record_count == 1
+    assert data.manifest.source("bars").record_count == 2
+    assert visible_manifest.source("quotes").record_count == 0
+    assert visible_manifest.source("sessions").record_count == 2
+    assert visible_manifest.source("corporate_actions").record_count == 1
+    assert visible_manifest.source_manifest_sha256 is None
+    for kind in ("quotes", "bars", "sessions", "corporate_actions", "universe"):
+        records = getattr(snapshot, kind)
+        source = visible_manifest.source(kind)
+        assert source.record_count == len(records)
+        assert source.sha256 == record_digest(records)
+    # The replay result retains source lineage even though strategy-facing view
+    # metadata describes only the bounded records.
+    assert result.dataset_id == data.manifest.dataset_id
+    with pytest.raises(LookaheadError, match="cannot be extended"):
+        snapshot.visible_at(at(DAY, 11))
 
 
 def test_future_dated_quote_cannot_execute():
@@ -516,6 +650,23 @@ def test_missing_executable_quote_means_no_fill():
     assert any("without a fabricated fill" in issue for issue in result.issues)
 
 
+def test_expired_pending_entry_does_not_suppress_later_valid_entry():
+    data = make_data(
+        [quote(at(DAY, 10, 7)), quote(at(DAY, 15, 59, 30))],
+        [completed_bar(at(DAY, 10)), completed_bar(at(DAY, 10, 6))],
+    )
+
+    result = replay(data, ExpiringEntryStrategy(), config(benchmark="NONE"))
+
+    assert len(result.fills) == 1
+    fill = result.fills[0]
+    assert fill.signal_at == at(DAY, 10, 6)
+    assert fill.timestamp == at(DAY, 10, 7)
+    assert fill.quantity == Decimal(1)
+    assert any("expired unfilled entry E000001" in issue for issue in result.issues)
+    assert not any("ignored duplicate entry" in issue for issue in result.issues)
+
+
 def test_inactive_point_in_time_universe_blocks_entry():
     inactive = UniverseRecord(
         symbol="AAA",
@@ -596,6 +747,124 @@ def test_benchmark_split_preserves_value():
     result = replay(data, technical(), config(end=at(tomorrow, 16), benchmark="SPY"))
 
     assert result.benchmarks[0].daily[-1].equity == Decimal(10000)
+
+
+def intraday_benchmark_data(terminal="fresh"):
+    day2 = DAY + timedelta(days=1)
+    day3 = DAY + timedelta(days=2)
+    cutoff = at(day3, 12)
+    quotes = [
+        quote(at(DAY, 10), "9.9", "10", symbol="SPY"),
+        quote(at(DAY, 15, 59, 30), "10", "10.1", symbol="SPY"),
+        quote(at(day2, 15, 59, 30), "10", "10.1", symbol="SPY"),
+    ]
+    if terminal == "fresh":
+        quotes.append(quote(at(day3, 11, 59, 30), "20", "20.1", symbol="SPY"))
+    elif terminal == "stale":
+        quotes.append(quote(at(day3, 11, 58), "20", "20.1", symbol="SPY"))
+    # A post-cutoff quote must never become the terminal mark.
+    quotes.append(quote(at(day3, 12, 0, 1), "1000", "1001", symbol="SPY"))
+    data = make_data(
+        quotes,
+        [completed_bar(at(DAY, 10), close="10", symbol="SPY")],
+        sessions=[session(DAY, "SPY"), session(day2, "SPY"), session(day3, "SPY")],
+    )
+    return data, cutoff, at(day2, 16)
+
+
+def test_benchmark_intraday_cutoff_uses_fresh_bid_without_adding_daily_point():
+    data, cutoff, last_close = intraday_benchmark_data()
+
+    result = replay(
+        data,
+        NoEntryStrategy(),
+        config(start=at(DAY, 9), end=cutoff, initial="1000", benchmark="SPY"),
+    )
+
+    benchmark = result.benchmarks[0]
+    assert benchmark.daily[-1].timestamp == last_close
+    assert benchmark.daily[-1].equity == Decimal(1000)
+    assert benchmark.total_return == pytest.approx(1.0)
+    assert benchmark.status == "ok"
+
+
+@pytest.mark.parametrize("terminal", ["stale", "missing"])
+def test_benchmark_intraday_cutoff_is_unavailable_without_fresh_bid(terminal):
+    data, cutoff, last_close = intraday_benchmark_data(terminal)
+
+    result = replay(
+        data,
+        NoEntryStrategy(),
+        config(start=at(DAY, 9), end=cutoff, initial="1000", benchmark="SPY"),
+    )
+
+    benchmark = result.benchmarks[0]
+    assert benchmark.daily[-1].timestamp == last_close
+    assert benchmark.daily[-1].equity == Decimal(1000)
+    assert benchmark.total_return is None
+    assert benchmark.status == "unavailable"
+
+
+def test_benchmark_initial_day_dividend_follows_initial_purchase():
+    dividend = CorporateAction(
+        symbol="SPY",
+        kind="CASH_DIVIDEND",
+        effective_at=at(DAY, 11),
+        known_at=at(DAY, 8),
+        value=Decimal(1),
+    )
+    data = make_data(
+        [
+            quote(at(DAY, 10), "9.9", "10", symbol="SPY"),
+            quote(at(DAY, 15, 59, 30), "10", "10.1", symbol="SPY"),
+        ],
+        [completed_bar(at(DAY, 10), close="10", symbol="SPY")],
+        actions=[dividend],
+    )
+
+    result = replay(
+        data,
+        NoEntryStrategy(),
+        config(initial="1000", benchmark="SPY"),
+    )
+
+    point = result.benchmarks[0].daily[-1]
+    assert point.cash == Decimal(100)
+    assert point.equity == Decimal(1100)
+    assert result.benchmarks[0].total_return == pytest.approx(0.1)
+
+
+def test_benchmark_partial_initial_fills_accumulate_on_later_quotes():
+    data = make_data(
+        [
+            quote(at(DAY, 10), "9.9", "10", ask_size="1", symbol="SPY"),
+            quote(at(DAY, 10, 1), "9.9", "10", ask_size="1000", symbol="SPY"),
+            quote(at(DAY, 15, 59, 30), "20", "20.1", symbol="SPY"),
+        ],
+        [completed_bar(at(DAY, 10), close="10", symbol="SPY")],
+    )
+
+    result = replay(
+        data,
+        NoEntryStrategy(),
+        config(initial="1000", benchmark="SPY"),
+    )
+
+    point = result.benchmarks[0].daily[-1]
+    assert point.cash == Decimal(0)
+    assert point.equity == Decimal(2000)
+    assert result.benchmarks[0].total_return == pytest.approx(1.0)
+
+    costed = replay(
+        data,
+        NoEntryStrategy(),
+        config(initial="1000", fee="1", slippage="100", benchmark="SPY"),
+    )
+    costed_point = costed.benchmarks[0].daily[-1]
+    expected_shares = Decimal(1) + Decimal("987.90") / Decimal("10.10")
+    assert costed_point.cash == Decimal(0)
+    assert costed_point.cash >= 0
+    assert costed_point.equity == expected_shares * Decimal(20)
 
 
 def test_flat_terminal_equity_includes_last_intraday_realized_loss():

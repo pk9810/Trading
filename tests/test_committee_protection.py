@@ -380,8 +380,8 @@ class TestCommitteeEventGating:
         monkeypatch.setattr("src.committee.deliberate.async_session", _mock_session)
         released = []
 
-        async def release(trace_id, _session_factory):
-            released.append(trace_id)
+        async def release(trace_id, _session_factory, **kwargs):
+            released.append((trace_id, kwargs))
             return True
 
         monkeypatch.setattr("src.committee.deliberate.release_daily_risk", release)
@@ -396,7 +396,9 @@ class TestCommitteeEventGating:
         await committee.handle(trade_event)
 
         assert published == [EventType.COMMITTEE_NO_GO]
-        assert released == [trade_event.trace_id]
+        assert released == [
+            (trade_event.trace_id, {"allow_unsubmitted_intent": False})
+        ]
 
 
 class _NoDbSession:
@@ -428,3 +430,6 @@ class _EmptyResult:
 
     def all(self):
         return []
+
+    def first(self):
+        return None

@@ -58,6 +58,9 @@ class AlpacaAdapter(MarketAdapter):
         self._data_rate_remaining = 200
         self._data_rate_reset = 0
         self._last_snapshot_request_count = 0
+        # Serialize same-symbol exits through one adapter instance. Recovery adds
+        # a cross-process claim and deterministic extended-hours order IDs.
+        self._close_locks: dict[str, asyncio.Lock] = {}
 
     def _observe_data_rate_limit(self, headers) -> None:
         """Track the conservative remaining budget reported by Alpaca data responses."""
@@ -1250,35 +1253,54 @@ class AlpacaAdapter(MarketAdapter):
         *,
         expected_direction: TradeDirection | None = None,
         expected_quantity: float | None = None,
+        client_order_id: str | None = None,
     ) -> OrderResult:
-        session = await self.trading_session()
-        if session is MarketSession.CLOSED:
-            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-        if expected_direction is not None or expected_quantity is not None:
-            # Revalidate immediately before cancelling any native stop. Recovery
-            # and software exits must never close an unrelated/resized position.
-            if expected_direction is None or expected_quantity is None:
+        # The in-process lock closes the monitor/recovery race on this adapter.
+        # ExecuteAgent separately owns a crash-released cross-process claim.
+        close_lock = self._close_locks.setdefault(symbol.upper(), asyncio.Lock())
+        async with close_lock:
+            session = await self.trading_session()
+            if session is MarketSession.CLOSED:
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-            try:
-                response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
-                if response.status_code != 200:
+            if expected_direction is not None or expected_quantity is not None:
+                # Revalidate immediately before cancelling any native stop. Recovery
+                # and software exits must never close an unrelated/resized position.
+                if expected_direction is None or expected_quantity is None:
                     return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-                signed = float((response.json() or {}).get("qty") or 0)
-                direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
-                if (
-                    signed == 0
-                    or direction != expected_direction
-                    or not math.isfinite(expected_quantity)
-                    or abs(abs(signed) - expected_quantity) > 1e-7
-                ):
-                    logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
-                    return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-            except Exception as exc:  # noqa: BLE001
-                logger.error("alpaca_close_ownership_unavailable", symbol=symbol, error=str(exc))
-                return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-        if session is MarketSession.REGULAR:
-            return await self._close_regular_position(symbol)
-        return await self._close_extended_position(symbol, session)
+                try:
+                    response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+                    if response.status_code != 200:
+                        return OrderResult(
+                            order_id=f"close-{symbol}", symbol=symbol, status="failed"
+                        )
+                    signed = float((response.json() or {}).get("qty") or 0)
+                    if not math.isfinite(signed) or signed == 0:
+                        logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
+                        return OrderResult(
+                            order_id=f"close-{symbol}", symbol=symbol, status="failed"
+                        )
+                    direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
+                    if (
+                        direction != expected_direction
+                        or not math.isfinite(expected_quantity)
+                        or abs(abs(signed) - expected_quantity) > 1e-7
+                    ):
+                        logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
+                        return OrderResult(
+                            order_id=f"close-{symbol}", symbol=symbol, status="failed"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "alpaca_close_ownership_unavailable", symbol=symbol, error=str(exc)
+                    )
+                    return OrderResult(
+                        order_id=f"close-{symbol}", symbol=symbol, status="failed"
+                    )
+            if session is MarketSession.REGULAR:
+                return await self._close_regular_position(symbol)
+            return await self._close_extended_position(
+                symbol, session, client_order_id=client_order_id
+            )
 
     async def _close_regular_position(self, symbol: str) -> OrderResult:
         orders = await self._open_symbol_orders(symbol)
@@ -1390,10 +1412,76 @@ class AlpacaAdapter(MarketAdapter):
             logger.error("broker_stop_restore_failed", symbol=symbol, error=str(exc))
             return False
 
-    async def _close_extended_position(
-        self, symbol: str, session: MarketSession
+    @staticmethod
+    def _extended_close_result(
+        symbol: str,
+        data: dict,
+        client_order_id: str | None,
+        expected_quantity: float | None,
     ) -> OrderResult:
+        order_id = data.get("id") or f"close-{symbol}"
+        if client_order_id and data.get("client_order_id") != client_order_id:
+            logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
+            return OrderResult(
+                order_id=order_id,
+                symbol=symbol,
+                status="failed",
+                client_order_id=client_order_id,
+            )
         try:
+            filled_price = float(data.get("filled_avg_price") or 0)
+            filled_qty = float(data.get("filled_qty") or 0)
+        except (TypeError, ValueError):
+            filled_price, filled_qty = 0.0, 0.0
+        if not all(math.isfinite(value) and value >= 0 for value in (filled_price, filled_qty)):
+            filled_price, filled_qty = 0.0, 0.0
+        complete = bool(
+            data.get("status") == "filled"
+            and filled_price > 0
+            and filled_qty > 0
+            and (
+                expected_quantity is None
+                or filled_qty + 1e-9 >= expected_quantity
+            )
+        )
+        broker_status = str(data.get("status") or "failed")
+        status = (
+            "filled"
+            if complete
+            else broker_status
+            if expected_quantity is None
+            and broker_status in {"canceled", "rejected", "expired"}
+            else "failed"
+        )
+        return OrderResult(
+            order_id=order_id,
+            symbol=symbol,
+            status=status,
+            filled_price=filled_price or None,
+            filled_qty=filled_qty or None,
+            client_order_id=client_order_id,
+        )
+
+    async def _close_extended_position(
+        self,
+        symbol: str,
+        session: MarketSession,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderResult:
+        submission_attempted = False
+        try:
+            # A durable ID makes an interrupted close exactly recoverable. Never
+            # submit a second order merely because its first response was lost.
+            if client_order_id:
+                recovered = await self.get_order_by_client_order_id(client_order_id)
+                if recovered is not None:
+                    if recovered.get("status") not in TERMINAL_ORDER_STATUSES:
+                        recovered = await self._cancel_and_fetch(recovered.get("id"), recovered)
+                    return self._extended_close_result(
+                        symbol, recovered, client_order_id, expected_quantity=None
+                    )
+
             # Cancel first even when no position exists yet. An uncertain entry
             # with filled_qty=0 can otherwise remain live and fill after cleanup.
             if not await self._cancel_symbol_orders(symbol):
@@ -1406,6 +1494,9 @@ class AlpacaAdapter(MarketAdapter):
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
             position = position_resp.json()
             signed_qty = float(position.get("qty") or 0)
+            if not math.isfinite(signed_qty):
+                logger.error("alpaca_close_position_invalid_quantity", symbol=symbol)
+                return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
             if signed_qty == 0:
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="filled")
 
@@ -1420,6 +1511,9 @@ class AlpacaAdapter(MarketAdapter):
                 "time_in_force": "day",
                 "extended_hours": True,
             }
+            if client_order_id:
+                payload["client_order_id"] = client_order_id
+            submission_attempted = True
             resp = await self._client.post(f"{self._base}/v2/orders", json=payload)
             if resp.status_code not in (200, 201):
                 logger.warning(
@@ -1428,35 +1522,54 @@ class AlpacaAdapter(MarketAdapter):
                     status=resp.status_code,
                     body=resp.text[:300],
                 )
+                if client_order_id:
+                    recovered = await self.get_order_by_client_order_id(client_order_id)
+                    if recovered is not None:
+                        return self._extended_close_result(
+                            symbol, recovered, client_order_id, expected_quantity=None
+                        )
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
             data = resp.json()
             order_id = data.get("id")
             data = await self._wait_for_fill(order_id, data)
             if data.get("status") not in TERMINAL_ORDER_STATUSES:
                 data = await self._cancel_and_fetch(order_id, data)
-            filled_price = float(data.get("filled_avg_price") or 0)
-            filled_qty = float(data.get("filled_qty") or 0)
-            if (
-                data.get("status") == "filled"
-                and filled_price > 0
-                and filled_qty + 1e-9 >= abs(signed_qty)
-            ):
-                return OrderResult(
-                    order_id=data.get("id", order_id or f"close-{symbol}"),
-                    symbol=symbol,
-                    status="filled",
-                    filled_price=filled_price,
-                    filled_qty=filled_qty,
-                )
-            logger.warning(
-                "extended_close_not_filled",
-                symbol=symbol,
-                status=data.get("status"),
-                filled_qty=filled_qty,
+            result = self._extended_close_result(
+                symbol, data, client_order_id, expected_quantity=abs(signed_qty)
             )
+            if result.status != "filled":
+                logger.warning(
+                    "extended_close_not_filled",
+                    symbol=symbol,
+                    status=data.get("status"),
+                    filled_qty=result.filled_qty,
+                )
+            return result
         except Exception as e:  # noqa: BLE001
             logger.warning("alpaca_close_failed", symbol=symbol, error=str(e))
-        return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+            if submission_attempted and client_order_id:
+                try:
+                    recovered = await self.get_order_by_client_order_id(client_order_id)
+                    if recovered is not None:
+                        if recovered.get("status") not in TERMINAL_ORDER_STATUSES:
+                            recovered = await self._cancel_and_fetch(
+                                recovered.get("id"), recovered
+                            )
+                        return self._extended_close_result(
+                            symbol, recovered, client_order_id, expected_quantity=None
+                        )
+                except Exception as recovery_error:  # noqa: BLE001
+                    logger.warning(
+                        "alpaca_close_recovery_failed",
+                        symbol=symbol,
+                        error=str(recovery_error),
+                    )
+        return OrderResult(
+            order_id=f"close-{symbol}",
+            symbol=symbol,
+            status="failed",
+            client_order_id=client_order_id,
+        )
 
     async def _open_symbol_orders(self, symbol: str) -> list[dict] | None:
         try:

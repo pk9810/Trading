@@ -1,10 +1,13 @@
 import asyncio
+import json
+import os
+import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.agents.execute import ExecuteAgent
@@ -15,6 +18,7 @@ from src.markets.alpaca.adapter import AlpacaAdapter
 from src.markets.alpaca.sessions import MarketSession
 from src.markets.registry import MarketRegistry
 from src.models.db import (
+    AgentMemo,
     Base,
     DailyRiskState,
     ExecutionIntent,
@@ -47,6 +51,93 @@ async def database(tmp_path, monkeypatch):
         yield SimpleNamespace(session=factory)
     finally:
         await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def postgres_database(monkeypatch):
+    """Create a disposable PostgreSQL database only when explicitly enabled."""
+    admin_url = os.environ.get("EXECUTION_TEST_POSTGRES_URL")
+    if not admin_url:
+        pytest.skip("set EXECUTION_TEST_POSTGRES_URL to run real PostgreSQL recovery tests")
+    database_name = f"execution_recovery_test_{uuid.uuid4().hex}"
+    admin_engine = create_async_engine(admin_url)
+    engine = None
+    created = False
+    try:
+        async with admin_engine.connect() as connection:
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await connection.execute(text(f'CREATE DATABASE "{database_name}"'))
+            created = True
+        engine = create_async_engine(admin_engine.url.set(database=database_name))
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        monkeypatch.setattr("src.agents.execute.async_session", factory)
+        yield SimpleNamespace(session=factory, engine=engine)
+    finally:
+        if engine is not None:
+            await engine.dispose()
+        if created:
+            async with admin_engine.connect() as connection:
+                await connection.execution_options(isolation_level="AUTOCOMMIT")
+                await connection.execute(
+                    text(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                        "WHERE datname = :database AND pid <> pg_backend_pid()"
+                    ),
+                    {"database": database_name},
+                )
+                await connection.execute(text(f'DROP DATABASE "{database_name}"'))
+        await admin_engine.dispose()
+
+
+async def _postgres_advisory_lock_states(database):
+    async with database.engine.connect() as connection:
+        rows = await connection.execute(
+            text(
+                "SELECT activity.state FROM pg_locks AS lock "
+                "JOIN pg_stat_activity AS activity ON activity.pid = lock.pid "
+                "WHERE lock.locktype = 'advisory' "
+                "AND lock.database = ("
+                "SELECT oid FROM pg_database WHERE datname = current_database()"
+                ")"
+            )
+        )
+        return list(rows.scalars().all())
+
+
+class _AmbiguousClaimConnection:
+    """Inject cancellation around a real PostgreSQL lock statement."""
+
+    def __init__(self, connection, statement, after_server):
+        self.connection = connection
+        self.statement = statement
+        self.after_server = after_server
+        self.invalidated = False
+        self.server_completed = False
+
+    async def __aenter__(self):
+        await self.connection.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        return await self.connection.__aexit__(exc_type, exc, traceback)
+
+    async def scalar(self, query, parameters=None):
+        if self.statement in str(query):
+            if not self.after_server:
+                raise asyncio.CancelledError
+            await self.connection.scalar(query, parameters)
+            self.server_completed = True
+            raise asyncio.CancelledError
+        return await self.connection.scalar(query, parameters)
+
+    async def commit(self):
+        await self.connection.commit()
+
+    async def invalidate(self):
+        self.invalidated = True
+        await self.connection.invalidate()
 
 
 def _position(symbol="AAPL", quantity=10, direction=TradeDirection.LONG, sector="Technology"):
@@ -101,7 +192,32 @@ class _Broker:
 
     async def close_position(self, symbol):
         self.closed.append(symbol)
-        return OrderResult(order_id="cleanup-1", symbol=symbol, status="filled")
+        position = next((row for row in self.positions if row.symbol == symbol), None)
+        if position is None:
+            return OrderResult(order_id=f"cleanup-{len(self.closed)}", symbol=symbol, status="filled")
+        quantity = float(position.quantity)
+        order_id = f"cleanup-{len(self.closed)}"
+        filled_at = datetime.now(UTC)
+        self.fills.append(
+            {
+                "id": f"{order_id}-fill",
+                "order_id": order_id,
+                "symbol": symbol,
+                "side": "sell" if position.direction == TradeDirection.LONG else "buy",
+                "qty": quantity,
+                "price": position.current_price,
+                "time": filled_at,
+            }
+        )
+        self.positions = [row for row in self.positions if row.symbol != symbol]
+        return OrderResult(
+            order_id=order_id,
+            symbol=symbol,
+            status="filled",
+            filled_price=position.current_price,
+            filled_qty=quantity,
+            filled_at=filled_at,
+        )
 
     async def reconcile_protective_stop(self, symbol, direction, quantity, stop):
         self.stop_checks.append((symbol, direction, quantity, stop))
@@ -1027,3 +1143,841 @@ async def test_owned_cleanup_requires_complete_exact_fill_evidence(
 
     assert cleaned is (evidence in {"exact", "split_exact"})
     assert broker.closed == (["AAPL"] if evidence in {"exact", "split_exact"} else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["replacement", "external_add", "add_after_partial_exit"])
+async def test_owned_cleanup_rejects_replaced_or_added_position(
+    database, monkeypatch, scenario
+):
+    intent = _intent(_event(), "protection_failed")
+    trade = _trade("trace-1")
+    trade.status = "reconcile"
+    trade.close_reason = "execution_risk_failed"
+    await _seed(database, intent, trade)
+    result = _filled()
+    entry = {
+        "id": "entry-fill",
+        "order_id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": result.filled_price,
+        "time": result.filled_at,
+    }
+    old_exit = dict(
+        entry,
+        id="old-cleanup-fill",
+        order_id="old-cleanup-order",
+        side="sell",
+        time=result.filled_at + timedelta(seconds=1),
+    )
+    external_entry = dict(
+        entry,
+        id="external-entry-fill",
+        order_id="external-entry-order",
+        qty=10 if scenario == "replacement" else 5,
+        time=result.filled_at + timedelta(seconds=2),
+    )
+    broker = _Broker()
+    if scenario == "replacement":
+        broker.fills = [entry, old_exit, external_entry]
+    elif scenario == "external_add":
+        broker.fills = [entry, external_entry]
+        broker.positions = [_position(quantity=15)]
+    else:
+        broker.fills = [
+            entry,
+            dict(old_exit, qty=4),
+            dict(external_entry, qty=4),
+        ]
+    if scenario != "external_add":
+        broker.positions = [_position()]
+    agent = _agent(broker, monkeypatch)
+
+    assert not await agent._request_owned_close(intent, broker, result, "test")
+    assert broker.closed == []
+    async with database.session() as session:
+        assert (await session.scalar(select(ExecutionIntent))).status == "protection_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_id", ["0-exit-before-entry", "z-exit-after-entry"])
+async def test_same_timestamp_entry_and_partial_exit_use_unordered_net_residual(
+    monkeypatch, exit_id
+):
+    intent = _intent(_event(), "protection_failed")
+    result = _filled()
+    stamp = result.filled_at
+    entry = {
+        "id": "entry-fill",
+        "order_id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": result.filled_price,
+        "time": stamp,
+    }
+    broker = _Broker()
+    broker.positions = [_position(quantity=5)]
+    broker.fills = [
+        entry,
+        dict(
+            entry,
+            id=exit_id,
+            order_id="partial-cleanup",
+            side="sell",
+            qty=5,
+            time=stamp,
+        ),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    residual = await agent._owned_cycle_residual(intent, broker, result)
+
+    assert residual == pytest.approx(5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["overclose", "missing_position", "external_add"])
+async def test_same_timestamp_batch_preserves_fail_closed_ownership_checks(
+    database, monkeypatch, scenario
+):
+    intent = _intent(_event(), "protection_failed")
+    trade = _trade("trace-1")
+    trade.status = "reconcile"
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "entry_cleanup_failed"
+    await _seed(database, intent, trade)
+    result = _filled()
+    stamp = result.filled_at
+    entry = {
+        "id": "entry-fill",
+        "order_id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": result.filled_price,
+        "time": stamp,
+    }
+    exit_fill = dict(
+        entry,
+        id="cleanup-fill",
+        order_id="cleanup-order",
+        side="sell",
+        qty=15 if scenario == "overclose" else 5,
+        time=stamp,
+    )
+    broker = _Broker()
+    broker.fills = [entry, exit_fill]
+    if scenario == "external_add":
+        broker.fills.append(
+            dict(
+                entry,
+                id="external-add",
+                order_id="external-order",
+                qty=5,
+                time=stamp,
+            )
+        )
+        # The net ledger quantity looks valid; the external addition itself must
+        # still make ownership ambiguous and prevent liquidation.
+        broker.positions = [_position(quantity=10)]
+    elif scenario != "overclose":
+        broker.positions = []
+    agent = _agent(broker, monkeypatch)
+
+    assert not await agent._request_owned_close(intent, broker, result, "test")
+    assert broker.closed == []
+    async with database.session() as session:
+        assert (await session.scalar(select(ExecutionIntent))).status == "protection_failed"
+
+
+@pytest.mark.asyncio
+async def test_flat_entry_cycle_recovers_cleanup_after_lost_response(database, monkeypatch):
+    intent = _intent(_event(), "protection_failed")
+    result = _filled()
+    client_order_id = ExecuteAgent._cleanup_client_order_id(intent.trace_id, 1)
+    intent.result = {
+        "entry": result.model_dump(mode="json"),
+        "cleanup": {
+            "status": "submitting",
+            "order_id": client_order_id,
+            "client_order_id": client_order_id,
+            "attempt": 1,
+            "requested_qty": 10,
+        },
+        "reason": "test",
+    }
+    trade = _trade("trace-1")
+    trade.status = "reconcile"
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "entry_cleanup_submitting"
+    await _seed(database, intent, trade)
+    entry = {
+        "id": "entry-fill",
+        "order_id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": result.filled_price,
+        "time": result.filled_at,
+    }
+    broker = _Broker()
+    broker.positions = []
+    broker.fills = [
+        entry,
+        dict(
+            entry,
+            id="cleanup-fill",
+            order_id="cleanup-broker-order",
+            side="sell",
+            time=result.filled_at + timedelta(seconds=1),
+        ),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    assert await agent._request_owned_close(intent, broker, result, "test")
+    assert broker.closed == []
+    async with database.session() as db:
+        assert (await db.scalar(select(ExecutionIntent))).status == "cleanup_complete"
+
+
+class _HttpResponse:
+    def __init__(self, status_code, payload=None):
+        self.status_code = status_code
+        self.payload = payload
+        self.content = json.dumps(payload).encode() if payload is not None else b""
+        self.text = self.content.decode()
+
+    def json(self):
+        return self.payload
+
+
+@pytest.mark.asyncio
+async def test_partial_regular_cleanup_stays_recoverable_until_flat(database, monkeypatch):
+    intent = _intent(_event(), "protection_failed")
+    trade = _trade("trace-1")
+    trade.status = "reconcile"
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "entry_cleanup_failed"
+    await _seed(database, intent, trade)
+    result = _filled()
+    broker_quantity = 10.0
+    close_requests = []
+    fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    adapter = AlpacaAdapter()
+
+    async def session():
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity else []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def no_orders(_symbol):
+        return []
+
+    async def get(_url, **_kwargs):
+        return _HttpResponse(200, {"qty": str(broker_quantity)})
+
+    async def delete(_url, **_kwargs):
+        nonlocal broker_quantity
+        close_requests.append(broker_quantity)
+        closed_quantity = 4 if len(close_requests) == 1 else broker_quantity
+        broker_quantity -= closed_quantity
+        order_id = f"regular-close-{len(close_requests)}"
+        fills.append(
+            {
+                "id": f"{order_id}-fill",
+                "order_id": order_id,
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": closed_quantity,
+                "price": 100,
+                "time": datetime.now(UTC),
+            }
+        )
+        return _HttpResponse(
+            200,
+            {
+                "id": order_id,
+                # Alpaca can report filled for the close order even when the
+                # original position still has a residual quantity.
+                "status": "filled",
+                "filled_qty": str(closed_quantity),
+                "filled_avg_price": "100",
+            },
+        )
+
+    async def wait(_order_id, data):
+        return data
+
+    monkeypatch.setattr(adapter, "trading_session", session)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter, "get_fills", activities)
+    monkeypatch.setattr(adapter, "_open_symbol_orders", no_orders)
+    monkeypatch.setattr(adapter._client, "get", get)
+    monkeypatch.setattr(adapter._client, "delete", delete)
+    monkeypatch.setattr(adapter, "_wait_for_fill", wait)
+    agent = _agent(adapter, monkeypatch)
+
+    try:
+        assert not await agent._request_owned_close(intent, adapter, result, "test")
+        async with database.session() as db:
+            stored_intent = await db.scalar(select(ExecutionIntent))
+            stored_trade = await db.scalar(select(TradeRecord))
+            assert stored_intent.status == "protection_failed"
+            assert stored_intent.result["cleanup"]["filled_qty"] == 4
+            assert stored_intent.result["cleanup"]["verified_residual_qty"] == 6
+            assert stored_trade.reconciliation_status == "entry_cleanup_partial"
+
+        assert await agent._request_owned_close(intent, adapter, result, "test")
+        assert close_requests == [10, 6]
+        async with database.session() as db:
+            assert (await db.scalar(select(ExecutionIntent))).status == "cleanup_complete"
+            assert (await db.scalar(select(TradeRecord))).reconciliation_status == (
+                "entry_cleanup_filled"
+            )
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_preserves_rejected_cleanup_and_advances_to_attempt_two(
+    database, monkeypatch
+):
+    intent = _intent(_event(), "protection_failed")
+    intent.request["session"] = MarketSession.AFTER_HOURS.value
+    intent.error = "protection_or_levels_failed"
+    result = _filled()
+    rejected_client_id = ExecuteAgent._cleanup_client_order_id(intent.trace_id, 1)
+    next_client_id = ExecuteAgent._cleanup_client_order_id(intent.trace_id, 2)
+    intent.result = {
+        "entry": result.model_dump(mode="json"),
+        "cleanup": {
+            "status": "rejected",
+            "order_id": "rejected-cleanup-0001",
+            "client_order_id": rejected_client_id,
+            "attempt": 1,
+            "requested_qty": 10,
+        },
+        "reason": "protection_or_levels_failed",
+    }
+    trade = _trade("trace-1", protection="unresolved")
+    trade.status = "reconcile"
+    trade.entry_session = MarketSession.AFTER_HOURS.value
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "entry_cleanup_rejected"
+    await _seed(database, intent, trade)
+    entry_data = {
+        "id": result.order_id,
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    close_orders = {
+        rejected_client_id: {
+            "id": "rejected-cleanup-0001",
+            "client_order_id": rejected_client_id,
+            "status": "rejected",
+        }
+    }
+    broker_quantity = 10.0
+    fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    payloads = []
+    entry_read_results = [
+        TimeoutError("entry read failed before cleanup retry"),
+        entry_data,
+        TimeoutError("entry read failed before flat reconciliation"),
+        entry_data,
+    ]
+    entry_reads = 0
+    adapter = AlpacaAdapter()
+
+    async def recovered(client_order_id):
+        nonlocal entry_reads
+        if client_order_id == intent.client_order_id:
+            outcome = entry_read_results[min(entry_reads, len(entry_read_results) - 1)]
+            entry_reads += 1
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        return close_orders.get(client_order_id)
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity else []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def session():
+        return MarketSession.AFTER_HOURS
+
+    async def cancel(_symbol):
+        return True
+
+    async def quote(_symbol, _session):
+        return 99.0, 101.0
+
+    async def get(_url, **_kwargs):
+        return _HttpResponse(200, {"qty": str(broker_quantity)})
+
+    async def post(_url, json):
+        payloads.append(dict(json))
+        client_order_id = json["client_order_id"]
+        assert client_order_id == next_client_id
+        data = {
+            "id": "accepted-cleanup-0002",
+            "client_order_id": client_order_id,
+            "status": "filled",
+            "filled_qty": json["qty"],
+            "filled_avg_price": json["limit_price"],
+        }
+        close_orders[client_order_id] = data
+        # A terminal broker response alone is not authoritative flatness. Keep
+        # the position and activity ledger unchanged until the next test phase.
+        return _HttpResponse(201, data)
+
+    async def wait(_order_id, data):
+        return data
+
+    monkeypatch.setattr(adapter, "get_order_by_client_order_id", recovered)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter, "get_fills", activities)
+    monkeypatch.setattr(adapter, "trading_session", session)
+    monkeypatch.setattr(adapter, "_cancel_symbol_orders", cancel)
+    monkeypatch.setattr(adapter, "_latest_bid_ask", quote)
+    monkeypatch.setattr(adapter._client, "get", get)
+    monkeypatch.setattr(adapter._client, "post", post)
+    monkeypatch.setattr(adapter, "_wait_for_fill", wait)
+    agent = _agent(adapter, monkeypatch)
+
+    try:
+        # A transient failure changes the intent to uncertain but must leave the
+        # rejected cleanup evidence intact for the first successful entry read.
+        await agent.recover()
+        assert payloads == []
+        async with database.session() as db:
+            stored = await db.scalar(select(ExecutionIntent))
+            assert stored.status == "uncertain"
+            assert stored.result["reason"] == "protection_or_levels_failed"
+            assert stored.result["cleanup"]["attempt"] == 1
+            assert stored.result["cleanup"]["client_order_id"] == rejected_client_id
+
+        # The next successful pass must immediately advance to attempt 0002 even
+        # though its transient recovery status is fill_received.
+        await agent.recover()
+
+        assert len(payloads) == 1
+        assert payloads[0]["client_order_id"] == next_client_id
+        assert broker_quantity == 10
+        async with database.session() as db:
+            stored = await db.scalar(select(ExecutionIntent))
+            assert stored.status == "protection_failed"
+            assert stored.result["entry"]["order_id"] == result.order_id
+            assert stored.result["reason"] == "protection_or_levels_failed"
+            assert stored.result["cleanup"]["attempt"] == 2
+            assert stored.result["cleanup"]["client_order_id"] == next_client_id
+            assert stored.result["cleanup"]["verified_residual_qty"] == 10
+
+        # Alternate failure/success once more. The failed pass can change status,
+        # but cannot erase attempt 0002 or its authoritative residual evidence.
+        await agent.recover()
+        assert len(payloads) == 1
+        async with database.session() as db:
+            stored = await db.scalar(select(ExecutionIntent))
+            assert stored.status == "uncertain"
+            assert stored.result["reason"] == "protection_or_levels_failed"
+            assert stored.result["cleanup"]["attempt"] == 2
+            assert stored.result["cleanup"]["client_order_id"] == next_client_id
+            assert stored.result["cleanup"]["verified_residual_qty"] == 10
+
+        # The close fill and flat position become visible after the first
+        # successful pass. Recovery finishes from evidence without resending.
+        broker_quantity = 0
+        fills.append(
+            {
+                "id": "accepted-cleanup-0002-fill",
+                "order_id": "accepted-cleanup-0002",
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": 10,
+                "price": 99,
+                "time": datetime.now(UTC),
+            }
+        )
+        await agent.recover()
+
+        assert entry_reads == 4
+        assert len(payloads) == 1
+        async with database.session() as db:
+            stored = await db.scalar(select(ExecutionIntent))
+            assert stored.status == "cleanup_complete"
+            assert stored.result["cleanup"]["attempt"] == 2
+            assert stored.result["cleanup"]["verified_flat"] is True
+            assert stored.result["cleanup"]["verified_residual_qty"] == 0
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_recovery_submits_one_deterministic_extended_close(
+    database, monkeypatch
+):
+    intent = _intent(_event(), "protection_failed")
+    intent.request["session"] = MarketSession.AFTER_HOURS.value
+    trade = _trade("trace-1", protection="unresolved")
+    trade.status = "reconcile"
+    trade.entry_session = MarketSession.AFTER_HOURS.value
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "protection_or_levels_failed"
+    incident = RecoveryIncident(
+        incident_key="protection:trace-1",
+        symbol="AAPL",
+        market="us_equity",
+        kind="protection",
+        status="open",
+        detail="existing rejection",
+    )
+    await _seed(database, intent, trade, incident)
+    result = _filled()
+    entry_data = {
+        "id": result.order_id,
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    broker_quantity = 10.0
+    fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    close_orders = {}
+    payloads = []
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+    adapters = [AlpacaAdapter(), AlpacaAdapter()]
+
+    async def recovered(client_order_id):
+        if client_order_id == intent.client_order_id:
+            return entry_data
+        return close_orders.get(client_order_id)
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity else []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def session(*_args, **_kwargs):
+        return MarketSession.AFTER_HOURS
+
+    async def cancel(_symbol):
+        return True
+
+    async def quote(_symbol, _session):
+        return 99.0, 101.0
+
+    async def get(_url, **_kwargs):
+        return _HttpResponse(200, {"qty": str(broker_quantity)})
+
+    async def post(_url, json):
+        nonlocal broker_quantity
+        payloads.append(dict(json))
+        close_started.set()
+        await finish_close.wait()
+        client_order_id = json["client_order_id"]
+        order_id = f"extended-close-{len(payloads)}"
+        quantity = float(json["qty"])
+        broker_quantity -= quantity
+        data = {
+            "id": order_id,
+            "client_order_id": client_order_id,
+            "status": "filled",
+            "filled_qty": str(quantity),
+            "filled_avg_price": json["limit_price"],
+        }
+        close_orders[client_order_id] = data
+        fills.append(
+            {
+                "id": f"{order_id}-fill",
+                "order_id": order_id,
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": quantity,
+                "price": float(json["limit_price"]),
+                "time": datetime.now(UTC),
+            }
+        )
+        return _HttpResponse(201, data)
+
+    async def wait(_order_id, data):
+        return data
+
+    for adapter in adapters:
+        monkeypatch.setattr(adapter, "get_order_by_client_order_id", recovered)
+        monkeypatch.setattr(adapter, "get_positions", positions)
+        monkeypatch.setattr(adapter, "get_fills", activities)
+        monkeypatch.setattr(adapter, "trading_session", session)
+        monkeypatch.setattr(adapter, "_cancel_symbol_orders", cancel)
+        monkeypatch.setattr(adapter, "_latest_bid_ask", quote)
+        monkeypatch.setattr(adapter._client, "get", get)
+        monkeypatch.setattr(adapter._client, "post", post)
+        monkeypatch.setattr(adapter, "_wait_for_fill", wait)
+    agents = [_agent(adapter, monkeypatch) for adapter in adapters]
+
+    try:
+        recoveries = [asyncio.create_task(agent.recover()) for agent in agents]
+        await asyncio.wait_for(close_started.wait(), timeout=2)
+        # Keep the first close in flight while the independent recovery worker
+        # gets a chance to select the same durable intent.
+        await asyncio.sleep(0.05)
+        finish_close.set()
+        await asyncio.gather(*recoveries)
+        assert broker_quantity == 0
+        assert len(payloads) == 1
+        assert payloads[0]["client_order_id"] == ExecuteAgent._cleanup_client_order_id(
+            intent.trace_id, 1
+        )
+        async with database.session() as db:
+            assert (await db.scalar(select(ExecutionIntent))).status == "cleanup_complete"
+            assert (await db.scalar(select(TradeRecord))).reconciliation_status == (
+                "entry_cleanup_filled"
+            )
+
+        await agents[0].recover()
+        assert len(payloads) == 1
+        assert broker_quantity == 0
+    finally:
+        for adapter in adapters:
+            await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_postgres_recovery_claim_is_exclusive_pinned_and_released(
+    postgres_database, monkeypatch
+):
+    agent = _agent(_Broker(), monkeypatch)
+
+    async with agent._recovery_claim("postgres-claim") as claimed:
+        assert claimed
+        # The lock-owning connection remains checked out but has no transaction
+        # open while recovery performs broker I/O.
+        assert await _postgres_advisory_lock_states(postgres_database) == ["idle"]
+        async with agent._recovery_claim("postgres-claim") as overlapping:
+            assert not overlapping
+        assert await _postgres_advisory_lock_states(postgres_database) == ["idle"]
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+    # A later claim on the same engine must succeed after release. Repetition
+    # also proves that unlocks do not leave session locks pooled or reentrant.
+    async with agent._recovery_claim("postgres-claim") as later:
+        assert later
+    for _ in range(5):
+        async with agent._recovery_claim("postgres-claim") as repeated:
+            assert repeated
+            assert await _postgres_advisory_lock_states(postgres_database) == ["idle"]
+        assert await _postgres_advisory_lock_states(postgres_database) == []
+
+    # Cancel immediately before and after real server lock/unlock calls. The
+    # after-server acquisition case leaves an actual session lock that only
+    # invalidating the physical connection can reliably release.
+    for statement, after_server in (
+        ("pg_try_advisory_lock", False),
+        ("pg_try_advisory_lock", True),
+        ("pg_advisory_unlock", False),
+        ("pg_advisory_unlock", True),
+    ):
+        engine_type = type(postgres_database.engine)
+        original_class_connect = engine_type.connect
+        original_connect = postgres_database.engine.connect
+        connections = []
+
+        def ambiguous_connect(
+            _engine,
+            connect=original_connect,
+            statement=statement,
+            after_server=after_server,
+            connections=connections,
+        ):
+            connection = _AmbiguousClaimConnection(connect(), statement, after_server)
+            connections.append(connection)
+            return connection
+
+        trace_id = f"postgres-cancel-{statement}-{after_server}"
+        monkeypatch.setattr(engine_type, "connect", ambiguous_connect)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                async with agent._recovery_claim(trace_id) as claimed:
+                    assert claimed
+        finally:
+            monkeypatch.setattr(engine_type, "connect", original_class_connect)
+
+        assert len(connections) == 1
+        assert connections[0].invalidated
+        assert connections[0].server_completed is after_server
+        assert await _postgres_advisory_lock_states(postgres_database) == []
+        # Reuse the same engine to prove no pooled lock can be reacquired
+        # reentrantly or block a later legitimate recovery.
+        async with agent._recovery_claim(trace_id) as reclaimed:
+            assert reclaimed
+        assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+@pytest.mark.asyncio
+async def test_postgres_concurrent_recovery_submits_only_one_cleanup(
+    postgres_database, monkeypatch
+):
+    intent = _intent(_event(), "protection_failed")
+    intent.request["session"] = MarketSession.AFTER_HOURS.value
+    trade = _trade("trace-1", protection="unresolved")
+    trade.status = "reconcile"
+    trade.entry_session = MarketSession.AFTER_HOURS.value
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "protection_or_levels_failed"
+    await _seed(postgres_database, intent, trade)
+    result = _filled()
+    entry_data = {
+        "id": result.order_id,
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    broker_quantity = 10.0
+    fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    close_calls = []
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity > 0 else []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def close(symbol):
+        nonlocal broker_quantity
+        close_calls.append(symbol)
+        close_started.set()
+        await finish_close.wait()
+        quantity = 10.0
+        broker_quantity -= quantity
+        order_id = f"postgres-cleanup-{len(close_calls)}"
+        filled_at = datetime.now(UTC)
+        fills.append(
+            {
+                "id": f"{order_id}-fill",
+                "order_id": order_id,
+                "symbol": symbol,
+                "side": "sell",
+                "qty": quantity,
+                "price": 100,
+                "time": filled_at,
+            }
+        )
+        return OrderResult(
+            order_id=order_id,
+            symbol=symbol,
+            status="filled",
+            filled_price=100,
+            filled_qty=quantity,
+            filled_at=filled_at,
+        )
+
+    brokers = [_Broker(recovered_order=entry_data) for _ in range(2)]
+    for broker in brokers:
+        broker.get_positions = positions
+        broker.get_fills = activities
+        broker.close_position = close
+    agents = [_agent(broker, monkeypatch) for broker in brokers]
+
+    recoveries = [asyncio.create_task(agent.recover()) for agent in agents]
+    await asyncio.wait_for(close_started.wait(), timeout=2)
+    # Let the second worker select the same intent while the first close is in
+    # flight, then release either one or (on a regression) both close calls.
+    await asyncio.sleep(0.05)
+    finish_close.set()
+    await asyncio.gather(*recoveries)
+
+    assert close_calls == ["AAPL"]
+    assert broker_quantity == 0
+    async with postgres_database.session() as db:
+        assert (await db.scalar(select(ExecutionIntent))).status == "cleanup_complete"
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+    await agents[0].recover()
+    assert close_calls == ["AAPL"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_record_fill_atomically_inserts_one_trade(database, monkeypatch):
+    intent = _intent(_event(), "fill_received")
+    await _seed(database, intent)
+    barrier = asyncio.Barrier(2)
+    broker = _Broker()
+
+    async def protected(symbol, direction, quantity, stop):
+        broker.stop_checks.append((symbol, direction, quantity, stop))
+        await barrier.wait()
+        return True
+
+    monkeypatch.setattr(broker, "reconcile_protective_stop", protected)
+    agent = _agent(broker, monkeypatch)
+    result = _filled()
+
+    outcomes = await asyncio.gather(
+        agent._record_fill(intent, result),
+        agent._record_fill(intent, result),
+    )
+
+    assert outcomes == [True, True]
+    assert broker.closed == []
+    async with database.session() as db:
+        trades = list((await db.execute(select(TradeRecord))).scalars().all())
+        memos = list((await db.execute(select(AgentMemo))).scalars().all())
+        assert len(trades) == 1
+        assert trades[0].status == "open"
+        assert len(memos) == 1

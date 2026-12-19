@@ -5,6 +5,7 @@ import pytest
 
 from src.accounting import reconstruct
 from src.markets.alpaca.adapter import AlpacaAdapter
+from src.markets.alpaca.sessions import MarketSession
 from src.markets.errors import BrokerDataUnavailable, MarketDataUnavailable
 from src.models.schemas import MarketType, OrderRequest, Position, TradeDirection
 
@@ -128,7 +129,11 @@ async def test_naive_quote_timestamp_is_not_assumed_utc():
     with pytest.raises(MarketDataUnavailable, match="timezone"):
         adapter._validated_bid_ask(
             "AAPL",
-            {"bp": 100, "ap": 100.1, "t": datetime(2026, 8, 17, 15, 0).isoformat()},
+            {
+                "bp": 100,
+                "ap": 100.1,
+                "t": datetime(2026, 8, 17, 15, 0).isoformat(),
+            },
             "iex",
         )
     await adapter.close()
@@ -360,4 +365,174 @@ async def test_non_finite_snapshot_values_fail_closed():
     }
 
     assert adapter._parse_snapshot("AAPL", snapshot, None) is None
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_extended_close_reconciles_deterministic_id_without_resubmission():
+    adapter = AlpacaAdapter()
+    client_order_id = "aitc-deterministic-cleanup-0001"
+    recovered = {
+        "id": "cleanup-broker-order",
+        "client_order_id": client_order_id,
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": "99.99",
+    }
+    submissions = []
+
+    async def session():
+        return MarketSession.AFTER_HOURS
+
+    async def get_exact(order_id):
+        assert order_id == client_order_id
+        return recovered
+
+    async def unexpected_cancel(_symbol):
+        raise AssertionError("a recovered terminal close must not be canceled or resubmitted")
+
+    async def unexpected_post(*_args, **_kwargs):
+        submissions.append(True)
+        raise AssertionError("a recovered terminal close must not be resubmitted")
+
+    adapter.trading_session = session
+    adapter.get_order_by_client_order_id = get_exact
+    adapter._cancel_symbol_orders = unexpected_cancel
+    adapter._client.post = unexpected_post
+
+    result = await adapter.close_position("AAPL", client_order_id=client_order_id)
+
+    assert result.status == "filled"
+    assert result.order_id == "cleanup-broker-order"
+    assert result.client_order_id == client_order_id
+    assert submissions == []
+    await adapter.close()
+
+
+def test_recovered_terminal_extended_rejection_keeps_retryable_status():
+    result = AlpacaAdapter._extended_close_result(
+        "AAPL",
+        {
+            "id": "rejected-cleanup",
+            "client_order_id": "aitc-deterministic-cleanup-0001",
+            "status": "rejected",
+        },
+        "aitc-deterministic-cleanup-0001",
+        expected_quantity=None,
+    )
+
+    assert result.status == "rejected"
+    assert result.filled_qty is None
+
+
+@pytest.mark.asyncio
+async def test_extended_close_reconciles_after_ambiguous_post_response():
+    adapter = AlpacaAdapter()
+    client_order_id = "aitc-deterministic-cleanup-0001"
+    recovered = {
+        "id": "accepted-cleanup",
+        "client_order_id": client_order_id,
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": "99.99",
+    }
+    lookups = 0
+    submissions = 0
+
+    async def session():
+        return MarketSession.AFTER_HOURS
+
+    async def get_exact(order_id):
+        nonlocal lookups
+        assert order_id == client_order_id
+        lookups += 1
+        return None if lookups == 1 else recovered
+
+    async def cancel(_symbol):
+        return True
+
+    async def position(_url, **_kwargs):
+        return _Response(200, {"qty": "10"})
+
+    async def quote(_symbol, _session):
+        return 99.0, 101.0
+
+    async def lost_response(_url, json):
+        nonlocal submissions
+        submissions += 1
+        assert json["client_order_id"] == client_order_id
+        raise TimeoutError("broker accepted the order but the response was lost")
+
+    adapter.trading_session = session
+    adapter.get_order_by_client_order_id = get_exact
+    adapter._cancel_symbol_orders = cancel
+    adapter._latest_bid_ask = quote
+    adapter._client.get = position
+    adapter._client.post = lost_response
+
+    result = await adapter.close_position("AAPL", client_order_id=client_order_id)
+
+    assert result.status == "filled"
+    assert result.order_id == "accepted-cleanup"
+    assert lookups == 2
+    assert submissions == 1
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_nan_position_quantity_fails_close_precheck_without_side_effects():
+    adapter = AlpacaAdapter()
+
+    async def session():
+        return MarketSession.REGULAR
+
+    async def malformed_position(_url, **_kwargs):
+        return _Response(200, {"qty": "NaN"})
+
+    async def unexpected_side_effect(*_args, **_kwargs):
+        raise AssertionError("malformed position quantity must not cancel or submit anything")
+
+    adapter.trading_session = session
+    adapter._client.get = malformed_position
+    adapter._open_symbol_orders = unexpected_side_effect
+    adapter._cancel_symbol_orders = unexpected_side_effect
+    adapter._client.delete = unexpected_side_effect
+    adapter._client.post = unexpected_side_effect
+
+    result = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.SHORT,
+        expected_quantity=10,
+    )
+
+    assert result.status == "failed"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quantity", ["NaN", "Infinity", "-Infinity"])
+async def test_extended_close_rejects_non_finite_position_quantity(quantity):
+    adapter = AlpacaAdapter()
+
+    async def session():
+        return MarketSession.AFTER_HOURS
+
+    async def cancel(_symbol):
+        return True
+
+    async def malformed_position(_url, **_kwargs):
+        return _Response(200, {"qty": quantity})
+
+    async def unexpected_order(*_args, **_kwargs):
+        raise AssertionError("non-finite position quantity must not produce an order")
+
+    adapter.trading_session = session
+    adapter._cancel_symbol_orders = cancel
+    adapter._client.get = malformed_position
+    adapter._client.delete = unexpected_order
+    adapter._client.post = unexpected_order
+
+    result = await adapter.close_position("AAPL")
+
+    assert result.status == "failed"
     await adapter.close()

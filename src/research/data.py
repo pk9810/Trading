@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
+from operator import attrgetter
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from .models import (
     CorporateAction,
     DataManifest,
     DataSource,
+    LookaheadError,
     MissingDataError,
     Quote,
     ResearchDataError,
@@ -25,6 +28,7 @@ from .models import (
     TradingSession,
     UniverseRecord,
     canonical_record_bytes,
+    require_aware,
 )
 
 _RECORD_TYPES = {
@@ -35,6 +39,8 @@ _RECORD_TYPES = {
     "universe": UniverseRecord,
 }
 _REQUIRED_SOURCES = tuple(_RECORD_TYPES)
+_QUOTE_TIMESTAMP = attrgetter("timestamp")
+_BAR_END = attrgetter("end")
 
 
 def record_digest(records: Iterable[Any]) -> str:
@@ -145,6 +151,10 @@ class MarketData:
             tuple(sorted(self.universe, key=lambda x: (x.effective_from, x.symbol, x.known_at))),
         )
 
+    def visible_at(self, timestamp: datetime) -> PointInTimeMarketData:
+        """Return an O(1)-construction bounded view of information known by then."""
+        return PointInTimeMarketData(self, timestamp)
+
     def bars_until(
         self, symbol: str, timestamp: datetime, timeframe: str | None = None
     ) -> tuple[Bar, ...]:
@@ -155,6 +165,134 @@ class MarketData:
             if bar.symbol == symbol
             and bar.end <= timestamp
             and (timeframe is None or bar.timeframe == timeframe)
+        )
+
+    def session_for(self, symbol: str, timestamp: datetime) -> TradingSession | None:
+        for session in self.sessions:
+            if (
+                session.symbol == symbol
+                and session.known_at <= timestamp
+                and session.open_at <= timestamp <= session.close_at
+            ):
+                return session
+        return None
+
+    def session_on(self, symbol: str, session_date: date) -> TradingSession | None:
+        for session in self.sessions:
+            if session.symbol == symbol and session.session_date == session_date:
+                return session
+        return None
+
+    def previous_session(self, symbol: str, session_date: date) -> TradingSession | None:
+        previous = [
+            session
+            for session in self.sessions
+            if session.symbol == symbol and session.session_date < session_date
+        ]
+        return max(previous, key=lambda item: item.session_date) if previous else None
+
+    def is_universe_member(self, symbol: str, timestamp: datetime) -> bool:
+        eligible = [
+            record
+            for record in self.universe
+            if record.symbol == symbol
+            and record.known_at <= timestamp
+            and record.effective_from <= timestamp
+            and (record.effective_to is None or timestamp < record.effective_to)
+        ]
+        if not eligible:
+            return False
+        return max(eligible, key=lambda item: (item.effective_from, item.known_at)).active
+
+
+@dataclass(frozen=True, slots=True)
+class PointInTimeMarketData:
+    """A bounded strategy-facing view over an immutable source.
+
+    Construction is O(1). Public record access applies the ``as_of`` bound on
+    demand, and the private source is never exposed through a public attribute.
+    Bars and quotes use the source's existing ordering for binary-search prefix
+    bounds; no callback re-filters or re-sorts the complete dataset.
+    """
+
+    _source: MarketData = field(repr=False)
+    as_of: datetime
+    _manifest: DataManifest | None = field(init=False, default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        require_aware(self.as_of, "as_of")
+
+    @property
+    def quotes(self) -> tuple[Quote, ...]:
+        end = bisect_right(self._source.quotes, self.as_of, key=_QUOTE_TIMESTAMP)
+        return self._source.quotes[:end]
+
+    @property
+    def bars(self) -> tuple[Bar, ...]:
+        end = bisect_right(self._source.bars, self.as_of, key=_BAR_END)
+        return self._source.bars[:end]
+
+    @property
+    def sessions(self) -> tuple[TradingSession, ...]:
+        return tuple(
+            session for session in self._source.sessions if session.known_at <= self.as_of
+        )
+
+    @property
+    def corporate_actions(self) -> tuple[CorporateAction, ...]:
+        return tuple(
+            action
+            for action in self._source.corporate_actions
+            if action.known_at <= self.as_of
+        )
+
+    @property
+    def universe(self) -> tuple[UniverseRecord, ...]:
+        return tuple(record for record in self._source.universe if record.known_at <= self.as_of)
+
+    @property
+    def manifest(self) -> DataManifest:
+        """Describe visible records, not unavailable source-wide records."""
+        manifest = self._manifest
+        if manifest is None:
+            collections = {
+                "quotes": self.quotes,
+                "bars": self.bars,
+                "sessions": self.sessions,
+                "corporate_actions": self.corporate_actions,
+                "universe": self.universe,
+            }
+            sources = tuple(
+                replace(
+                    source,
+                    sha256=record_digest(collections[source.kind]),
+                    record_count=len(collections[source.kind]),
+                )
+                for source in self._source.manifest.sources
+            )
+            manifest = replace(
+                self._source.manifest,
+                sources=sources,
+                source_manifest_sha256=None,
+            )
+            object.__setattr__(self, "_manifest", manifest)
+        return manifest
+
+    def visible_at(self, timestamp: datetime) -> PointInTimeMarketData:
+        """Restrict this view further; bounded views cannot be extended."""
+        if timestamp > self.as_of:
+            raise LookaheadError("a point-in-time snapshot cannot be extended into the future")
+        return PointInTimeMarketData(self._source, timestamp)
+
+    def bars_until(
+        self, symbol: str, timestamp: datetime, timeframe: str | None = None
+    ) -> tuple[Bar, ...]:
+        visible_end = bisect_right(self._source.bars, self.as_of, key=_BAR_END)
+        end = bisect_right(self._source.bars, timestamp, hi=visible_end, key=_BAR_END)
+        return tuple(
+            bar
+            for bar in self._source.bars[:end]
+            if bar.symbol == symbol and (timeframe is None or bar.timeframe == timeframe)
         )
 
     def session_for(self, symbol: str, timestamp: datetime) -> TradingSession | None:
@@ -359,6 +497,7 @@ def with_source_checksum(manifest: DataManifest, kind: str, sha256: str) -> Data
 
 __all__ = [
     "MarketData",
+    "PointInTimeMarketData",
     "in_memory_manifest",
     "load_market_data",
     "record_digest",

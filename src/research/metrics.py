@@ -213,14 +213,30 @@ def summarize_benchmark(
     name: str,
     daily: tuple[DailyEquity, ...],
     initial_cash: Decimal,
+    *,
+    terminal_mark: DailyEquity | None = None,
 ) -> BenchmarkResult:
     complete = [point for point in daily if point.equity is not None]
-    final_equity = daily[-1].equity if daily else None
+    # An intraday cutoff values total return without becoming a synthetic daily
+    # observation in Sharpe, CAGR, drawdown, or the preserved daily point series.
+    final_equity = (
+        terminal_mark.equity
+        if terminal_mark is not None
+        else (daily[-1].equity if daily else None)
+    )
     total_return = (
         float((final_equity - initial_cash) / initial_cash)
         if final_equity is not None and initial_cash > 0
         else None
     )
+    if terminal_mark is not None and terminal_mark.equity is None:
+        status = "unavailable"
+    else:
+        status = (
+            "ok"
+            if len(complete) >= 2 and len(complete) == len(daily)
+            else "insufficient_sample"
+        )
     return BenchmarkResult(
         name=name,
         daily=daily,
@@ -228,9 +244,7 @@ def summarize_benchmark(
         cagr=_cagr(daily, initial_cash),
         sharpe=_sharpe(daily),
         max_drawdown=_max_drawdown(daily, initial_cash),
-        status="ok"
-        if len(complete) >= 2 and len(complete) == len(daily)
-        else "insufficient_sample",
+        status=status,
     )
 
 

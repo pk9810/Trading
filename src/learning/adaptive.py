@@ -4,8 +4,6 @@ This module deliberately contains no live score floors, symbol cooldowns, candle
 requirements, stop multipliers, hold-time changes, or allocation adjustments.
 """
 
-from sqlalchemy import select
-
 from src.logging_config import logger
 
 CANNED_INSIGHTS = (
@@ -94,6 +92,11 @@ class AdaptiveRules:
         self.train_report: dict = {}
         self.playbook_cache: dict = {}
         self.chart_book: dict = {}
+        # Close lessons are keyed by durable trade identity during canonical
+        # rebuilds. snapshot_version is managed only by the locked SQL protocol.
+        self.lesson_by_trace: dict[str, str] = {}
+        self.snapshot_version = 0
+        self._snapshot_loaded = False
 
     def record_outcome(
         self,
@@ -147,6 +150,73 @@ class AdaptiveRules:
             patterns=self.patterns,
             lesson=self.last_lesson,
         )
+
+    def rebuild_receipted_history(self, entries: list[dict], train_report: dict | None = None) -> None:
+        """Canonicalize close evidence from receipted durable facts, never old aggregates.
+
+        Each lesson is replaced by trace_id rather than matched to earlier text, so
+        accounting corrections update the same observation without duplication.
+        """
+        self.recent_pnls = []
+        self.consecutive_losses = 0
+        self.patterns = {}
+        self.chart_book = {}
+        self.lesson_by_trace = {}
+        self.train_report = dict(train_report or {})
+
+        from src.learning.chart import record_chart_close
+
+        strategy_pnls: list[float] = []
+        trailing = 0
+        for entry in entries:
+            pnl = float(entry.get("pnl_pct") or 0)
+            reason = str(entry.get("reason") or "unknown")
+            operational = reason in OPERATIONAL_CLOSE_REASONS
+            if not operational:
+                strategy_pnls.append(pnl)
+                trailing = trailing + 1 if pnl < 0 else 0
+            trace_id = str(entry["trace_id"])
+            insight = str(entry.get("insight") or "").strip()
+            if is_canned_insight(insight):
+                insight = lesson_from_close(
+                    str(entry.get("symbol") or ""),
+                    pnl,
+                    reason,
+                    float(entry.get("entry") or 0),
+                    float(entry.get("stop") or 0),
+                    float(entry.get("target") or 0),
+                    str(entry.get("direction") or "LONG"),
+                )
+            self.lesson_by_trace[trace_id] = insight
+            context = entry.get("context")
+            if not operational and context:
+                record_chart_close(self.chart_book, context, pnl)
+
+        recent_entries = entries[-20:]
+        for entry in recent_entries:
+            reason = str(entry.get("reason") or "unknown")
+            if reason in OPERATIONAL_CLOSE_REASONS:
+                continue
+            tags = classify_close(
+                str(entry.get("symbol") or ""),
+                float(entry.get("pnl_pct") or 0),
+                reason,
+                float(entry.get("entry") or 0),
+                float(entry.get("stop") or 0),
+                float(entry.get("target") or 0),
+                str(entry.get("direction") or "LONG"),
+            )
+            for tag in tags:
+                self.patterns[tag] = int(self.patterns.get(tag, 0)) + 1
+
+        self.recent_pnls = strategy_pnls[-20:]
+        self.consecutive_losses = trailing
+        recent_ids = [str(entry["trace_id"]) for entry in recent_entries]
+        self.lessons = [self.lesson_by_trace[trace_id] for trace_id in recent_ids][-12:]
+        train_lesson = str((self.train_report or {}).get("lesson") or "")
+        if train_lesson:
+            self.lessons = ([train_lesson] + self.lessons)[-12:]
+        self.refresh_playbook()
 
     def apply_train_fit(self, report: dict) -> None:
         """Retain the legacy in-sample study as non-binding evidence, never as parameters."""
@@ -266,7 +336,7 @@ class AdaptiveRules:
 
     def to_payload(self) -> dict:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "recent_pnls": list(self.recent_pnls),
             "last_lesson": self.last_lesson,
             "consecutive_losses": self.consecutive_losses,
@@ -274,6 +344,7 @@ class AdaptiveRules:
             "lessons": list(self.lessons),
             "train_report": dict(self.train_report),
             "chart_book": dict(self.chart_book),
+            "lesson_by_trace": dict(self.lesson_by_trace),
         }
 
     def load_payload(self, data: dict) -> None:
@@ -289,64 +360,31 @@ class AdaptiveRules:
         self.train_report = dict(data.get("train_report") or {})
         raw_chart = data.get("chart_book") or {}
         self.chart_book = {str(k): dict(v) for k, v in raw_chart.items() if isinstance(v, dict)}
+        raw_lessons = data.get("lesson_by_trace") or {}
+        self.lesson_by_trace = {
+            str(k): str(v) for k, v in raw_lessons.items() if isinstance(k, str)
+        }
         self.refresh_playbook()
 
 
 rules = AdaptiveRules()
 
 
-async def persist_rules() -> None:
-    """Persist evidence under the legacy table/API name."""
-    from datetime import datetime
+async def persist_rules(*, train_report: dict | None = None) -> None:
+    """Serialize training evidence without replacing newer canonical close facts."""
+    from src.agents.learn import LearnAgent
 
-    from src.models.db import AdaptiveState, async_session
-
-    async with async_session() as session:
-        row = (await session.execute(select(AdaptiveState).limit(1))).scalar_one_or_none()
-        if not row:
-            row = AdaptiveState(id=1, payload={})
-            session.add(row)
-        row.payload = rules.to_payload()
-        row.updated_at = datetime.utcnow()
-        await session.commit()
+    await LearnAgent(None).persist_training(train_report or rules.train_report)
 
 
 async def restore_rules(*, persist_replay: bool = True) -> None:
-    """Restore historical evidence; legacy adaptive controls are not restored."""
-    from src.models.db import AdaptiveState, TradeRecord, async_session
+    """Use the same receipt-aware recovery path as live closes and catch-up."""
+    from src.agents.learn import LearnAgent
 
-    async with async_session() as session:
-        row = (await session.execute(select(AdaptiveState).limit(1))).scalar_one_or_none()
-        if row and row.payload:
-            rules.load_payload(row.payload)
-            closed = (
-                await session.execute(
-                    select(TradeRecord)
-                    .where(TradeRecord.status == "closed")
-                    .order_by(TradeRecord.closed_at.asc())
-                )
-            ).scalars().all()
-            if closed:
-                rules.absorb_history(list(closed))
-            logger.info(
-                "trade_evidence_restored",
-                consecutive_losses=rules.consecutive_losses,
-                patterns=rules.patterns,
-                lesson=rules.last_lesson,
-            )
-            return
-        closed = (
-            await session.execute(
-                select(TradeRecord)
-                .where(TradeRecord.status == "closed")
-                .order_by(TradeRecord.closed_at.asc())
-            )
-        ).scalars().all()
-    if not closed:
-        return
-    for t in closed[-20:]:
-        reason = str(getattr(t, "close_reason", "") or "").strip() or "replay"
-        rules.record_outcome(t.symbol, float(t.pnl_pct or 0), reason)
-    if persist_replay:
-        await persist_rules()
-    logger.info("trade_evidence_replayed", trades=min(20, len(closed)))
+    await LearnAgent(None).restore(persist_replay=persist_replay)
+    logger.info(
+        "trade_evidence_restored",
+        consecutive_losses=rules.consecutive_losses,
+        patterns=rules.patterns,
+        lesson=rules.last_lesson,
+    )

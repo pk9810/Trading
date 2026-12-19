@@ -310,9 +310,20 @@ class _Replay:
         if pending.remaining == 0:
             self.pending.pop(pending.order_id, None)
 
+    def _expire_stale_entries(self, timestamp: datetime) -> None:
+        for order_id, order in list(self.pending.items()):
+            if (
+                order.direction is not None
+                and order.expires_at is not None
+                and order.expires_at < timestamp
+            ):
+                self.issues.append(f"expired unfilled entry {order_id} without a fabricated fill")
+                del self.pending[order_id]
+
     def _entry(self, signal: EntrySignal) -> None:
         if signal.signal_at != self.clock:
             raise LookaheadError("entry signals must be created at the current event timestamp")
+        self._expire_stale_entries(self.clock)
         if signal.symbol in self.positions or any(
             order.symbol == signal.symbol for order in self.pending.values()
         ):
@@ -388,6 +399,7 @@ class _Replay:
         if session is None:
             return
         self.last_quotes[(quote.symbol, session.session_date)] = quote
+        self._expire_stale_entries(quote.timestamp)
         for order in sorted(self.pending.values(), key=lambda item: item.order_id):
             if order.symbol == quote.symbol:
                 self._execute_pending(order, quote)
@@ -615,48 +627,38 @@ def _build_benchmarks(
     fee = config.fee_per_fill
     slip = config.slippage_bps / Decimal(10000)
     cutoff = min(config.end, config.as_of)
-    actions = [action for action in data.corporate_actions if action.symbol == "SPY"]
-    action_index = 0
-    daily_points = []
-    for point in strategy_daily:
-        while action_index < len(actions) and actions[action_index].effective_at <= point.timestamp:
-            action = actions[action_index]
-            action_index += 1
-            if not config.start <= action.effective_at <= cutoff:
-                continue
-            if action.kind == "SPLIT":
-                shares *= action.value
-            elif action.kind == "CASH_DIVIDEND":
-                cash += shares * action.value
+    allocation_complete = False
+    last_quotes: dict[date, Quote] = {}
+    daily_points: list[DailyEquity] = []
+    terminal_mark: DailyEquity | None = None
+    events: list[tuple[datetime, int, int, str, Any]] = []
+    sequence = 0
 
-        session = data.session_on("SPY", point.session_date)
-        quotes = (
-            [
-                quote
-                for quote in data.quotes
-                if quote.symbol == "SPY"
-                and session is not None
-                and session.open_at <= quote.timestamp <= session.close_at
-                and config.start <= quote.timestamp <= point.timestamp
-                and quote.timestamp <= cutoff
-            ]
-            if session is not None
-            else []
-        )
-        if shares == 0:
-            for quote in quotes:
-                price = quote.ask * (Decimal(1) + slip)
-                capacity = (cash - fee) / price if cash > fee else Decimal(0)
-                quantity = min(capacity, quote.ask_size)
-                if quantity > 0:
-                    cash -= quantity * price + fee
-                    shares = quantity
-                    break
-        last_quote = quotes[-1] if quotes else None
+    def add(timestamp: datetime, priority: int, kind: str, payload: Any) -> None:
+        nonlocal sequence
+        events.append((timestamp, priority, sequence, kind, payload))
+        sequence += 1
+
+    for action in data.corporate_actions:
         if (
-            _close_quote_problem(
-                last_quote, point.timestamp, config.max_quote_age_seconds
-            )
+            action.symbol == "SPY"
+            and action.known_at <= action.effective_at
+            and config.start <= action.effective_at <= cutoff
+        ):
+            add(action.effective_at, 0, "action", action)
+    for quote in data.quotes:
+        if quote.symbol == "SPY" and config.start <= quote.timestamp <= cutoff:
+            add(quote.timestamp, 2, "quote", quote)
+    for point in strategy_daily:
+        add(point.timestamp, 3, "daily", point)
+    if not strategy_daily or cutoff > strategy_daily[-1].timestamp:
+        add(cutoff, 4, "terminal", None)
+
+    def marked_point(timestamp: datetime, session_date: date) -> DailyEquity:
+        session = data.session_for("SPY", timestamp)
+        last_quote = last_quotes.get(session.session_date) if session is not None else None
+        if (
+            _close_quote_problem(last_quote, timestamp, config.max_quote_age_seconds)
             is not None
         ):
             last_quote = None
@@ -668,17 +670,57 @@ def _build_benchmarks(
             equity = cash + (shares * last_quote.bid if last_quote is not None else Decimal(0))
             missing = ()
             marked = ("SPY",) if last_quote is not None else ()
-        daily_points.append(
-            DailyEquity(
-                session_date=point.session_date,
-                timestamp=point.timestamp,
-                cash=cash,
-                equity=equity,
-                marked_symbols=marked,
-                missing_symbols=missing,
-            )
+        return DailyEquity(
+            session_date=session_date,
+            timestamp=timestamp,
+            cash=cash,
+            equity=equity,
+            marked_symbols=marked,
+            missing_symbols=missing,
         )
-    return (summarize_benchmark("SPY", tuple(daily_points), config.initial_cash),)
+
+    for timestamp, _, _, kind, payload in sorted(events, key=lambda item: item[:4]):
+        if kind == "action":
+            if payload.kind == "SPLIT":
+                shares *= payload.value
+            elif payload.kind == "CASH_DIVIDEND":
+                cash += shares * payload.value
+            continue
+        if kind == "quote":
+            quote = payload
+            session = data.session_for("SPY", timestamp)
+            if session is None:
+                continue
+            last_quotes[session.session_date] = quote
+            if not allocation_complete:
+                price = quote.ask * (Decimal(1) + slip)
+                capacity = (cash - fee) / price if cash > fee else Decimal(0)
+                if capacity <= 0:
+                    allocation_complete = True
+                    continue
+                quantity = min(capacity, quote.ask_size)
+                if quantity > 0:
+                    cash -= quantity * price + fee
+                    shares += quantity
+                    if quantity == capacity or cash <= fee:
+                        allocation_complete = True
+            continue
+        if kind == "daily":
+            daily_points.append(marked_point(timestamp, payload.session_date))
+            continue
+        session = data.session_for("SPY", timestamp)
+        terminal_mark = marked_point(
+            timestamp, session.session_date if session is not None else timestamp.date()
+        )
+
+    return (
+        summarize_benchmark(
+            "SPY",
+            tuple(daily_points),
+            config.initial_cash,
+            terminal_mark=terminal_mark,
+        ),
+    )
 
 
 def replay(data: MarketData, strategy: ReplayStrategy, config: ReplayConfig) -> ReplayResult:
