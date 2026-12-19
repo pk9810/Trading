@@ -2287,6 +2287,12 @@ async def test_restarted_monitor_reconciles_and_closes_latest_owned_residual(
         )
         return _HttpResponse(200, data)
 
+    async def reject_protection(_url, **_kwargs):
+        # A definitive rejection resolves the durable protection attempt and
+        # leaves the exact entry active for the software stop close below.
+        # Never depend on a real broker response in this recovery test.
+        return _HttpResponse(422, {"message": "protection rejected for test"})
+
     async def wait(_order_id, data):
         return data
 
@@ -2304,6 +2310,7 @@ async def test_restarted_monitor_reconciles_and_closes_latest_owned_residual(
     monkeypatch.setattr(restarted_adapter, "_open_symbol_orders", no_open_orders)
     monkeypatch.setattr(restarted_adapter, "_cancel_symbol_orders", cancel)
     monkeypatch.setattr(restarted_adapter._client, "get", get)
+    monkeypatch.setattr(restarted_adapter._client, "post", reject_protection)
     monkeypatch.setattr(restarted_adapter._client, "delete", delete)
     monkeypatch.setattr(restarted_adapter, "_wait_for_fill", wait)
     monkeypatch.setattr("src.agents.monitor.publish_stage_event", publish)
