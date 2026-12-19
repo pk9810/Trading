@@ -52,6 +52,43 @@ async def test_health_reports_shadow_mode_explicitly(monkeypatch):
     assert result["order_submission_enabled"] is False
 
 
+@pytest.mark.asyncio
+async def test_learning_snapshot_uses_read_only_durable_restore(monkeypatch):
+    restore_calls = []
+
+    async def restore_rules(*, persist_replay=True):
+        restore_calls.append(persist_replay)
+
+    class EmptyResult:
+        def scalar_one_or_none(self):
+            return None
+
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def execute(self, _query):
+            return EmptyResult()
+
+    monkeypatch.setattr("src.learning.adaptive.restore_rules", restore_rules)
+    monkeypatch.setattr("src.agents.learn.async_session", Session)
+
+    result = await api.learning_snapshot()
+
+    assert restore_calls == [False]
+    assert result["trades_analyzed"] == 0
+    assert result["journals"] == []
+
+
 def test_dashboard_keeps_pnl_unavailable_instead_of_displaying_zeroes():
     html = api.DASHBOARD_HTML
 
@@ -75,6 +112,15 @@ def test_dashboard_does_not_turn_empty_learning_samples_into_performance():
     assert "${learning.win_rate}%" not in html
     assert "${learning.expectancy}R" not in html
     assert "${learning.recent_win_rate || 0}% win rate" not in html
+
+
+def test_dashboard_does_not_overlap_automatic_refreshes():
+    html = api.DASHBOARD_HTML
+
+    assert "if (refreshInFlight) return;" in html
+    assert "await refreshDashboard();" in html
+    assert "console.error('Dashboard refresh failed', error);" in html
+    assert "finally {\n    refreshInFlight = false;" in html
 
 
 def test_dashboard_distinguishes_uncapped_llm_usage_from_a_zero_budget():

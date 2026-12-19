@@ -1471,7 +1471,9 @@ Both booleans must be JSON booleans. Do not include markdown or extra keys."""
     async def get_snapshot(self) -> dict:
         from src.learning.adaptive import restore_rules
 
-        await restore_rules()
+        # Dashboard refreshes need the latest committed snapshot, not a full
+        # history replay with durable repairs on every browser poll.
+        await restore_rules(persist_replay=False)
         adaptive = rules.snapshot()
         async with async_session() as session:
             kpi_result = await session.execute(select(SystemKPI).limit(1))

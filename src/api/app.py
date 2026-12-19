@@ -847,7 +847,7 @@ function selectView(view) {
 document.getElementById('overview-tab').addEventListener('click', () => selectView('overview'));
 document.getElementById('research-tab').addEventListener('click', () => selectView('research'));
 
-async function refresh() {
+async function refreshDashboard() {
   document.getElementById('timestamp').textContent = new Date().toISOString().slice(0,19) + 'Z';
 
   // PnL can be unavailable when the authoritative broker ledger cannot be
@@ -1031,6 +1031,19 @@ async function refresh() {
     <div>Status: <span class="${llmCls}">${llmUncapped ? 'ACTIVE · NO APP CAP' : (llm.cap_reached ? 'CAP REACHED' : 'ACTIVE')}</span></div>
     <div class="score-bar" style="margin-top:8px;"><div class="score-fill" style="width:${llmUncapped ? 0 : llm.usage_pct}%"></div></div>
   `;
+}
+
+let refreshInFlight = false;
+async function refresh() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  try {
+    await refreshDashboard();
+  } catch (error) {
+    console.error('Dashboard refresh failed', error);
+  } finally {
+    refreshInFlight = false;
+  }
 }
 
 refresh();
