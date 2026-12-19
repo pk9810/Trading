@@ -6,7 +6,9 @@ import os
 import re
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Protocol
 
 from sqlalchemy import select, text
 from sqlalchemy.util import asbool
@@ -55,6 +57,90 @@ _REVIEWED_PROPOSAL_IDS = "_reviewed_proposal_ids"
 # Only unreviewed machine output and its own durable tombstones may be rewritten.
 # Rejected/approved/custom review states are read-only to close reconciliation.
 _MANAGED_PROPOSAL_STATES = frozenset({"advisory", "superseded"})
+_LEARNING_CURSOR_GENERATION = "receipted-history-v1"
+
+
+@dataclass(frozen=True)
+class LearningChangeProbe:
+    """One atomic read of the source version and its durable learning checkpoint."""
+
+    version: int
+    checkpoint: int | None
+
+    @property
+    def unchanged(self) -> bool:
+        return self.checkpoint is not None and self.checkpoint == self.version
+
+
+class LearningChangeCursor(Protocol):
+    """Durably orders every learning-source mutation without using timestamps.
+
+    Implementations must use the supplied learning transaction for ``checkpoint``.
+    Source writes and their version increments must commit atomically in the central
+    database. ``None`` from ``probe`` means that the cursor is unavailable and forces
+    the conservative full-history path.
+    """
+
+    async def probe(self, session, *, generation: str) -> LearningChangeProbe | None:
+        ...
+
+    async def checkpoint(self, session, version: int, *, generation: str) -> None:
+        ...
+
+
+class SQLAlchemyLearningCursor:
+    """Cursor adapter for a centrally migrated ``learning_change_state`` singleton.
+
+    Required row shape (BIGINT versions, nullable checkpoint columns)::
+
+        id INTEGER PRIMARY KEY
+        version BIGINT NOT NULL
+        checkpoint_version BIGINT NULL
+        checkpoint_generation VARCHAR(64) NULL
+
+    The central migration must seed ``id = 1, version = 0`` with a NULL checkpoint.
+    PostgreSQL/SQLite triggers (including bulk writes and deletes) must increment
+    ``version`` in the same transaction as every mutation of ``trades``,
+    ``agent_memos``, ``trade_journals``, ``close_event_receipts``, or
+    ``rule_proposals``. Learning's own writes may increment it too; that only causes
+    one conservative extra pass. In particular, an application-only counter is not
+    sufficient because direct SQL and other processes must participate as well.
+
+    A NULL/mismatched generation forces one full rebuild. The checkpoint written by
+    LearnAgent is always the version read *before* its scans, never a later version,
+    so a commit racing those scans cannot be mistaken for completed work.
+    """
+
+    async def probe(self, session, *, generation: str) -> LearningChangeProbe | None:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT version, checkpoint_version, checkpoint_generation "
+                    "FROM learning_change_state WHERE id = 1"
+                )
+            )
+        ).mappings().first()
+        if row is None:
+            return None
+        checkpoint = row["checkpoint_version"]
+        if row["checkpoint_generation"] != generation:
+            checkpoint = None
+        return LearningChangeProbe(
+            version=int(row["version"]),
+            checkpoint=int(checkpoint) if checkpoint is not None else None,
+        )
+
+    async def checkpoint(self, session, version: int, *, generation: str) -> None:
+        result = await session.execute(
+            text(
+                "UPDATE learning_change_state SET checkpoint_version = :version, "
+                "checkpoint_generation = :generation WHERE id = 1"
+            ),
+            {"version": version, "generation": generation},
+        )
+        if result.rowcount != 1:
+            raise RuntimeError("Learning change cursor singleton is not initialized")
+
 
 # Only overlapping deliveries in this process share an external model call. The
 # task is removed by its done callback, including after failure or caller
@@ -127,8 +213,14 @@ async def _snapshot_write_guard():
 class LearnAgent:
     """Kimi post-trade journals, KPI updates, and non-binding historical evidence."""
 
-    def __init__(self, bus: EventBus) -> None:
+    def __init__(
+        self, bus: EventBus, change_cursor: LearningChangeCursor | None = None
+    ) -> None:
         self.bus = bus
+        # Without a centrally maintained cursor, every pass deliberately retains
+        # the old full-scan behavior: this schema has no safe update version for
+        # late accounting, memo edits, or proposal/journal changes.
+        self.change_cursor = change_cursor
 
     async def handle(self, event: TradeEvent) -> None:
         if event.event_type != EventType.TRADE_CLOSED:
@@ -230,7 +322,7 @@ class LearnAgent:
         }
 
     @staticmethod
-    async def _locked_adaptive(session) -> AdaptiveState:
+    async def _lock_adaptive_session(session) -> None:
         dialect = getattr(getattr(session, "bind", None), "dialect", None)
         if getattr(dialect, "name", None) == "postgresql":
             # A row lock cannot serialize two first writers when no row exists.
@@ -239,9 +331,17 @@ class LearnAgent:
                 text("SELECT pg_advisory_xact_lock(:namespace, 1)"),
                 {"namespace": _ADAPTIVE_LOCK_NAMESPACE},
             )
-        adaptive = (
+
+    @classmethod
+    async def _locked_existing_adaptive(cls, session) -> AdaptiveState | None:
+        await cls._lock_adaptive_session(session)
+        return (
             await session.execute(select(AdaptiveState).limit(1).with_for_update())
         ).scalar_one_or_none()
+
+    @classmethod
+    async def _locked_adaptive(cls, session) -> AdaptiveState:
+        adaptive = await cls._locked_existing_adaptive(session)
         if adaptive is None:
             adaptive = AdaptiveState(id=1, payload={}, version=0)
             session.add(adaptive)
@@ -268,6 +368,29 @@ class LearnAgent:
         rules.load_payload(payload)
         rules.snapshot_version = version
         rules._snapshot_loaded = True
+
+    async def _catch_up_unchanged(self) -> bool:
+        """Cheap authoritative fast path; never probes timestamps or source history."""
+        if self.change_cursor is None:
+            return False
+        async with _snapshot_write_guard(), async_session() as session:
+            adaptive = await self._locked_existing_adaptive(session)
+            if adaptive is None or not adaptive.payload:
+                return False
+            probe = await self.change_cursor.probe(
+                session, generation=_LEARNING_CURSOR_GENERATION
+            )
+            if probe is None or not probe.unchanged:
+                return False
+            # A previous commit may have succeeded just before its response was
+            # lost. The checkpoint makes source rereads unnecessary, but SQL is
+            # still authoritative for this process's in-memory restoration.
+            self._adopt_live(
+                adaptive.payload or {},
+                int(adaptive.version or 0),
+                repair_durable=True,
+            )
+            return True
 
     async def _synchronize_receipt(self, trace_id: str) -> bool:
         async with _SNAPSHOT_LOCK, async_session() as session:
@@ -333,9 +456,27 @@ class LearnAgent:
             candidate_version = 0
             updated = 0
             duplicate = False
+            unchanged = False
+            change_probe: LearningChangeProbe | None = None
             try:
                 async with async_session() as session:
                     adaptive = await self._locked_adaptive(session)
+                    if (
+                        complete_history
+                        and close is None
+                        and self.change_cursor is not None
+                    ):
+                        change_probe = await self.change_cursor.probe(
+                            session, generation=_LEARNING_CURSOR_GENERATION
+                        )
+                        unchanged = bool(
+                            adaptive.payload
+                            and change_probe is not None
+                            and change_probe.unchanged
+                        )
+                        if unchanged:
+                            candidate_payload = adaptive.payload or {}
+                            candidate_version = int(adaptive.version or 0)
                     if close is not None:
                         receipt = (
                             await session.execute(
@@ -353,11 +494,11 @@ class LearnAgent:
                                 session, close, journal_text or {}, journal_origin
                             )
                             updated = 1
-                    if complete_history and not duplicate:
+                    if complete_history and not duplicate and not unchanged:
                         updated = await self._complete_history(
                             session, tape_context or {}
                         )
-                    if not duplicate:
+                    if not duplicate and not unchanged:
                         await self._update_kpis(session)
                         candidate = await self._canonical_candidate(
                             session, adaptive, train_report=train_report
@@ -368,6 +509,14 @@ class LearnAgent:
                             adaptive.payload = candidate_payload
                             adaptive.updated_at = datetime.now(UTC).replace(tzinfo=None)
                         candidate_version = int(adaptive.version or 0)
+                        if complete_history and change_probe is not None:
+                            # Never checkpoint a version read after the scans: a
+                            # concurrent late fee/memo could otherwise be skipped.
+                            await self.change_cursor.checkpoint(
+                                session,
+                                change_probe.version,
+                                generation=_LEARNING_CURSOR_GENERATION,
+                            )
                         await session.commit()
             except Exception:
                 # The DB and its response are not atomic. A close receipt proves
@@ -1061,11 +1210,19 @@ class LearnAgent:
         return updated
 
     async def catch_up(self) -> int:
-        """Atomically complete receipted history and materialize its canonical snapshot."""
-        tape_context = await self._preload_tape_context()
-        updated = await self._materialize(
-            complete_history=True, tape_context=tape_context
-        )
+        """Complete changed receipted history, or adopt an unchanged checkpoint.
+
+        The first probe precedes tape loading as well as SQL history scans. The
+        materialization transaction probes again because another worker may have
+        completed the same version while optional chart evidence was loading.
+        """
+        if await self._catch_up_unchanged():
+            updated = 0
+        else:
+            tape_context = await self._preload_tape_context()
+            updated = await self._materialize(
+                complete_history=True, tape_context=tape_context
+            )
         if updated:
             logger.info(
                 "learn_catch_up",

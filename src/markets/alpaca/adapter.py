@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import math
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -7,6 +9,7 @@ import httpx
 
 from src.config import settings
 from src.logging_config import logger
+from src.markets.alpaca.coordinator import EntryCoordinator
 from src.markets.alpaca.sessions import (
     NY_TZ,
     MarketSession,
@@ -19,6 +22,7 @@ from src.markets.alpaca.universe import UniverseManager
 from src.markets.base import MarketAdapter
 from src.markets.errors import BrokerDataUnavailable, MarketDataUnavailable
 from src.markets.freshness import MAX_ANALYSIS_BAR_AGE
+from src.models.db import async_session as default_session_factory
 from src.models.schemas import (
     Bar,
     MarketType,
@@ -39,7 +43,7 @@ FEE_ACTIVITY_TYPES = {"FEE", "TAF", "CAT", "REG", "DIVFEE", "CFEE"}
 class AlpacaAdapter(MarketAdapter):
     market_type = MarketType.US_EQUITY
 
-    def __init__(self) -> None:
+    def __init__(self, *, entry_coordinator: EntryCoordinator | None = None) -> None:
         base = "https://paper-api.alpaca.markets" if settings.alpaca_paper else "https://api.alpaca.markets"
         data_base = "https://data.alpaca.markets"
         self._headers = {
@@ -58,9 +62,16 @@ class AlpacaAdapter(MarketAdapter):
         self._data_rate_remaining = 200
         self._data_rate_reset = 0
         self._last_snapshot_request_count = 0
-        # Serialize same-symbol exits through one adapter instance. Recovery adds
-        # a cross-process claim and deterministic extended-hours order IDs.
-        self._close_locks: dict[str, asyncio.Lock] = {}
+        # Actual coordinated entry results are the only normal ownership source.
+        # Agents supply their DB session factory for durable/cross-process fencing.
+        account_key = hashlib.sha256(f"{base}|{settings.alpaca_api_key}".encode()).hexdigest()
+        self._entry_coordinator = entry_coordinator or EntryCoordinator(account_key)
+
+    @staticmethod
+    def _coordination_factory(session_factory):
+        # Default construction is durable too: separate adapter instances and
+        # workers must never silently fall back to opposing in-memory fences.
+        return session_factory if session_factory is not None else default_session_factory
 
     def _observe_data_rate_limit(self, headers) -> None:
         """Track the conservative remaining budget reported by Alpaca data responses."""
@@ -178,6 +189,55 @@ class AlpacaAdapter(MarketAdapter):
             timestamp=timestamp,
             feed=feed,
         )
+
+    async def get_quotes(self, symbols: list[str]) -> dict[str, Quote]:
+        """Fetch one authoritative latest-quote batch for a bounded watchlist.
+
+        Each symbol is validated independently. Missing, stale, future-dated, or
+        malformed entries are absent from the result so callers retain their
+        existing fail-closed quote-unavailable path for that symbol.
+        """
+        ordered = list(dict.fromkeys(str(symbol).upper() for symbol in symbols if symbol))
+        if not ordered:
+            return {}
+        session = await self.trading_session()
+        if session is MarketSession.CLOSED:
+            raise MarketDataUnavailable("Market is closed for the quote watchlist")
+        feed = session.data_feed
+        try:
+            resp = await self._client.get(
+                f"{self._data_base}/v2/stocks/quotes/latest",
+                params={"symbols": ",".join(ordered), "feed": feed},
+            )
+        except Exception as exc:
+            raise MarketDataUnavailable(f"Batch quote request failed: {exc}") from exc
+        self._observe_data_rate_limit(getattr(resp, "headers", {}))
+        if resp.status_code != 200:
+            raise MarketDataUnavailable(f"{feed} batch quotes returned HTTP {resp.status_code}")
+        payload = resp.json() or {}
+        raw_quotes = payload.get("quotes") or {}
+        if not isinstance(raw_quotes, dict):
+            raise MarketDataUnavailable("Batch quote response is not a symbol mapping")
+        quotes: dict[str, Quote] = {}
+        for symbol in ordered:
+            raw = raw_quotes.get(symbol)
+            if not isinstance(raw, dict):
+                logger.warning("alpaca_batch_quote_missing", symbol=symbol)
+                continue
+            try:
+                bid, ask, timestamp = self._validated_bid_ask(symbol, raw, feed)
+            except MarketDataUnavailable as exc:
+                logger.warning("alpaca_batch_quote_invalid", symbol=symbol, error=str(exc))
+                continue
+            quotes[symbol] = Quote(
+                symbol=symbol,
+                price=round((bid + ask) / 2, 4),
+                bid=bid,
+                ask=ask,
+                timestamp=timestamp,
+                feed=feed,
+            )
+        return quotes
 
     async def _latest_bid_ask(self, symbol: str, session: MarketSession) -> tuple[float, float]:
         """Return a fresh extended-hours quote; never use a stale daily close."""
@@ -536,7 +596,126 @@ class AlpacaAdapter(MarketAdapter):
             raise BrokerDataUnavailable("Account equity is not positive and finite")
         return equity
 
-    async def place_order(self, order: OrderRequest) -> OrderResult:
+    async def place_order(
+        self, order: OrderRequest, *, session_factory=None
+    ) -> OrderResult:
+        symbol = order.symbol.upper()
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None:
+            return self._rejected_order(order, "durable_entry_coordination_required")
+        if not order.client_order_id:
+            # Execute supplies deterministic durable IDs. Direct adapter callers
+            # still get a unique broker identity for exact response reconciliation.
+            order = order.model_copy(
+                update={"client_order_id": f"ait-{uuid.uuid4().hex}"}
+            )
+        async with self._entry_coordinator.operation(
+            self.market_type.value, symbol, session_factory=session_factory
+        ) as operation:
+            if not await operation.begin_entry(order):
+                return self._rejected_order(order, "entry_operation_already_pending")
+            result = await self._place_order_locked(order)
+            resolved = await operation.finish_entry(order, result)
+            if result.status == "filled" and not resolved:
+                raise RuntimeError("Filled entry could not commit its exact ownership fence")
+            return result
+
+    async def recover_owned_entry(
+        self,
+        order: OrderRequest,
+        result: OrderResult,
+        *,
+        session_factory=None,
+    ) -> bool:
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None:
+            return False
+        return await self._entry_coordinator.recover_entry(
+            self.market_type.value,
+            order.symbol,
+            order,
+            result,
+            session_factory=session_factory,
+        )
+
+    async def owned_entry_state(
+        self, symbol: str, expected_entry_order_id: str, *, session_factory=None
+    ) -> str | None:
+        """Read the current fence without bootstrapping or replacing ownership."""
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None:
+            return None
+        state = await self._entry_coordinator.current(
+            self.market_type.value, symbol, session_factory=session_factory
+        )
+        if expected_entry_order_id and state.order_id == expected_entry_order_id:
+            return "close_pending" if state.state == "legacy_close_pending" else state.state
+        return None
+
+    async def owned_entry_matches(
+        self, symbol: str, expected_entry_order_id: str, *, session_factory=None
+    ) -> bool:
+        return await self.owned_entry_state(
+            symbol, expected_entry_order_id, session_factory=session_factory
+        ) == "active"
+
+    async def confirm_owned_close(
+        self,
+        symbol: str,
+        expected_entry_order_id: str,
+        residual: float,
+        *,
+        session_factory=None,
+    ) -> None:
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None:
+            return
+        async with self._entry_coordinator.operation(
+            self.market_type.value, symbol, session_factory=session_factory
+        ) as operation:
+            await operation.confirm_close(expected_entry_order_id, residual)
+
+    async def confirm_owned_flat_close(
+        self, symbol: str, expected_entry_order_id: str, *, session_factory=None
+    ) -> bool:
+        """Resolve a completed close only after a fresh locked flatness read."""
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None or not expected_entry_order_id:
+            return False
+        symbol = symbol.upper()
+        try:
+            async with self._entry_coordinator.operation(
+                self.market_type.value, symbol, session_factory=session_factory
+            ) as operation:
+                state = await operation._read()
+                if state.state == "empty" and state.order_id is None:
+                    return True
+                if state.order_id != expected_entry_order_id or state.state not in {
+                    "active",
+                    "close_pending",
+                    "legacy_close_pending",
+                }:
+                    # Flatness proves nothing about an interrupted stop POST/PATCH.
+                    # Resolve that exact order first; otherwise its delayed effect
+                    # could arrive after this fence authorizes a replacement entry.
+                    return False
+                response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+                if response.status_code == 404:
+                    residual = 0.0
+                elif response.status_code == 200:
+                    signed = float((response.json() or {}).get("qty") or 0)
+                    if not math.isfinite(signed) or signed != 0:
+                        return False
+                    residual = 0.0
+                else:
+                    return False
+                await operation.confirm_close(expected_entry_order_id, residual)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("alpaca_flat_close_confirmation_failed", symbol=symbol, error=str(exc))
+            return False
+
+    async def _place_order_locked(self, order: OrderRequest) -> OrderResult:
         session = await self.trading_session()
         if session is MarketSession.CLOSED:
             logger.warning("alpaca_order_closed_market", symbol=order.symbol)
@@ -638,8 +817,11 @@ class AlpacaAdapter(MarketAdapter):
 
     def _entry_result(self, order: OrderRequest, data: dict) -> OrderResult:
         """Track only terminal fills; a partial fill must have no live remainder."""
-        status = str(data.get("status") or "rejected")
-        order_id = data.get("id") or f"rejected-{order.symbol}"
+        status = str(data.get("status") or "failed")
+        raw_order_id = str(data.get("id") or "").strip()
+        # A 2xx response without its exact broker identity/status is ambiguous,
+        # never proof of rejection and never eligible to activate a fence.
+        order_id = raw_order_id or f"uncertain-{order.symbol}"
         try:
             filled_price = float(data.get("filled_avg_price") or 0)
             filled_qty = float(data.get("filled_qty") or 0)
@@ -682,6 +864,16 @@ class AlpacaAdapter(MarketAdapter):
                     filled_qty=filled_qty or None,
                     client_order_id=order.client_order_id,
                 )
+        if not raw_order_id:
+            return OrderResult(
+                order_id=order_id,
+                symbol=order.symbol,
+                status="failed",
+                filled_price=filled_price or None,
+                filled_qty=filled_qty or None,
+                filled_at=filled_at,
+                client_order_id=order.client_order_id,
+            )
         if status not in TERMINAL_ORDER_STATUSES:
             logger.error(
                 "entry_cancel_unconfirmed",
@@ -1062,20 +1254,209 @@ class AlpacaAdapter(MarketAdapter):
         return data
 
     async def reconcile_protective_stop(
-        self, symbol: str, direction: TradeDirection, quantity: float, stop_price: float
+        self,
+        symbol: str,
+        direction: TradeDirection,
+        quantity: float,
+        stop_price: float,
+        *,
+        expected_entry_order_id: str | None = None,
+        session_factory=None,
     ) -> bool:
-        """Reconcile an existing entry's attached stop; never create one here."""
-        return await self._reconcile_protective_stop(
-            symbol, direction, quantity, stop_price, create_missing=False
+        """Reconcile only the current exact entry's attached stop."""
+        return await self._owned_protective_stop(
+            symbol,
+            direction,
+            quantity,
+            stop_price,
+            create_missing=False,
+            expected_entry_order_id=expected_entry_order_id,
+            session_factory=session_factory,
         )
 
     async def restore_protective_stop(
-        self, symbol: str, direction: TradeDirection, quantity: float, stop_price: float
+        self,
+        symbol: str,
+        direction: TradeDirection,
+        quantity: float,
+        stop_price: float,
+        *,
+        expected_entry_order_id: str | None = None,
+        session_factory=None,
     ) -> bool:
-        """Restore protection for an existing position after cancellation or partial exit."""
-        return await self._reconcile_protective_stop(
-            symbol, direction, quantity, stop_price, create_missing=True
+        """Restore protection under the same exact-entry lock used by closes."""
+        return await self._owned_protective_stop(
+            symbol,
+            direction,
+            quantity,
+            stop_price,
+            create_missing=True,
+            expected_entry_order_id=expected_entry_order_id,
+            session_factory=session_factory,
         )
+
+    async def _owned_protective_stop(
+        self,
+        symbol: str,
+        direction: TradeDirection,
+        quantity: float,
+        stop_price: float,
+        *,
+        create_missing: bool,
+        expected_entry_order_id: str | None,
+        session_factory=None,
+    ) -> bool:
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None or not expected_entry_order_id:
+            return False
+        symbol = symbol.upper()
+        try:
+            async with self._entry_coordinator.operation(
+                self.market_type.value, symbol, session_factory=session_factory
+            ) as operation:
+                state = await operation._read()
+                if (
+                    state.state not in {"active", "protection_pending"}
+                    or state.order_id != expected_entry_order_id
+                    or state.direction != direction.value
+                ):
+                    return False
+                if state.state == "protection_pending":
+                    return await self._recover_pending_protection(
+                        symbol,
+                        direction,
+                        quantity,
+                        stop_price,
+                        expected_entry_order_id,
+                        operation,
+                        state,
+                    )
+                return await self._reconcile_protective_stop(
+                    symbol,
+                    direction,
+                    quantity,
+                    stop_price,
+                    create_missing=create_missing,
+                    operation=operation,
+                    expected_entry_order_id=expected_entry_order_id,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("broker_stop_fence_unavailable", symbol=symbol, error=str(exc))
+            return False
+
+    async def _recover_pending_protection(
+        self,
+        symbol: str,
+        direction: TradeDirection,
+        quantity: float,
+        stop_price: float,
+        expected_entry_order_id: str,
+        operation,
+        state,
+    ) -> bool:
+        """Resolve a durable stop mutation without assuming a silent request died."""
+        request = state.protection_request
+        if not isinstance(request, dict) or not isinstance(request.get("expected"), dict):
+            return False
+        if state.protection_order_id:
+            response = await self._client.get(
+                f"{self._base}/v2/orders/{state.protection_order_id}"
+            )
+            if response.status_code != 200:
+                return False
+            row = response.json() or {}
+        elif state.protection_client_order_id:
+            row = await self.get_order_by_client_order_id(state.protection_client_order_id)
+            if row is None:
+                return False
+        else:
+            return False
+        outcome = self._protection_order_outcome(row, state)
+        if outcome == "unresolved":
+            return False
+        if not await operation.finish_protection(
+            expected_entry_order_id, state.protection_attempt
+        ):
+            return False
+        if outcome == "terminal":
+            # Accounting/flat confirmation owns any executed protection. Never
+            # create another stop from a stale position quantity in this pass.
+            return False
+        return self._stop_row_protects(row, direction, quantity, stop_price)
+
+    @staticmethod
+    def _protection_order_outcome(row, state) -> str:
+        if not isinstance(row, dict):
+            return "unresolved"
+        if state.protection_order_id:
+            if row.get("id") != state.protection_order_id:
+                return "unresolved"
+        elif (
+            not row.get("id")
+            or row.get("client_order_id") != state.protection_client_order_id
+        ):
+            return "unresolved"
+        status = str(row.get("status") or "")
+        if status in TERMINAL_ORDER_STATUSES:
+            # Terminal orders cannot be mutated later by the lost request.
+            return "terminal"
+        if status not in {"new", "partially_filled"}:
+            return "unresolved"
+        expected = state.protection_request.get("expected")
+        try:
+            actual_qty = float(row.get("qty"))
+            expected_qty = float(expected["qty"])
+            actual_stop = float(row.get("stop_price"))
+            expected_stop = float(expected["stop_price"])
+            values_match = (
+                math.isfinite(actual_qty)
+                and math.isfinite(actual_stop)
+                and abs(actual_qty - expected_qty) <= 1e-9
+                and abs(actual_stop - expected_stop) <= 1e-9
+                and str(row.get("symbol") or "").upper() == expected["symbol"]
+                and row.get("side") == expected["side"]
+                and row.get("type") == expected["type"]
+            )
+            if expected.get("time_in_force") is not None:
+                values_match = values_match and (
+                    row.get("time_in_force") == expected["time_in_force"]
+                )
+            if expected.get("limit_price") is not None:
+                actual_limit = float(row.get("limit_price"))
+                values_match = values_match and (
+                    math.isfinite(actual_limit)
+                    and abs(actual_limit - float(expected["limit_price"])) <= 1e-9
+                )
+            return "applied" if values_match else "unresolved"
+        except (KeyError, TypeError, ValueError):
+            return "unresolved"
+
+    @staticmethod
+    def _stop_row_protects(
+        row: dict,
+        direction: TradeDirection,
+        quantity: float,
+        stop_price: float,
+    ) -> bool:
+        try:
+            expected_side = "sell" if direction == TradeDirection.LONG else "buy"
+            actual_qty = float(row.get("qty"))
+            actual_filled = float(row.get("filled_qty") or 0)
+            actual_stop = float(row.get("stop_price"))
+            return bool(
+                row.get("id")
+                and row.get("status") in {"new", "partially_filled"}
+                and row.get("side") == expected_side
+                and row.get("type") in {"stop", "stop_limit"}
+                and math.isfinite(actual_qty)
+                and math.isfinite(actual_filled)
+                and math.isfinite(actual_stop)
+                and actual_filled >= 0
+                and abs(actual_qty - actual_filled - quantity) <= 1e-9
+                and abs(actual_stop - round(float(stop_price), 2)) <= 1e-9
+            )
+        except (TypeError, ValueError):
+            return False
 
     async def _reconcile_protective_stop(
         self,
@@ -1088,6 +1469,8 @@ class AlpacaAdapter(MarketAdapter):
         order_type: str = "stop",
         limit_price: float | None = None,
         time_in_force: str = "day",
+        operation=None,
+        expected_entry_order_id: str | None = None,
     ) -> bool:
         if (
             not math.isfinite(quantity)
@@ -1137,6 +1520,8 @@ class AlpacaAdapter(MarketAdapter):
                 return False
 
             existing_filled = 0.0
+            create = False
+            mutation_order_id = None
             if stops:
                 order_id = stops[0].get("id")
                 if not order_id:
@@ -1158,10 +1543,18 @@ class AlpacaAdapter(MarketAdapter):
                     "qty": str(round(quantity + existing_filled)),
                     "stop_price": rounded_stop,
                 }
-                response = await self._client.patch(
-                    f"{self._base}/v2/orders/{order_id}", json=payload
-                )
+                mutation_order_id = order_id
+                expected = {
+                    "symbol": symbol,
+                    "side": expected_side,
+                    "type": stops[0].get("type"),
+                    "qty": payload["qty"],
+                    "stop_price": rounded_stop,
+                    "limit_price": stops[0].get("limit_price"),
+                    "time_in_force": stops[0].get("time_in_force"),
+                }
             elif create_missing:
+                create = True
                 payload = {
                     "symbol": symbol,
                     "qty": rounded_quantity,
@@ -1172,10 +1565,61 @@ class AlpacaAdapter(MarketAdapter):
                 }
                 if order_type == "stop_limit":
                     payload["limit_price"] = str(round(float(limit_price), 2))
-                response = await self._client.post(f"{self._base}/v2/orders", json=payload)
+                expected = dict(payload)
             else:
                 logger.error("broker_stop_requires_reconciliation", symbol=symbol, count=0)
                 return False
+
+            pending = None
+            if operation is not None:
+                if not expected_entry_order_id:
+                    return False
+                pending = await operation.begin_protection(
+                    expected_entry_order_id,
+                    direction.value,
+                    {"payload": payload, "expected": expected},
+                    broker_order_id=mutation_order_id,
+                    create=create,
+                )
+                if pending is None:
+                    return False
+                payload = pending.protection_request["payload"]
+
+            if mutation_order_id:
+                response = await self._client.patch(
+                    f"{self._base}/v2/orders/{mutation_order_id}", json=payload
+                )
+            else:
+                response = await self._client.post(f"{self._base}/v2/orders", json=payload)
+
+            if pending is not None:
+                definitive_rejection = (
+                    400 <= response.status_code < 500
+                    and response.status_code not in {408, 409, 425, 429}
+                )
+                if definitive_rejection:
+                    await operation.finish_protection(
+                        expected_entry_order_id, pending.protection_attempt
+                    )
+                    return False
+                if response.status_code not in (200, 201):
+                    logger.warning(
+                        "broker_stop_reconcile_http",
+                        symbol=symbol,
+                        status=response.status_code,
+                    )
+                    return False
+                latest = response.json() or {}
+                outcome = self._protection_order_outcome(latest, pending)
+                if outcome == "unresolved":
+                    return False
+                if not await operation.finish_protection(
+                    expected_entry_order_id, pending.protection_attempt
+                ):
+                    return False
+                if outcome == "terminal":
+                    return False
+                return self._stop_row_protects(latest, direction, quantity, stop_price)
 
             if response.status_code not in (200, 201):
                 logger.warning(
@@ -1183,18 +1627,7 @@ class AlpacaAdapter(MarketAdapter):
                 )
                 return False
             latest = response.json() or {}
-            actual_qty = float(latest.get("qty") or 0)
-            actual_filled = float(latest.get("filled_qty") or 0)
-            actual_stop = float(latest.get("stop_price") or 0)
-            return (
-                bool(latest.get("id"))
-                and latest.get("status") in active_statuses
-                and latest.get("side") == expected_side
-                and latest.get("type") in {"stop", "stop_limit"}
-                and actual_filled >= 0
-                and abs(actual_qty - actual_filled - quantity) <= 1e-9
-                and abs(actual_stop - round(float(stop_price), 2)) <= 1e-9
-            )
+            return self._stop_row_protects(latest, direction, quantity, stop_price)
         except Exception as exc:  # noqa: BLE001
             logger.error("broker_stop_reconcile_failed", symbol=symbol, error=str(exc))
             return False
@@ -1247,60 +1680,377 @@ class AlpacaAdapter(MarketAdapter):
             logger.warning("alpaca_position_sectors_unavailable", error=str(exc))
         return positions
 
+    @staticmethod
+    def _order_timestamp(value) -> datetime:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("order timestamp must be timezone-aware")
+        return value.astimezone(UTC)
+
+    async def _entry_order_owns_open_position(
+        self,
+        symbol: str,
+        order_id: str,
+        opened_at: datetime,
+        expected_direction: TradeDirection,
+        expected_quantity: float,
+        *,
+        position_data: dict | None = None,
+    ) -> bool:
+        """Prove the current residual belongs to one exact broker entry order.
+
+        Activities can lag order/position state. Require all three to agree and
+        treat equal-timestamp fills as an unordered batch, never as a sequence
+        chosen by response order or activity ID.
+        """
+        from src.accounting import Fill
+
+        try:
+            symbol = symbol.upper()
+            if not order_id or not math.isfinite(expected_quantity) or expected_quantity <= 0:
+                return False
+            if position_data is None:
+                response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+                if response.status_code != 200:
+                    return False
+                position_data = response.json() or {}
+            signed = float(position_data.get("qty") or 0)
+            average_entry = float(position_data.get("avg_entry_price") or 0)
+            direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
+            if (
+                not math.isfinite(signed)
+                or signed == 0
+                or direction != expected_direction
+                or abs(abs(signed) - expected_quantity) > 1e-7
+                or not math.isfinite(average_entry)
+                or average_entry <= 0
+            ):
+                return False
+
+            opened = (
+                opened_at.replace(tzinfo=UTC)
+                if opened_at.tzinfo is None
+                else opened_at.astimezone(UTC)
+            )
+            after = opened - timedelta(days=1)
+            response = await self._client.get(
+                f"{self._base}/v2/orders",
+                params={
+                    "status": "all",
+                    "symbols": symbol,
+                    "limit": 500,
+                    "after": after.isoformat(),
+                    "direction": "desc",
+                },
+            )
+            if response.status_code != 200:
+                return False
+            orders = [
+                row
+                for row in (response.json() or [])
+                if str(row.get("symbol") or "").upper() == symbol
+            ]
+            matching_orders = [row for row in orders if str(row.get("id") or "") == order_id]
+            if len(matching_orders) != 1:
+                return False
+            expected_order = matching_orders[0]
+            expected_side = "buy" if expected_direction == TradeDirection.LONG else "sell"
+            order_quantity = float(expected_order.get("filled_qty") or 0)
+            order_average = float(expected_order.get("filled_avg_price") or 0)
+            if (
+                expected_order.get("status") not in TERMINAL_ORDER_STATUSES
+                or expected_order.get("side") != expected_side
+                or not math.isfinite(order_quantity)
+                or order_quantity <= 0
+                or not math.isfinite(order_average)
+                or order_average <= 0
+                or abs(order_average - average_entry) > 1e-6
+            ):
+                return False
+            expected_submitted = self._order_timestamp(expected_order.get("submitted_at"))
+            order_submitted = {
+                str(row.get("id") or ""): self._order_timestamp(row.get("submitted_at"))
+                for row in orders
+            }
+
+            rows = await self.get_fills(after)
+            fills = [
+                Fill.from_activity(row)
+                for row in rows
+                if str(row.get("symbol") or "").upper() == symbol
+            ]
+            if not fills or len({row.activity_id for row in fills}) != len(fills):
+                return False
+            entries = [row for row in fills if row.order_id == order_id]
+            if not entries or any(row.side.value != expected_side for row in entries):
+                return False
+            entry_quantity = sum((row.quantity for row in entries), Decimal(0))
+            if abs(float(entry_quantity) - order_quantity) > 1e-7:
+                return False
+            entry_start = min(row.timestamp for row in entries)
+
+            # A later/additional same-direction order is authoritative evidence
+            # of an addition or replacement even when its FILL activity is late.
+            for row in orders:
+                other_id = str(row.get("id") or "")
+                if other_id == order_id or row.get("side") != expected_side:
+                    continue
+                status = str(row.get("status") or "")
+                filled_quantity = float(row.get("filled_qty") or 0)
+                if (
+                    not math.isfinite(filled_quantity)
+                    or filled_quantity < 0
+                    or (status in {"filled", "partially_filled"} and filled_quantity <= 0)
+                ):
+                    return False
+                active = status not in TERMINAL_ORDER_STATUSES
+                if not active and filled_quantity <= 0:
+                    continue
+                submitted = self._order_timestamp(row.get("submitted_at"))
+                filled_at = (
+                    self._order_timestamp(row.get("filled_at"))
+                    if filled_quantity > 0
+                    else None
+                )
+                if (
+                    active
+                    or submitted >= expected_submitted
+                    or (filled_at is not None and filled_at >= entry_start)
+                ):
+                    return False
+
+            batches = {}
+            for fill in fills:
+                if fill.timestamp < entry_start:
+                    continue
+                if fill.order_id != order_id and fill.order_id not in order_submitted:
+                    return False
+                if fill.timestamp == entry_start and fill.side.value != expected_side:
+                    submitted = order_submitted[fill.order_id]
+                    if submitted < expected_submitted:
+                        # An exit from the preceding cycle is not this entry's
+                        # partial exit, even in the same timestamp batch.
+                        continue
+                    if submitted == expected_submitted:
+                        return False
+                batches.setdefault(fill.timestamp, []).append(fill)
+
+            tolerance = Decimal("0.0000001")
+            signed_quantity = Decimal(0)
+            residual = Decimal(0)
+            for stamp in sorted(batches):
+                batch = batches[stamp]
+                if any(
+                    row.order_id != order_id and row.side.value == expected_side
+                    for row in batch
+                ):
+                    return False
+                signed_quantity += sum(
+                    (
+                        row.quantity
+                        if row.side.value == "buy"
+                        else -row.quantity
+                        for row in batch
+                    ),
+                    Decimal(0),
+                )
+                residual = (
+                    signed_quantity
+                    if expected_direction == TradeDirection.LONG
+                    else -signed_quantity
+                )
+                if residual < -tolerance or residual > entry_quantity + tolerance:
+                    return False
+            return abs(float(residual) - expected_quantity) <= 1e-7
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("alpaca_close_fill_cycle_unavailable", symbol=symbol, error=str(exc))
+            return False
+
     async def close_position(
         self,
         symbol: str,
         *,
         expected_direction: TradeDirection | None = None,
         expected_quantity: float | None = None,
+        expected_entry_order_id: str | None = None,
+        expected_entry_opened_at: datetime | None = None,
         client_order_id: str | None = None,
+        allow_legacy_empty: bool = False,
+        session_factory=None,
     ) -> OrderResult:
-        # The in-process lock closes the monitor/recovery race on this adapter.
-        # ExecuteAgent separately owns a crash-released cross-process claim.
-        close_lock = self._close_locks.setdefault(symbol.upper(), asyncio.Lock())
-        async with close_lock:
-            session = await self.trading_session()
-            if session is MarketSession.CLOSED:
+        symbol = symbol.upper()
+        session_factory = self._coordination_factory(session_factory)
+        if session_factory is None:
+            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+        if expected_entry_order_id is None:
+            async with self._entry_coordinator.operation(
+                self.market_type.value, symbol, session_factory=session_factory
+            ):
+                return await self._close_position_guarded(
+                    symbol,
+                    expected_direction=expected_direction,
+                    expected_quantity=expected_quantity,
+                    expected_entry_order_id=None,
+                    expected_entry_opened_at=expected_entry_opened_at,
+                    client_order_id=client_order_id,
+                )
+        if (
+            expected_direction is None
+            or expected_quantity is None
+            or expected_entry_opened_at is None
+        ):
+            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+        async with self._entry_coordinator.operation(
+            self.market_type.value, symbol, session_factory=session_factory
+        ) as operation:
+            if not await operation.begin_close(
+                expected_entry_order_id, allow_legacy_empty=allow_legacy_empty
+            ):
+                # Recovery and reconciliation can read this fence but cannot
+                # bootstrap or replace it from a durable trade/activity ledger.
+                logger.error("alpaca_close_entry_fence_mismatch", symbol=symbol)
                 return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-            if expected_direction is not None or expected_quantity is not None:
-                # Revalidate immediately before cancelling any native stop. Recovery
-                # and software exits must never close an unrelated/resized position.
-                if expected_direction is None or expected_quantity is None:
-                    return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
-                try:
-                    response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
-                    if response.status_code != 200:
-                        return OrderResult(
-                            order_id=f"close-{symbol}", symbol=symbol, status="failed"
-                        )
-                    signed = float((response.json() or {}).get("qty") or 0)
-                    if not math.isfinite(signed) or signed == 0:
-                        logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
-                        return OrderResult(
-                            order_id=f"close-{symbol}", symbol=symbol, status="failed"
-                        )
-                    direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
-                    if (
-                        direction != expected_direction
-                        or not math.isfinite(expected_quantity)
-                        or abs(abs(signed) - expected_quantity) > 1e-7
-                    ):
-                        logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
-                        return OrderResult(
-                            order_id=f"close-{symbol}", symbol=symbol, status="failed"
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    logger.error(
-                        "alpaca_close_ownership_unavailable", symbol=symbol, error=str(exc)
+            return await self._close_position_guarded(
+                symbol,
+                expected_direction=expected_direction,
+                expected_quantity=expected_quantity,
+                expected_entry_order_id=expected_entry_order_id,
+                expected_entry_opened_at=expected_entry_opened_at,
+                client_order_id=client_order_id,
+                operation=operation,
+            )
+
+    async def _close_position_guarded(
+        self,
+        symbol: str,
+        *,
+        expected_direction: TradeDirection | None,
+        expected_quantity: float | None,
+        expected_entry_order_id: str | None,
+        expected_entry_opened_at: datetime | None,
+        client_order_id: str | None,
+        operation=None,
+    ) -> OrderResult:
+        async def fail_before_submission() -> OrderResult:
+            if operation is not None and not operation.close_was_pending:
+                await operation.abort_close(expected_entry_order_id)
+            # A recovered pending close belongs to an earlier ambiguous request.
+            # This retry's closed market/read failure says nothing about that
+            # request, so restoring ACTIVE here could authorize a replacement.
+            return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+
+        session = await self.trading_session()
+        if session is MarketSession.CLOSED:
+            return await fail_before_submission()
+        if expected_direction is not None or expected_quantity is not None:
+            # Revalidate immediately before cancelling any native stop. Recovery
+            # and software exits must never close an unrelated/resized position.
+            if expected_direction is None or expected_quantity is None:
+                return await fail_before_submission()
+            try:
+                response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+                if response.status_code != 200:
+                    return await fail_before_submission()
+                position_data = response.json() or {}
+                signed = float(position_data.get("qty") or 0)
+                if not math.isfinite(signed) or signed == 0:
+                    logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
+                    return await fail_before_submission()
+                direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
+                if (
+                    direction != expected_direction
+                    or not math.isfinite(expected_quantity)
+                    or abs(abs(signed) - expected_quantity) > 1e-7
+                ):
+                    logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
+                    return await fail_before_submission()
+                if expected_entry_order_id is not None and (
+                    expected_entry_opened_at is None
+                    or not await self._entry_order_owns_open_position(
+                        symbol,
+                        expected_entry_order_id,
+                        expected_entry_opened_at,
+                        expected_direction,
+                        expected_quantity,
+                        position_data=position_data,
                     )
-                    return OrderResult(
-                        order_id=f"close-{symbol}", symbol=symbol, status="failed"
-                    )
-            if session is MarketSession.REGULAR:
-                return await self._close_regular_position(symbol)
-            return await self._close_extended_position(
+                ):
+                    logger.error("alpaca_close_fill_cycle_mismatch", symbol=symbol)
+                    return await fail_before_submission()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("alpaca_close_ownership_unavailable", symbol=symbol, error=str(exc))
+                return await fail_before_submission()
+        if session is MarketSession.REGULAR:
+            result = await self._close_regular_position(symbol)
+        else:
+            result = await self._close_extended_position(
                 symbol, session, client_order_id=client_order_id
             )
+        if operation is not None:
+            if (
+                result.status in {"rejected", "canceled", "expired"}
+                and not result.filled_qty
+                and not result.filled_price
+            ):
+                if not operation.close_was_pending:
+                    await operation.abort_close(expected_entry_order_id)
+            else:
+                residual = await self._owned_close_residual(
+                    symbol,
+                    expected_entry_order_id,
+                    expected_entry_opened_at,
+                    expected_direction,
+                    expected_quantity,
+                )
+                if result.status in {"filled", "closed"} or (
+                    residual is not None
+                    and residual < expected_quantity - 1e-7
+                ):
+                    await operation.confirm_close(expected_entry_order_id, residual)
+            # An unchanged/unknown residual remains CLOSE_PENDING. Only this same
+            # entry may retry; a replacement entry remains blocked.
+        return result
+
+    async def _owned_close_residual(
+        self,
+        symbol: str,
+        order_id: str,
+        opened_at: datetime,
+        expected_direction: TradeDirection,
+        previous_quantity: float,
+    ) -> float | None:
+        try:
+            response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+            if response.status_code == 404:
+                return 0.0
+            if response.status_code != 200:
+                return None
+            position_data = response.json() or {}
+            signed = float(position_data.get("qty") or 0)
+            if not math.isfinite(signed):
+                return None
+            if signed == 0:
+                return 0.0
+            direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
+            residual = abs(signed)
+            if (
+                direction != expected_direction
+                or residual > previous_quantity + 1e-7
+                or not await self._entry_order_owns_open_position(
+                    symbol,
+                    order_id,
+                    opened_at,
+                    expected_direction,
+                    residual,
+                    position_data=position_data,
+                )
+            ):
+                return None
+            return residual
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("alpaca_close_residual_unavailable", symbol=symbol, error=str(exc))
+            return None
 
     async def _close_regular_position(self, symbol: str) -> OrderResult:
         orders = await self._open_symbol_orders(symbol)
@@ -1445,12 +2195,20 @@ class AlpacaAdapter(MarketAdapter):
             )
         )
         broker_status = str(data.get("status") or "failed")
+        clean_terminal = (
+            broker_status in {"canceled", "rejected", "expired"}
+            and filled_qty == 0
+            and filled_price == 0
+        )
         status = (
             "filled"
             if complete
             else broker_status
-            if expected_quantity is None
-            and broker_status in {"canceled", "rejected", "expired"}
+            if clean_terminal
+            or (
+                expected_quantity is None
+                and broker_status in {"canceled", "rejected", "expired"}
+            )
             else "failed"
         )
         return OrderResult(

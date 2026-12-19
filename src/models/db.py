@@ -1,6 +1,17 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, inspect, text
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    Integer,
+    String,
+    Text,
+    inspect,
+    text,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -21,6 +32,27 @@ class AgentMemo(Base):
     market: Mapped[str] = mapped_column(String(32))
     memo: Mapped[str] = mapped_column(Text)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class StageReceipt(Base):
+    """Durable stage output used to make redelivery idempotent.
+
+    The receipt and all memos/records for a stage commit atomically. A redelivery
+    republishes this exact handoff instead of repeating model work or appending
+    another decision trail. Publication remains at-least-once; durable effects
+    are exactly-once with respect to this stage key.
+    """
+
+    __tablename__ = "stage_receipts"
+
+    trace_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    stage: Mapped[str] = mapped_column(String(32), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32))
+    market: Mapped[str] = mapped_column(String(32))
+    event_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    memo: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -72,6 +104,11 @@ class TradeRecord(Base):
     initial_risk_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     reconciliation_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
     close_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Monitor's close generation is durable before broker I/O. Terminal closes
+    # clear the client ID so a later pass can submit a new attempt; ambiguous
+    # closes retain it for exact recovery instead of duplicate submission.
+    exit_attempt: Mapped[int] = mapped_column(Integer, default=0)
+    exit_client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     peak_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     strategy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     config_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -102,6 +139,35 @@ class ExecutionIntent(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
+class BrokerEntryFence(Base):
+    """Durable account/symbol ownership and in-flight broker operation state."""
+
+    __tablename__ = "broker_entry_fences"
+
+    account_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    market: Mapped[str] = mapped_column(String(32), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    generation: Mapped[int] = mapped_column(BigInteger, default=0)
+    state: Mapped[str] = mapped_column(String(24), default="empty", index=True)
+    order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    previous_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    direction: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    filled_quantity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    filled_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    filled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # A protective mutation becomes durable before broker I/O. Cancellation or
+    # process loss therefore blocks entries/closes until its exact order outcome
+    # is recovered; these fields never attest entry ownership by themselves.
+    protection_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    protection_client_order_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    protection_request: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    protection_attempt: Mapped[int] = mapped_column(BigInteger, default=0)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
@@ -235,6 +301,17 @@ class AdaptiveState(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class LearningChangeState(Base):
+    """Database-maintained source version and conservative learning checkpoint."""
+
+    __tablename__ = "learning_change_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    checkpoint_version: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    checkpoint_generation: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
 class CloseEventReceipt(Base):
     """Completion record and canonical close facts committed with learned effects."""
 
@@ -259,7 +336,20 @@ _JOURNAL_ADDITIONS = {
 }
 _RECEIPT_ADDITIONS = {"payload": "JSON"}
 _ADAPTIVE_ADDITIONS = {"version": "INTEGER NOT NULL DEFAULT 0"}
+_FENCE_ADDITIONS = {
+    "protection_order_id": "VARCHAR(64)",
+    "protection_client_order_id": "VARCHAR(64)",
+    "protection_request": "JSON",
+    "protection_attempt": "BIGINT NOT NULL DEFAULT 0",
+}
 _PROPOSAL_ADDITIONS = {"trace_id": "VARCHAR(36)"}
+_LEARNING_SOURCE_TABLES = (
+    "trades",
+    "agent_memos",
+    "trade_journals",
+    "close_event_receipts",
+    "rule_proposals",
+)
 
 _TRADE_ADDITIONS = {
     "initial_quantity": "FLOAT",
@@ -275,6 +365,8 @@ _TRADE_ADDITIONS = {
     "initial_risk_amount": "FLOAT",
     "reconciliation_status": "VARCHAR(64)",
     "close_reason": "VARCHAR(32)",
+    "exit_attempt": "INTEGER NOT NULL DEFAULT 0",
+    "exit_client_order_id": "VARCHAR(64)",
     "peak_price": "FLOAT",
     "strategy_version": "VARCHAR(64)",
     "config_fingerprint": "VARCHAR(64)",
@@ -297,6 +389,7 @@ def _migrate_columns(sync_conn) -> None:
     add_columns("trade_journals", _JOURNAL_ADDITIONS)
     add_columns("close_event_receipts", _RECEIPT_ADDITIONS)
     add_columns("adaptive_state", _ADAPTIVE_ADDITIONS)
+    add_columns("broker_entry_fences", _FENCE_ADDITIONS)
     add_columns("rule_proposals", _PROPOSAL_ADDITIONS)
     if "rule_proposals" in tables:
         indexes = {index["name"] for index in inspector.get_indexes("rule_proposals")}
@@ -343,6 +436,62 @@ def _migrate_columns(sync_conn) -> None:
             )
 
 
+def _migrate_learning_cursor(sync_conn) -> None:
+    """Install atomic source-version triggers without rewriting trading history.
+
+    A NULL checkpoint deliberately forces one full learning rebuild after an
+    upgrade. Statement-level triggers keep the hot-path overhead bounded and
+    count zero-row writes conservatively; an unnecessary rebuild is safe, while
+    a missed late mutation is not.
+    """
+    dialect = sync_conn.dialect.name
+    if dialect not in {"postgresql", "sqlite"}:
+        return
+    tables = set(inspect(sync_conn).get_table_names())
+    if "learning_change_state" not in tables:
+        return
+    sync_conn.execute(
+        text(
+            "INSERT INTO learning_change_state "
+            "(id, version, checkpoint_version, checkpoint_generation) "
+            "VALUES (1, 0, NULL, NULL) ON CONFLICT (id) DO NOTHING"
+        )
+    )
+    if dialect == "postgresql":
+        sync_conn.execute(
+            text(
+                "CREATE OR REPLACE FUNCTION learning_change_touch() "
+                "RETURNS trigger AS $$ "
+                "BEGIN "
+                "UPDATE learning_change_state SET version = version + 1 WHERE id = 1; "
+                "RETURN NULL; "
+                "END; $$ LANGUAGE plpgsql"
+            )
+        )
+    for table in _LEARNING_SOURCE_TABLES:
+        if table not in tables:
+            continue
+        for operation in ("INSERT", "UPDATE", "DELETE"):
+            trigger = f"learning_change_{table}_{operation.lower()}"
+            if dialect == "postgresql":
+                sync_conn.execute(text(f"DROP TRIGGER IF EXISTS {trigger} ON {table}"))
+                sync_conn.execute(
+                    text(
+                        f"CREATE TRIGGER {trigger} AFTER {operation} ON {table} "
+                        "FOR EACH STATEMENT EXECUTE FUNCTION learning_change_touch()"
+                    )
+                )
+            else:
+                sync_conn.execute(text(f"DROP TRIGGER IF EXISTS {trigger}"))
+                sync_conn.execute(
+                    text(
+                        f"CREATE TRIGGER {trigger} AFTER {operation} ON {table} "
+                        "BEGIN UPDATE learning_change_state "
+                        "SET version = version + 1 WHERE id = 1; END"
+                    )
+                )
+
+
 async def init_db() -> None:
     async with engine.begin() as conn:
         if conn.dialect.name == "postgresql":
@@ -357,6 +506,7 @@ async def init_db() -> None:
             )
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_migrate_columns)
+        await conn.run_sync(_migrate_learning_cursor)
 
 
 async def get_session() -> AsyncSession:

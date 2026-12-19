@@ -123,6 +123,9 @@ async def test_overnight_entry_is_limit_only_and_uses_asset_eligibility(monkeypa
 
     assert eligibility == ["AAPL"]
     assert result.status == "filled"
+    assert len(requests) == 1
+    client_order_id = requests[0].pop("client_order_id")
+    assert client_order_id.startswith("ait-") and len(client_order_id) == 36
     assert requests == [
         {
             "symbol": "AAPL",

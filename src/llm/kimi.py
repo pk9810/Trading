@@ -85,6 +85,32 @@ async def complete(
     max_tokens: int = 700,
     system_prompt: str = "Return only the requested JSON object.",
 ) -> LLMResponse | None:
+    """Call Kimi once under bounded provider admission.
+
+    Admission never retries a request. Timeout, usage accounting, cap behavior,
+    and fail-closed response handling remain inside the single attempt.
+    """
+    from src.llm.admission import llm_provider_slot
+    from src.observability import latency_metrics
+
+    async with latency_metrics.dependency("llm"), llm_provider_slot():
+        return await _complete_once(
+            prompt,
+            purpose=purpose,
+            model=model,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+        )
+
+
+async def _complete_once(
+    prompt: str,
+    *,
+    purpose: str,
+    model: str = KIMI,
+    max_tokens: int = 700,
+    system_prompt: str = "Return only the requested JSON object.",
+) -> LLMResponse | None:
     """Call Kimi once, returning None on failure or a capped response on budget stop."""
     global _billing_blocked
     if not settings.callosum_api_key:

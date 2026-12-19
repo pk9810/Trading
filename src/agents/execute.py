@@ -404,7 +404,10 @@ class ExecuteAgent:
 
         await self._set_intent_status(intent, "submitting", submitted=True)
         try:
-            result = await adapter.place_order(order)
+            if isinstance(adapter, AlpacaAdapter):
+                result = await adapter.place_order(order, session_factory=async_session)
+            else:
+                result = await adapter.place_order(order)
         except Exception as exc:  # noqa: BLE001
             await self._set_intent_status(intent, "uncertain", error=str(exc)[:500])
             await self._quarantine_intent(intent, "submission_exception", str(exc)[:500])
@@ -459,6 +462,10 @@ class ExecuteAgent:
                 bind = session.bind
                 if bind is not None and bind.dialect.name == "postgresql":
                     await session.execute(text("SELECT pg_advisory_xact_lock(741852963)"))
+                elif bind is not None and bind.dialect.name == "sqlite":
+                    # Preserve the portfolio-wide final gate now that unrelated
+                    # traces may execute concurrently on a SQLite deployment.
+                    await session.execute(text("BEGIN IMMEDIATE"))
 
                 reservation = await session.scalar(
                     select(RiskReservation).where(RiskReservation.trace_id == intent.trace_id)
@@ -503,14 +510,20 @@ class ExecuteAgent:
                     )
                 )
                 pending = list(rows.scalars().all())
+                trade_rows = await session.execute(
+                    select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
+                )
+                durable_trades = list(trade_rows.scalars().all())
                 if any(
                     row.trace_id != intent.trace_id and row.status in {"uncertain", "fill_received"}
                     for row in pending
                 ):
                     return False, "pending_execution_recovery", "Another execution requires reconciliation"
 
-                equity = await adapter.get_equity()
-                positions = await adapter.get_positions()
+                equity, positions = await asyncio.gather(
+                    adapter.get_equity(),
+                    adapter.get_positions(),
+                )
                 circuit = await entry_halt_state(equity, session)
                 if circuit["halted"]:
                     return False, "entry_circuit_breaker", ",".join(circuit["reasons"])
@@ -537,6 +550,9 @@ class ExecuteAgent:
 
                 actual_exposure = 0.0
                 actual_symbols = set()
+                actual_quantity_by_symbol = {}
+                actual_price_by_symbol = {}
+                durable_symbols = set()
                 sector_counts = {}
                 for position in positions:
                     symbol = str(getattr(position, "symbol", "")).upper()
@@ -553,14 +569,72 @@ class ExecuteAgent:
                     if symbol == intent.symbol.upper():
                         return False, "already_holding", f"Broker already holds {intent.symbol}"
                     actual_symbols.add(symbol)
-                    actual_exposure += quantity * price
+                    notional = quantity * price
+                    actual_exposure += notional
+                    actual_quantity_by_symbol[symbol] = quantity
+                    actual_price_by_symbol[symbol] = price
                     sector = sector_key(getattr(position, "sector", None))
                     if sector is None:
                         return False, "position_sector_unknown", f"Sector unavailable for {symbol}"
                     sector_counts[sector] = sector_counts.get(sector, 0) + 1
 
+                # A completed fill moves its intent out of the pending statuses
+                # above before a broker position snapshot is guaranteed to show it.
+                # Durable owned trades close that check-to-submit gap. Count each
+                # symbol once when the broker snapshot already contains the fill.
+                for trade in durable_trades:
+                    symbol = str(trade.symbol or "").upper()
+                    quantity = float(trade.quantity or 0)
+                    price = float(trade.entry_price or 0)
+                    if (
+                        not symbol
+                        or not math.isfinite(quantity)
+                        or not math.isfinite(price)
+                        or quantity <= 0
+                        or price <= 0
+                    ):
+                        return False, "durable_position_invalid", "Owned trade contains invalid values"
+                    if symbol == intent.symbol.upper():
+                        return False, "open_trade_in_db", f"Durable trade already owns {symbol}"
+                    if symbol in durable_symbols:
+                        return (
+                            False,
+                            "durable_position_conflict",
+                            f"Multiple durable trades own {symbol}",
+                        )
+                    durable_symbols.add(symbol)
+                    durable_notional = quantity * price
+                    if symbol in actual_symbols:
+                        if symbol in actual_price_by_symbol:
+                            # Quantity, not entry notional, is the stale-snapshot
+                            # boundary. Value every missing owned share at the
+                            # broker's current price, never its historical entry.
+                            broker_quantity = actual_quantity_by_symbol[symbol]
+                            broker_price = actual_price_by_symbol[symbol]
+                            missing_quantity = max(0.0, quantity - broker_quantity)
+                            actual_exposure += missing_quantity * broker_price
+                            actual_quantity_by_symbol[symbol] = max(
+                                broker_quantity, quantity
+                            )
+                            continue
+                        # Multiple durable owners for one symbol are ambiguous;
+                        # fail closed rather than hiding one with max/notional math.
+                        return (
+                            False,
+                            "durable_position_conflict",
+                            f"Multiple durable trades own {symbol}",
+                        )
+                    sector = sector_key(trade.sector)
+                    if sector is None:
+                        return False, "position_sector_unknown", f"Sector unavailable for {symbol}"
+                    actual_symbols.add(symbol)
+                    actual_exposure += durable_notional
+                    actual_quantity_by_symbol[symbol] = quantity
+                    sector_counts[sector] = sector_counts.get(sector, 0) + 1
+
                 planned_exposure = 0.0
                 pending_symbols = set()
+                pending_exposures = []
                 for row in pending:
                     if row.trace_id == intent.trace_id:
                         continue
@@ -584,9 +658,24 @@ class ExecuteAgent:
                         or other_sector is None
                     ):
                         return False, "pending_intent_invalid", "Pending intent has invalid exposure/sector"
-                    pending_symbols.add(row.symbol.upper())
-                    planned_exposure += price * quantity
-                    sector_counts[other_sector] = sector_counts.get(other_sector, 0) + 1
+                    symbol = row.symbol.upper()
+                    pending_symbols.add(symbol)
+                    pending_exposures.append((symbol, price, quantity))
+                    if symbol not in actual_symbols:
+                        sector_counts[other_sector] = sector_counts.get(other_sector, 0) + 1
+
+                # Allocate each symbol's accounted fill quantity only once. When
+                # multiple intents are live, filling the cheapest references first
+                # leaves the largest possible residual planned exposure (fail safe).
+                pending_by_symbol = {}
+                for symbol, price, quantity in pending_exposures:
+                    pending_by_symbol.setdefault(symbol, []).append((price, quantity))
+                for symbol, orders in pending_by_symbol.items():
+                    accounted = actual_quantity_by_symbol.get(symbol, 0.0)
+                    for price, quantity in sorted(orders):
+                        filled = min(quantity, accounted)
+                        accounted -= filled
+                        planned_exposure += (quantity - filled) * price
 
                 candidate_sector = sector_key(event.payload.get("setup", {}).get("sector"))
                 if candidate_sector is None:
@@ -785,9 +874,19 @@ class ExecuteAgent:
         protection_ok = levels_ok
         if protection_ok and protection == "broker_stop":
             for attempt in range(PROTECTION_CONFIRMATION_ATTEMPTS):
-                protection_ok = await adapter.reconcile_protective_stop(
-                    event.symbol, TradeDirection(direction), filled_quantity, stop
-                )
+                if isinstance(adapter, AlpacaAdapter):
+                    protection_ok = await adapter.reconcile_protective_stop(
+                        event.symbol,
+                        TradeDirection(direction),
+                        filled_quantity,
+                        stop,
+                        expected_entry_order_id=result.order_id,
+                        session_factory=async_session,
+                    )
+                else:
+                    protection_ok = await adapter.reconcile_protective_stop(
+                        event.symbol, TradeDirection(direction), filled_quantity, stop
+                    )
                 if protection_ok:
                     break
                 if attempt + 1 < PROTECTION_CONFIRMATION_ATTEMPTS:
@@ -1086,6 +1185,13 @@ class ExecuteAgent:
 
         previous = dict((intent.result or {}).get("cleanup") or {})
         if residual <= QUANTITY_TOLERANCE:
+            if isinstance(adapter, AlpacaAdapter):
+                await adapter.confirm_owned_close(
+                    intent.symbol,
+                    result.order_id or "",
+                    0.0,
+                    session_factory=async_session,
+                )
             # Crash recovery can observe the close fill before its local outcome
             # was committed. The closed cycle plus an actually flat account is
             # authoritative; no second order is necessary.
@@ -1142,7 +1248,10 @@ class ExecuteAgent:
                     intent.symbol,
                     expected_direction=TradeDirection(intent.direction),
                     expected_quantity=residual,
+                    expected_entry_order_id=result.order_id or "",
+                    expected_entry_opened_at=result.filled_at,
                     client_order_id=client_order_id,
+                    session_factory=async_session,
                 )
             else:
                 cleanup = await adapter.close_position(intent.symbol)
@@ -1170,6 +1279,17 @@ class ExecuteAgent:
                 detail=str(exc)[:500],
             )
             return False
+
+        if isinstance(adapter, AlpacaAdapter) and (
+            remaining <= QUANTITY_TOLERANCE
+            or remaining < residual - QUANTITY_TOLERANCE
+        ):
+            await adapter.confirm_owned_close(
+                intent.symbol,
+                result.order_id or "",
+                remaining,
+                session_factory=async_session,
+            )
 
         if remaining <= QUANTITY_TOLERANCE:
             await self._persist_cleanup(
@@ -1276,11 +1396,8 @@ class ExecuteAgent:
                 batches.setdefault(stamp, []).append((activity_id, row, side, quantity))
 
         signed_quantity = 0.0
-        flat = False
         for stamp in sorted(batches):
             batch = batches[stamp]
-            if flat:
-                raise ValueError("Original entry cycle was replaced after becoming flat")
             for activity_id, row, side, _quantity in batch:
                 is_entry = activity_id in entry_ids and row.get("order_id") == result.order_id
                 if not is_entry and side == expected_side:
@@ -1301,7 +1418,6 @@ class ExecuteAgent:
             )
             if residual < -QUANTITY_TOLERANCE or residual > entry_quantity + QUANTITY_TOLERANCE:
                 raise ValueError("Entry cycle crossed flat or exceeded its original quantity")
-            flat = abs(residual) <= QUANTITY_TOLERANCE
 
         residual = (
             signed_quantity
@@ -1518,6 +1634,30 @@ class ExecuteAgent:
                 and result.filled_qty
                 and result.filled_at
             )
+            clean_rejection = (
+                result.status in {"rejected", "canceled", "expired"}
+                and not result.filled_qty
+                and not result.filled_price
+                and data.get("status") in TERMINAL_ORDER_STATUSES
+            )
+            if isinstance(adapter, AlpacaAdapter) and (complete_fill or clean_rejection):
+                fence_resolved = await adapter.recover_owned_entry(
+                    order, result, session_factory=async_session
+                )
+                if not fence_resolved:
+                    await self._set_intent_status(
+                        intent,
+                        "uncertain",
+                        result=self._entry_recovery_result(intent, result),
+                        broker_order_id=result.order_id,
+                        error="Recovered order does not match the current entry generation",
+                    )
+                    await self._quarantine_intent(
+                        intent,
+                        "entry_fence_conflict",
+                        "Exact client-order recovery could not resolve the pending entry fence",
+                    )
+                    return False
             if complete_fill:
                 async with async_session() as db:
                     conflict = await db.execute(
@@ -1554,12 +1694,6 @@ class ExecuteAgent:
                 )
                 return await self._record_fill(intent, result, recovery_claimed=True)
 
-            clean_rejection = (
-                result.status in {"rejected", "canceled", "expired"}
-                and not result.filled_qty
-                and not result.filled_price
-                and data.get("status") in TERMINAL_ORDER_STATUSES
-            )
             if clean_rejection:
                 await self._set_intent_status(
                     intent,

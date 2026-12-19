@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -7,7 +7,7 @@ from src.accounting import reconstruct
 from src.markets.alpaca.adapter import AlpacaAdapter
 from src.markets.alpaca.sessions import MarketSession
 from src.markets.errors import BrokerDataUnavailable, MarketDataUnavailable
-from src.models.schemas import MarketType, OrderRequest, Position, TradeDirection
+from src.models.schemas import MarketType, OrderRequest, OrderResult, Position, TradeDirection
 
 
 class _Response:
@@ -30,6 +30,33 @@ def _order(quantity=10):
         stop_price=95,
         client_order_id="ait-test",
     )
+
+
+async def _own_entry(adapter, order_id, quantity=10, direction=TradeDirection.LONG):
+    """Establish ownership through the same terminal fill path as production."""
+
+    async def fill(order):
+        return OrderResult(
+            order_id=order_id,
+            symbol=order.symbol,
+            status="filled",
+            filled_price=100,
+            filled_qty=quantity,
+            filled_at=datetime.now(UTC),
+            client_order_id=order.client_order_id,
+        )
+
+    adapter._place_order_locked = fill
+    result = await adapter.place_order(
+        OrderRequest(
+            symbol="AAPL",
+            market=MarketType.US_EQUITY,
+            direction=direction,
+            quantity=quantity,
+            client_order_id=f"ait-owner-{order_id}",
+        )
+    )
+    assert result.status == "filled"
 
 
 @pytest.mark.asyncio
@@ -219,6 +246,7 @@ async def test_protective_stop_is_patched_to_actual_fill_quantity_and_rebased_st
             200,
             {
                 "id": "stop-1",
+                "symbol": "AAPL",
                 "side": "sell",
                 "type": "stop",
                 "status": "new",
@@ -230,8 +258,13 @@ async def test_protective_stop_is_patched_to_actual_fill_quantity_and_rebased_st
     adapter._client.get = open_orders
     adapter._client.patch = patch
 
+    await _own_entry(adapter, "order-entry", 4)
     assert await adapter.reconcile_protective_stop(
-        "AAPL", TradeDirection.LONG, 4, 94.876
+        "AAPL",
+        TradeDirection.LONG,
+        4,
+        94.876,
+        expected_entry_order_id="order-entry",
     )
     assert patches == [
         (
@@ -267,7 +300,14 @@ async def test_matching_protective_stop_is_not_patched_again():
     adapter._client.get = matching_stop
     adapter._client.patch = unexpected_patch
 
-    assert await adapter.restore_protective_stop("AAPL", TradeDirection.LONG, 4, 94.876)
+    await _own_entry(adapter, "order-entry", 4)
+    assert await adapter.restore_protective_stop(
+        "AAPL",
+        TradeDirection.LONG,
+        4,
+        94.876,
+        expected_entry_order_id="order-entry",
+    )
     await adapter.close()
 
 
@@ -285,18 +325,31 @@ async def test_restore_protective_stop_recreates_canceled_stop():
             201,
             {
                 "id": "stop-restored",
+                "client_order_id": json["client_order_id"],
+                "symbol": "AAPL",
                 "side": "buy",
                 "type": "stop",
                 "status": "new",
                 "qty": json["qty"],
                 "stop_price": json["stop_price"],
+                "time_in_force": json["time_in_force"],
             },
         )
 
     adapter._client.get = no_open_stops
     adapter._client.post = post
 
-    assert await adapter.restore_protective_stop("AAPL", TradeDirection.SHORT, 3, 105)
+    await _own_entry(adapter, "order-entry", 3, TradeDirection.SHORT)
+    assert await adapter.restore_protective_stop(
+        "AAPL",
+        TradeDirection.SHORT,
+        3,
+        105,
+        expected_entry_order_id="order-entry",
+    )
+    assert len(submissions) == 1
+    client_order_id = submissions[0].pop("client_order_id")
+    assert client_order_id.startswith("aips-")
     assert submissions == [
         {
             "symbol": "AAPL",
@@ -506,6 +559,525 @@ async def test_nan_position_quantity_fails_close_precheck_without_side_effects()
     )
 
     assert result.status == "failed"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_close_rejects_same_quantity_position_from_a_new_entry_cycle():
+    adapter = AlpacaAdapter()
+    opened_at = datetime.now(UTC) - timedelta(minutes=10)
+
+    async def session():
+        return MarketSession.REGULAR
+
+    async def broker_state(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _Response(200, {"qty": "10", "avg_entry_price": "100"})
+        if url.endswith("/v2/orders"):
+            return _Response(200, orders)
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    fills = [
+        {
+            "id": "old-entry",
+            "order_id": "order-old",
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": 95,
+            "time": opened_at,
+        },
+        {
+            "id": "old-exit",
+            "order_id": "order-old-exit",
+            "symbol": "AAPL",
+            "side": "sell",
+            "qty": 10,
+            "price": 90,
+            "time": opened_at + timedelta(minutes=5),
+        },
+        {
+            "id": "new-entry",
+            "order_id": "order-new",
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": 100,
+            "time": opened_at + timedelta(minutes=6),
+        },
+    ]
+    orders = [
+        {
+            "id": "order-new",
+            "symbol": "AAPL",
+            "side": "buy",
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "100",
+            "submitted_at": (opened_at + timedelta(minutes=6)).isoformat(),
+            "filled_at": (opened_at + timedelta(minutes=6)).isoformat(),
+        },
+        {
+            "id": "order-old-exit",
+            "symbol": "AAPL",
+            "side": "sell",
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "90",
+            "submitted_at": (opened_at + timedelta(minutes=5)).isoformat(),
+            "filled_at": (opened_at + timedelta(minutes=5)).isoformat(),
+        },
+        {
+            "id": "order-old",
+            "symbol": "AAPL",
+            "side": "buy",
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "95",
+            "submitted_at": opened_at.isoformat(),
+            "filled_at": opened_at.isoformat(),
+        },
+    ]
+
+    async def activities(_after):
+        return fills
+
+    async def unexpected_side_effect(*_args, **_kwargs):
+        raise AssertionError("a new fill cycle must not be closed by the old trade")
+
+    adapter.trading_session = session
+    adapter._client.get = broker_state
+    adapter.get_fills = activities
+    adapter._open_symbol_orders = unexpected_side_effect
+    adapter._cancel_symbol_orders = unexpected_side_effect
+    adapter._client.delete = unexpected_side_effect
+    adapter._client.post = unexpected_side_effect
+
+    await _own_entry(adapter, "order-new")
+    result = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.LONG,
+        expected_quantity=10,
+        expected_entry_order_id="order-old",
+        expected_entry_opened_at=opened_at,
+    )
+
+    assert result.status == "failed"
+    assert await adapter._entry_order_owns_open_position(
+        "AAPL", "order-new", opened_at, TradeDirection.LONG, 10
+    )
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delayed_activities", [True, False])
+async def test_close_rejects_reentry_when_activities_are_delayed_or_reordered(
+    delayed_activities,
+):
+    adapter = AlpacaAdapter()
+    stamp = datetime.now(UTC) - timedelta(minutes=10)
+    old_entry = {
+        "id": "old-entry",
+        "order_id": "order-old",
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": 100,
+        "time": stamp,
+    }
+    old_exit = dict(
+        old_entry,
+        id="old-exit",
+        order_id="order-old-exit",
+        side="sell",
+        time=stamp if not delayed_activities else stamp + timedelta(minutes=1),
+    )
+    new_entry = dict(
+        old_entry,
+        id="new-entry",
+        order_id="order-new",
+        time=stamp if not delayed_activities else stamp + timedelta(minutes=2),
+    )
+    fills = [old_entry] if delayed_activities else [old_exit, new_entry, old_entry]
+
+    def order(order_id, side, submitted_offset, filled_at):
+        return {
+            "id": order_id,
+            "symbol": "AAPL",
+            "side": side,
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "100",
+            "submitted_at": (stamp + timedelta(seconds=submitted_offset)).isoformat(),
+            "filled_at": filled_at.isoformat(),
+        }
+
+    orders = [
+        order("order-new", "buy", 3, new_entry["time"]),
+        order("order-old-exit", "sell", 2, old_exit["time"]),
+        order("order-old", "buy", 1, stamp),
+    ]
+
+    async def session():
+        return MarketSession.REGULAR
+
+    async def broker_state(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            # Identical prices ensure only current order ownership can reject this.
+            return _Response(200, {"qty": "10", "avg_entry_price": "100"})
+        if url.endswith("/v2/orders"):
+            return _Response(200, orders)
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def activities(_after):
+        return fills
+
+    async def unexpected_side_effect(*_args, **_kwargs):
+        raise AssertionError("delayed/reordered activities must not authorize a close")
+
+    adapter.trading_session = session
+    adapter._client.get = broker_state
+    adapter.get_fills = activities
+    adapter._open_symbol_orders = unexpected_side_effect
+    adapter._cancel_symbol_orders = unexpected_side_effect
+    adapter._client.delete = unexpected_side_effect
+    adapter._client.post = unexpected_side_effect
+
+    await _own_entry(adapter, "order-new")
+    result = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.LONG,
+        expected_quantity=10,
+        expected_entry_order_id="order-old",
+        expected_entry_opened_at=stamp,
+    )
+
+    assert result.status == "failed"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_first", [True, False])
+async def test_close_allows_same_timestamp_partial_exit_in_any_activity_order(exit_first):
+    adapter = AlpacaAdapter()
+    stamp = datetime.now(UTC) - timedelta(minutes=10)
+    entry = {
+        "id": "entry",
+        "order_id": "order-entry",
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": 95,
+        "time": stamp,
+    }
+    partial_exit = dict(
+        entry,
+        id="partial-exit",
+        order_id="order-exit",
+        side="sell",
+        qty=5,
+    )
+    orders = [
+        {
+            "id": "order-exit",
+            "symbol": "AAPL",
+            "side": "sell",
+            "status": "filled",
+            "filled_qty": "5",
+            "filled_avg_price": "95",
+            "submitted_at": (stamp - timedelta(seconds=1)).isoformat(),
+            "filled_at": stamp.isoformat(),
+        },
+        {
+            "id": "order-entry",
+            "symbol": "AAPL",
+            "side": "buy",
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "95",
+            "submitted_at": (stamp - timedelta(seconds=2)).isoformat(),
+            "filled_at": stamp.isoformat(),
+        },
+    ]
+
+    async def session():
+        return MarketSession.REGULAR
+
+    async def broker_state(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _Response(200, {"qty": "5", "avg_entry_price": "95"})
+        if url.endswith("/v2/orders"):
+            return _Response(200, orders)
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def activities(_after):
+        return [partial_exit, entry] if exit_first else [entry, partial_exit]
+
+    close_calls = []
+
+    async def close(symbol):
+        close_calls.append(symbol)
+        return OrderResult(order_id="close-1", symbol=symbol, status="filled", filled_qty=5)
+
+    adapter.trading_session = session
+    adapter._client.get = broker_state
+    adapter.get_fills = activities
+    adapter._close_regular_position = close
+    await _own_entry(adapter, "order-entry")
+
+    result = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.LONG,
+        expected_quantity=5,
+        expected_entry_order_id="order-entry",
+        expected_entry_opened_at=stamp,
+    )
+
+    assert result.status == "filled"
+    assert close_calls == ["AAPL"]
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_order", [None, "order-new"])
+async def test_close_fails_without_current_entry_fence_when_order_history_is_incomplete(
+    current_order,
+):
+    adapter = AlpacaAdapter()
+    opened_at = datetime.now(UTC) - timedelta(minutes=10)
+
+    async def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("an unattested close must stop before broker side effects")
+
+    adapter.trading_session = unexpected_read
+    adapter._client.get = unexpected_read
+    adapter._client.delete = unexpected_read
+    adapter._client.post = unexpected_read
+    if current_order is not None:
+        await _own_entry(adapter, current_order)
+
+    result = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.LONG,
+        expected_quantity=10,
+        expected_entry_order_id="order-old",
+        expected_entry_opened_at=opened_at,
+    )
+
+    assert result.status == "failed"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_new_filled_entry_invalidates_an_older_close_fence():
+    adapter = AlpacaAdapter()
+
+    async def new_fill(_order):
+        return OrderResult(
+            order_id="order-new",
+            symbol="AAPL",
+            status="filled",
+            filled_price=100,
+            filled_qty=10,
+            filled_at=datetime.now(UTC),
+        )
+
+    async def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("the stale close must stop at the changed entry fence")
+
+    adapter._place_order_locked = new_fill
+    result = await adapter.place_order(_order())
+    assert result.order_id == "order-new"
+    adapter.trading_session = unexpected_read
+
+    closed = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.LONG,
+        expected_quantity=10,
+        expected_entry_order_id="order-old",
+        expected_entry_opened_at=datetime.now(UTC) - timedelta(minutes=10),
+    )
+
+    assert closed.status == "failed"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_close_rejects_malformed_later_filled_order():
+    adapter = AlpacaAdapter()
+    stamp = datetime.now(UTC) - timedelta(minutes=10)
+    old_order = {
+        "id": "order-old",
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": "100",
+        "submitted_at": (stamp - timedelta(seconds=1)).isoformat(),
+        "filled_at": stamp.isoformat(),
+    }
+    malformed_replacement = dict(
+        old_order,
+        id="order-new",
+        submitted_at=(stamp + timedelta(seconds=1)).isoformat(),
+    )
+    malformed_replacement.pop("filled_qty")
+
+    async def session():
+        return MarketSession.REGULAR
+
+    async def broker_state(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _Response(200, {"qty": "10", "avg_entry_price": "100"})
+        if url.endswith("/v2/orders"):
+            return _Response(200, [malformed_replacement, old_order])
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def activities(_after):
+        return [
+            {
+                "id": "old-entry",
+                "order_id": "order-old",
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "price": 100,
+                "time": stamp,
+            }
+        ]
+
+    async def unexpected_close(_symbol):
+        raise AssertionError("a malformed filled replacement must block the close")
+
+    adapter.trading_session = session
+    adapter._client.get = broker_state
+    adapter.get_fills = activities
+    adapter._close_regular_position = unexpected_close
+    await _own_entry(adapter, "order-old")
+
+    result = await adapter.close_position(
+        "AAPL",
+        expected_direction=TradeDirection.LONG,
+        expected_quantity=10,
+        expected_entry_order_id="order-old",
+        expected_entry_opened_at=stamp,
+    )
+
+    assert result.status == "failed"
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["canceled", "expired"])
+async def test_terminal_partial_entry_can_prove_close_ownership(terminal_status):
+    adapter = AlpacaAdapter()
+    stamp = datetime.now(UTC) - timedelta(minutes=10)
+    order = {
+        "id": "order-entry",
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": terminal_status,
+        "filled_qty": "10",
+        "filled_avg_price": "100",
+        "submitted_at": (stamp - timedelta(seconds=1)).isoformat(),
+        "filled_at": stamp.isoformat(),
+    }
+
+    async def broker_state(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _Response(200, {"qty": "10", "avg_entry_price": "100"})
+        if url.endswith("/v2/orders"):
+            return _Response(200, [order])
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def activities(_after):
+        return [
+            {
+                "id": "entry-fill",
+                "order_id": "order-entry",
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "price": 100,
+                "time": stamp,
+            }
+        ]
+
+    adapter._client.get = broker_state
+    adapter.get_fills = activities
+
+    assert await adapter._entry_order_owns_open_position(
+        "AAPL", "order-entry", stamp, TradeDirection.LONG, 10
+    )
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_same_order_split_fill_can_resume_after_temporary_flat_residual():
+    adapter = AlpacaAdapter()
+    stamp = datetime.now(UTC) - timedelta(minutes=10)
+    entry_order = {
+        "id": "order-entry",
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": "100",
+        "submitted_at": (stamp - timedelta(seconds=1)).isoformat(),
+        "filled_at": (stamp + timedelta(minutes=2)).isoformat(),
+    }
+    exit_order = dict(
+        entry_order,
+        id="order-exit",
+        side="sell",
+        filled_qty="4",
+        filled_at=(stamp + timedelta(minutes=1)).isoformat(),
+    )
+
+    async def broker_state(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _Response(200, {"qty": "6", "avg_entry_price": "100"})
+        if url.endswith("/v2/orders"):
+            return _Response(200, [exit_order, entry_order])
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def activities(_after):
+        return [
+            {
+                "id": "entry-4",
+                "order_id": "order-entry",
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 4,
+                "price": 100,
+                "time": stamp,
+            },
+            {
+                "id": "exit-4",
+                "order_id": "order-exit",
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": 4,
+                "price": 100,
+                "time": stamp + timedelta(minutes=1),
+            },
+            {
+                "id": "entry-6",
+                "order_id": "order-entry",
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 6,
+                "price": 100,
+                "time": stamp + timedelta(minutes=2),
+            },
+        ]
+
+    adapter._client.get = broker_state
+    adapter.get_fills = activities
+
+    assert await adapter._entry_order_owns_open_position(
+        "AAPL", "order-entry", stamp, TradeDirection.LONG, 6
+    )
     await adapter.close()
 
 

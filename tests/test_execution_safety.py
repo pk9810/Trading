@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from src.agents.execute import ExecuteAgent
 from src.agents.monitor import MonitorAgent
@@ -16,10 +16,12 @@ from src.agents.safety import refresh_entry_halt_state, trade_date
 from src.bus.events import EventBus
 from src.markets.alpaca.adapter import AlpacaAdapter
 from src.markets.alpaca.sessions import MarketSession
+from src.markets.errors import BrokerDataUnavailable
 from src.markets.registry import MarketRegistry
 from src.models.db import (
     AgentMemo,
     Base,
+    BrokerEntryFence,
     DailyRiskState,
     ExecutionIntent,
     RecoveryIncident,
@@ -72,7 +74,8 @@ async def postgres_database(monkeypatch):
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         factory = async_sessionmaker(engine, expire_on_commit=False)
-        monkeypatch.setattr("src.agents.execute.async_session", factory)
+        for module in ("execute", "monitor", "risk"):
+            monkeypatch.setattr(f"src.agents.{module}.async_session", factory)
         yield SimpleNamespace(session=factory, engine=engine)
     finally:
         if engine is not None:
@@ -323,6 +326,18 @@ def _filled(trace_id="trace-1", symbol="AAPL", price=100.25, quantity=10):
     )
 
 
+async def _establish_entry_fence(adapter, intent, result, session_factory):
+    """Replay the original coordinated submission before testing its recovery."""
+    order = OrderRequest.model_validate(intent.request["order"])
+
+    async def fill(_order):
+        return result
+
+    adapter._place_order_locked = fill
+    placed = await adapter.place_order(order, session_factory=session_factory)
+    assert placed.order_id == result.order_id
+
+
 def _trade(trace_id="new", symbol="AAPL", protection="broker_stop"):
     return TradeRecord(
         trace_id=trace_id,
@@ -447,6 +462,159 @@ async def test_concurrent_approvals_never_exceed_position_slots(database, monkey
     async with database.session() as session:
         trades = list((await session.execute(select(TradeRecord))).scalars().all())
         assert len([row for row in trades if row.status == "open"]) <= 1
+
+
+@pytest.mark.asyncio
+async def test_final_gate_counts_durable_fill_when_broker_position_lags(database, monkeypatch):
+    await _seed(database, _reservation("one", "AAPL"), _reservation("two", "MSFT"))
+    broker = _Broker()
+    agent = _agent(broker, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.max_open_positions", 1)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+
+    async def submit(order):
+        broker.submissions.append(order)
+        trace_id = "one" if order.symbol == "AAPL" else "two"
+        # Deliberately leave broker.positions empty: the durable fill must still
+        # consume the slot while the broker's next snapshot is temporarily stale.
+        return _filled(trace_id, order.symbol)
+
+    broker.place_order = submit
+    await agent.handle(_event("one", "AAPL"))
+    await agent.handle(_event("two", "MSFT"))
+
+    assert [order.symbol for order in broker.submissions] == ["AAPL"]
+    async with database.session() as session:
+        second = await session.scalar(
+            select(ExecutionIntent).where(ExecutionIntent.trace_id == "two")
+        )
+        assert second.status == "rejected"
+        assert second.result["final_gate"]["reason"] == "position_slots"
+
+
+@pytest.mark.asyncio
+async def test_final_gate_uses_durable_quantity_when_broker_quantity_is_stale(
+    database, monkeypatch
+):
+    candidate_event = _event("candidate", "MSFT", "Energy")
+    candidate_event.payload["risk"].update(position_size=20, risk_amount=100)
+    candidate = _intent(candidate_event, "approved")
+    candidate.quantity = 20
+    candidate.request["event"] = candidate_event.model_dump(mode="json")
+    candidate.request["order"]["quantity"] = 20
+    reservation = _reservation("candidate", "MSFT")
+    reservation.risk_amount = 100
+    apple = _trade("apple", "AAPL")
+    apple.quantity = apple.initial_quantity = 20
+    google = _trade("google", "GOOG")
+    google.quantity = google.initial_quantity = 20
+    google.sector = "Financials"
+    await _seed(database, candidate, reservation, apple, google)
+    broker = _Broker()
+    broker.positions = [
+        _position("AAPL", 1, sector="Technology"),
+        _position("GOOG", 20, sector="Financials"),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    allowed, reason, _detail = await agent._final_submission_check(candidate, broker)
+
+    assert not allowed
+    assert reason == "portfolio_exposure"
+
+
+@pytest.mark.asyncio
+async def test_final_gate_values_stale_durable_quantity_at_current_price(database, monkeypatch):
+    candidate_event = _event("candidate", "MSFT", "Financials")
+    candidate_event.payload["risk"].update(position_size=4, risk_amount=25)
+    candidate = _intent(candidate_event, "approved")
+    candidate.quantity = 4
+    candidate.request["event"] = candidate_event.model_dump(mode="json")
+    candidate.request["order"]["quantity"] = 4
+    reservation = _reservation("candidate", "MSFT")
+    reservation.risk_amount = 25
+    apple = _trade("apple", "AAPL")
+    apple.quantity = apple.initial_quantity = 20
+    apple.entry_price = 80
+    await _seed(database, candidate, reservation, apple)
+    broker = _Broker()
+    stale_apple = _position("AAPL", 1, sector="Technology")
+    stale_apple.current_price = 150
+    broker.positions = [
+        stale_apple,
+        _position("GOOG", 20, sector="Energy"),
+        _position("NVDA", 10, sector="Utilities"),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    allowed, reason, _detail = await agent._final_submission_check(candidate, broker)
+
+    # 20 * $150 + $2,000 + $1,000 + 4 * $100 = $6,400.
+    # Entry-notional accounting incorrectly produced exactly the $5,000 cap.
+    assert not allowed
+    assert reason == "portfolio_exposure"
+
+
+@pytest.mark.asyncio
+async def test_final_gate_rejects_multiple_durable_owners_with_broker_position(
+    database, monkeypatch
+):
+    candidate_event = _event("candidate", "MSFT", "Financials")
+    candidate_event.payload["risk"].update(position_size=5, risk_amount=25)
+    candidate = _intent(candidate_event, "approved")
+    candidate.quantity = 5
+    candidate.request["event"] = candidate_event.model_dump(mode="json")
+    candidate.request["order"]["quantity"] = 5
+    reservation = _reservation("candidate", "MSFT")
+    reservation.risk_amount = 25
+    first = _trade("apple-one", "AAPL")
+    second = _trade("apple-two", "AAPL")
+    first.quantity = first.initial_quantity = 20
+    second.quantity = second.initial_quantity = 20
+    await _seed(database, candidate, reservation, first, second)
+    broker = _Broker()
+    broker.positions = [
+        _position("AAPL", 1, sector="Technology"),
+        _position("GOOG", 20, sector="Energy"),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    allowed, reason, _detail = await agent._final_submission_check(candidate, broker)
+
+    assert not allowed
+    assert reason == "durable_position_conflict"
+
+
+@pytest.mark.asyncio
+async def test_final_gate_counts_unfilled_remainder_of_partially_filled_intent(
+    database, monkeypatch
+):
+    pending = _intent(_event("pending", "AAPL"), "submitting")
+    candidate_event = _event("candidate", "MSFT", "Financials")
+    candidate_event.payload["risk"].update(position_size=5, risk_amount=25)
+    candidate = _intent(candidate_event, "approved")
+    candidate.quantity = 5
+    candidate.request["event"] = candidate_event.model_dump(mode="json")
+    candidate.request["order"]["quantity"] = 5
+    reservation = _reservation("candidate", "MSFT")
+    reservation.risk_amount = 25
+    await _seed(database, pending, candidate, reservation)
+    broker = _Broker()
+    partial_apple = _position("AAPL", 5, sector="Technology")
+    partial_apple.current_price = 100.40
+    broker.positions = [
+        partial_apple,
+        _position("GOOG", 20, sector="Energy"),
+        _position("NVDA", 15, sector="Utilities"),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    allowed, reason, _detail = await agent._final_submission_check(candidate, broker)
+
+    # The residual is 5 * $100, not $1,000 - (5 * $100.40).
+    # Correct exposure is $5,002; notional subtraction incorrectly allowed $5,000.
+    assert not allowed
+    assert reason == "portfolio_exposure"
 
 
 @pytest.mark.asyncio
@@ -1202,6 +1370,51 @@ async def test_owned_cleanup_rejects_replaced_or_added_position(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_same_order_flat_resume_residual_is_distinct_from_replacement(
+    monkeypatch, replacement
+):
+    intent = _intent(_event(), "protection_failed")
+    result = _filled(quantity=4 if replacement else 10)
+    stamp = result.filled_at
+    first_entry = {
+        "id": "entry-4",
+        "order_id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 4,
+        "price": result.filled_price,
+        "time": stamp,
+    }
+    broker = _Broker()
+    broker.positions = [_position(quantity=6)]
+    broker.fills = [
+        first_entry,
+        dict(
+            first_entry,
+            id="external-exit-4",
+            order_id="external-exit",
+            side="sell",
+            time=stamp + timedelta(seconds=1),
+        ),
+        dict(
+            first_entry,
+            id="replacement-6" if replacement else "entry-6",
+            order_id="order-new" if replacement else result.order_id,
+            qty=6,
+            time=stamp + timedelta(seconds=2),
+        ),
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    if replacement:
+        with pytest.raises(ValueError, match="External same-direction fill"):
+            await agent._owned_cycle_residual(intent, broker, result)
+    else:
+        assert await agent._owned_cycle_residual(intent, broker, result) == pytest.approx(6)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exit_id", ["0-exit-before-entry", "z-exit-after-entry"])
 async def test_same_timestamp_entry_and_partial_exit_use_unordered_net_residual(
     monkeypatch, exit_id
@@ -1363,6 +1576,17 @@ async def test_partial_regular_cleanup_stays_recoverable_until_flat(database, mo
     trade.reconciliation_status = "entry_cleanup_failed"
     await _seed(database, intent, trade)
     result = _filled()
+    entry_data = {
+        "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    close_orders = []
     broker_quantity = 10.0
     close_requests = []
     fills = [
@@ -1377,6 +1601,7 @@ async def test_partial_regular_cleanup_stays_recoverable_until_flat(database, mo
         }
     ]
     adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, result, database.session)
 
     async def session():
         return MarketSession.REGULAR
@@ -1390,8 +1615,18 @@ async def test_partial_regular_cleanup_stays_recoverable_until_flat(database, mo
     async def no_orders(_symbol):
         return []
 
-    async def get(_url, **_kwargs):
-        return _HttpResponse(200, {"qty": str(broker_quantity)})
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _HttpResponse(
+                200,
+                {
+                    "qty": str(broker_quantity),
+                    "avg_entry_price": str(result.filled_price),
+                },
+            )
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [*close_orders, entry_data])
+        raise AssertionError(f"unexpected broker read: {url}")
 
     async def delete(_url, **_kwargs):
         nonlocal broker_quantity
@@ -1399,6 +1634,7 @@ async def test_partial_regular_cleanup_stays_recoverable_until_flat(database, mo
         closed_quantity = 4 if len(close_requests) == 1 else broker_quantity
         broker_quantity -= closed_quantity
         order_id = f"regular-close-{len(close_requests)}"
+        filled_at = datetime.now(UTC)
         fills.append(
             {
                 "id": f"{order_id}-fill",
@@ -1407,20 +1643,23 @@ async def test_partial_regular_cleanup_stays_recoverable_until_flat(database, mo
                 "side": "sell",
                 "qty": closed_quantity,
                 "price": 100,
-                "time": datetime.now(UTC),
+                "time": filled_at,
             }
         )
-        return _HttpResponse(
-            200,
-            {
-                "id": order_id,
-                # Alpaca can report filled for the close order even when the
-                # original position still has a residual quantity.
-                "status": "filled",
-                "filled_qty": str(closed_quantity),
-                "filled_avg_price": "100",
-            },
-        )
+        data = {
+            "id": order_id,
+            "symbol": "AAPL",
+            "side": "sell",
+            # Alpaca can report filled for the close order even when the
+            # original position still has a residual quantity.
+            "status": "filled",
+            "filled_qty": str(closed_quantity),
+            "filled_avg_price": "100",
+            "submitted_at": filled_at.isoformat(),
+            "filled_at": filled_at.isoformat(),
+        }
+        close_orders.append(data)
+        return _HttpResponse(200, data)
 
     async def wait(_order_id, data):
         return data
@@ -1484,16 +1723,23 @@ async def test_recovery_preserves_rejected_cleanup_and_advances_to_attempt_two(
     await _seed(database, intent, trade)
     entry_data = {
         "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
         "status": "filled",
         "filled_qty": "10",
         "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
         "filled_at": result.filled_at.isoformat(),
     }
     close_orders = {
         rejected_client_id: {
             "id": "rejected-cleanup-0001",
             "client_order_id": rejected_client_id,
+            "symbol": "AAPL",
+            "side": "sell",
             "status": "rejected",
+            "filled_qty": "0",
+            "submitted_at": result.filled_at.isoformat(),
         }
     }
     broker_quantity = 10.0
@@ -1517,6 +1763,7 @@ async def test_recovery_preserves_rejected_cleanup_and_advances_to_attempt_two(
     ]
     entry_reads = 0
     adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, result, database.session)
 
     async def recovered(client_order_id):
         nonlocal entry_reads
@@ -1543,8 +1790,18 @@ async def test_recovery_preserves_rejected_cleanup_and_advances_to_attempt_two(
     async def quote(_symbol, _session):
         return 99.0, 101.0
 
-    async def get(_url, **_kwargs):
-        return _HttpResponse(200, {"qty": str(broker_quantity)})
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _HttpResponse(
+                200,
+                {
+                    "qty": str(broker_quantity),
+                    "avg_entry_price": str(result.filled_price),
+                },
+            )
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [entry_data, *close_orders.values()])
+        raise AssertionError(f"unexpected broker read: {url}")
 
     async def post(_url, json):
         payloads.append(dict(json))
@@ -1553,9 +1810,13 @@ async def test_recovery_preserves_rejected_cleanup_and_advances_to_attempt_two(
         data = {
             "id": "accepted-cleanup-0002",
             "client_order_id": client_order_id,
+            "symbol": "AAPL",
+            "side": "sell",
             "status": "filled",
             "filled_qty": json["qty"],
             "filled_avg_price": json["limit_price"],
+            "submitted_at": datetime.now(UTC).isoformat(),
+            "filled_at": datetime.now(UTC).isoformat(),
         }
         close_orders[client_order_id] = data
         # A terminal broker response alone is not authoritative flatness. Keep
@@ -1667,9 +1928,12 @@ async def test_concurrent_recovery_submits_one_deterministic_extended_close(
     result = _filled()
     entry_data = {
         "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
         "status": "filled",
         "filled_qty": "10",
         "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
         "filled_at": result.filled_at.isoformat(),
     }
     broker_quantity = 10.0
@@ -1689,6 +1953,7 @@ async def test_concurrent_recovery_submits_one_deterministic_extended_close(
     close_started = asyncio.Event()
     finish_close = asyncio.Event()
     adapters = [AlpacaAdapter(), AlpacaAdapter()]
+    await _establish_entry_fence(adapters[0], intent, result, database.session)
 
     async def recovered(client_order_id):
         if client_order_id == intent.client_order_id:
@@ -1710,8 +1975,18 @@ async def test_concurrent_recovery_submits_one_deterministic_extended_close(
     async def quote(_symbol, _session):
         return 99.0, 101.0
 
-    async def get(_url, **_kwargs):
-        return _HttpResponse(200, {"qty": str(broker_quantity)})
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _HttpResponse(
+                200,
+                {
+                    "qty": str(broker_quantity),
+                    "avg_entry_price": str(result.filled_price),
+                },
+            )
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [entry_data, *close_orders.values()])
+        raise AssertionError(f"unexpected broker read: {url}")
 
     async def post(_url, json):
         nonlocal broker_quantity
@@ -1725,9 +2000,13 @@ async def test_concurrent_recovery_submits_one_deterministic_extended_close(
         data = {
             "id": order_id,
             "client_order_id": client_order_id,
+            "symbol": "AAPL",
+            "side": "sell",
             "status": "filled",
             "filled_qty": str(quantity),
             "filled_avg_price": json["limit_price"],
+            "submitted_at": datetime.now(UTC).isoformat(),
+            "filled_at": datetime.now(UTC).isoformat(),
         }
         close_orders[client_order_id] = data
         fills.append(
@@ -1783,6 +2062,350 @@ async def test_concurrent_recovery_submits_one_deterministic_extended_close(
     finally:
         for adapter in adapters:
             await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_execute_and_monitor_recovery_cannot_replace_new_entry_fence(
+    database, monkeypatch
+):
+    intent = _intent(_event(), "protection_failed")
+    trade = _trade("trace-1", protection="unresolved")
+    trade.status = "reconcile"
+    trade.close_reason = "execution_risk_failed"
+    trade.reconciliation_status = "protection_or_levels_failed"
+    await _seed(database, intent, trade)
+    old_result = _filled()
+    old_adapter = AlpacaAdapter()
+    replacement_adapter = AlpacaAdapter()
+    await _establish_entry_fence(old_adapter, intent, old_result, database.session)
+
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-replacement-order",
+    )
+    new_result = OrderResult(
+        order_id="order-new",
+        symbol="AAPL",
+        status="filled",
+        filled_price=old_result.filled_price,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(seconds=2),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement_adapter._place_order_locked = replacement_fill
+    await replacement_adapter.place_order(
+        replacement_order, session_factory=database.session
+    )
+    entry_data = {
+        "id": old_result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(old_result.filled_price),
+        "submitted_at": (old_result.filled_at - timedelta(seconds=1)).isoformat(),
+        "filled_at": old_result.filled_at.isoformat(),
+    }
+
+    async def recovered(_client_order_id):
+        # The newer replacement order is deliberately absent from recovery.
+        return entry_data
+
+    async def positions():
+        return [
+            _position(quantity=10)
+        ]
+
+    async def fills(_after):
+        return [
+            {
+                "id": "old-entry-fill",
+                "order_id": old_result.order_id,
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "price": old_result.filled_price,
+                "time": old_result.filled_at,
+            }
+        ]
+
+    async def no_fees(_after):
+        return []
+
+    side_effects = []
+
+    async def forbidden(*_args, **_kwargs):
+        side_effects.append(True)
+        raise AssertionError("stale recovery must not cancel protection or close")
+
+    monkeypatch.setattr(old_adapter, "get_order_by_client_order_id", recovered)
+    monkeypatch.setattr(old_adapter, "get_positions", positions)
+    monkeypatch.setattr(old_adapter, "get_fills", fills)
+    monkeypatch.setattr(old_adapter, "get_fee_activities", no_fees)
+    monkeypatch.setattr(old_adapter, "_close_position_guarded", forbidden)
+    monkeypatch.setattr(old_adapter, "restore_protective_stop", forbidden)
+    execute = _agent(old_adapter, monkeypatch)
+
+    try:
+        assert await execute.recover() == 0
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            stored_intent = await db.scalar(select(ExecutionIntent))
+            assert fence.order_id == "order-new"
+            assert fence.state == "active"
+            assert stored_intent.status == "uncertain"
+            assert stored_intent.error == (
+                "Recovered order does not match the current entry generation"
+            )
+
+        monitor = MonitorAgent(MarketRegistry(), EventBus())
+        monkeypatch.setattr(monitor.registry, "get", lambda _market: old_adapter)
+        assert await monitor.reconcile_open_trades() == 0
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            stored_trade = await db.scalar(select(TradeRecord))
+            assert stored_trade.status == "reconcile"
+            assert stored_trade.reconciliation_status == "entry_fence_mismatch"
+            assert fence.order_id == "order-new"
+            assert fence.state == "active"
+        assert side_effects == []
+    finally:
+        await old_adapter.close()
+        await replacement_adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_restarted_monitor_reconciles_and_closes_latest_owned_residual(
+    database, monkeypatch
+):
+    intent = _intent(_event(), "fill_received")
+    result = _filled()
+    trade = _trade("trace-1", protection="software")
+    trade.opened_at = result.filled_at
+    trade.entry_price = result.filled_price
+    await _seed(database, intent, trade)
+    original_adapter = AlpacaAdapter()
+    restarted_adapter = AlpacaAdapter()
+    await _establish_entry_fence(original_adapter, intent, result, database.session)
+    broker_quantity = 10.0
+    entry_data = {
+        "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    close_orders = []
+    delete_calls = []
+
+    async def session(*_args, **_kwargs):
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity else []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def no_fees(_after):
+        return []
+
+    async def quote(_symbol):
+        return Quote(
+            symbol="AAPL",
+            price=90,
+            bid=90,
+            ask=90.1,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            if not broker_quantity:
+                return _HttpResponse(404, {})
+            return _HttpResponse(
+                200,
+                {"qty": str(broker_quantity), "avg_entry_price": str(result.filled_price)},
+            )
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [entry_data, *close_orders])
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def no_open_orders(_symbol):
+        return []
+
+    async def cancel(_symbol, **_kwargs):
+        return True
+
+    async def delete(_url, **_kwargs):
+        nonlocal broker_quantity
+        delete_calls.append("AAPL")
+        broker_quantity = 0
+        filled_at = datetime.now(UTC)
+        data = {
+            "id": "monitor-close",
+            "symbol": "AAPL",
+            "side": "sell",
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "90",
+            "submitted_at": filled_at.isoformat(),
+            "filled_at": filled_at.isoformat(),
+        }
+        close_orders.append(data)
+        fills.append(
+            {
+                "id": "monitor-close-fill",
+                "order_id": "monitor-close",
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": 10,
+                "price": 90,
+                "time": filled_at,
+            }
+        )
+        return _HttpResponse(200, data)
+
+    async def wait(_order_id, data):
+        return data
+
+    async def publish(*_args, **_kwargs):
+        return None
+
+    async def no_escalation():
+        return None
+
+    monkeypatch.setattr(restarted_adapter, "trading_session", session)
+    monkeypatch.setattr(restarted_adapter, "get_positions", positions)
+    monkeypatch.setattr(restarted_adapter, "get_fills", activities)
+    monkeypatch.setattr(restarted_adapter, "get_fee_activities", no_fees)
+    monkeypatch.setattr(restarted_adapter, "get_quote", quote)
+    monkeypatch.setattr(restarted_adapter, "_open_symbol_orders", no_open_orders)
+    monkeypatch.setattr(restarted_adapter, "_cancel_symbol_orders", cancel)
+    monkeypatch.setattr(restarted_adapter._client, "get", get)
+    monkeypatch.setattr(restarted_adapter._client, "delete", delete)
+    monkeypatch.setattr(restarted_adapter, "_wait_for_fill", wait)
+    monkeypatch.setattr("src.agents.monitor.publish_stage_event", publish)
+    monitor = MonitorAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(monitor.registry, "get", lambda _market: restarted_adapter)
+    monkeypatch.setattr(monitor, "_escalate_protection_failures", no_escalation)
+
+    try:
+        assert await monitor.run_check() == 1
+        assert delete_calls == ["AAPL"]
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            stored_trade = await db.scalar(select(TradeRecord))
+            assert stored_trade.status == "closed"
+            assert fence.state == "empty"
+            assert fence.order_id is None
+    finally:
+        await original_adapter.close()
+        await restarted_adapter.close()
+
+
+async def _exercise_inflight_replacement(database, monkeypatch):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    old_adapter = AlpacaAdapter()
+    replacement_adapter = AlpacaAdapter()
+    await _establish_entry_fence(old_adapter, intent, old_result, database.session)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-inflight-replacement",
+    )
+    new_result = OrderResult(
+        order_id="order-new",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=datetime.now(UTC),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        started.set()
+        await finish.wait()
+        return new_result
+
+    async def forbidden_session(*_args, **_kwargs):
+        raise AssertionError("the stale close must stop before any broker operation")
+
+    replacement_adapter._place_order_locked = replacement_fill
+    old_adapter.trading_session = forbidden_session
+
+    try:
+        entry_task = asyncio.create_task(
+            replacement_adapter.place_order(
+                replacement_order, session_factory=database.session
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=2)
+        close_task = asyncio.create_task(
+            old_adapter.close_position(
+                "AAPL",
+                expected_direction=TradeDirection.LONG,
+                expected_quantity=10,
+                expected_entry_order_id=old_result.order_id,
+                expected_entry_opened_at=old_result.filled_at,
+                session_factory=database.session,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not close_task.done()
+        finish.set()
+        assert (await entry_task).order_id == "order-new"
+        assert (await close_task).status == "failed"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == "order-new"
+    finally:
+        finish.set()
+        await old_adapter.close()
+        await replacement_adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_inflight_replacement_serializes_and_invalidates_old_close(
+    database, monkeypatch
+):
+    await _exercise_inflight_replacement(database, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_postgres_inflight_replacement_serializes_and_invalidates_old_close(
+    postgres_database, monkeypatch
+):
+    await _exercise_inflight_replacement(postgres_database, monkeypatch)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
 
 
 @pytest.mark.asyncio
@@ -1871,9 +2494,12 @@ async def test_postgres_concurrent_recovery_submits_only_one_cleanup(
     result = _filled()
     entry_data = {
         "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
         "status": "filled",
         "filled_qty": "10",
         "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
         "filled_at": result.filled_at.isoformat(),
     }
     broker_quantity = 10.0
@@ -1981,3 +2607,1549 @@ async def test_concurrent_record_fill_atomically_inserts_one_trade(database, mon
         assert len(trades) == 1
         assert trades[0].status == "open"
         assert len(memos) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("malformation", ["missing_status", "missing_broker_id"])
+async def test_malformed_replacement_stays_pending_without_reviving_old_fence(
+    database, malformation
+):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    old_adapter = AlpacaAdapter()
+    malformed_adapter = AlpacaAdapter()
+    replacement_adapter = AlpacaAdapter()
+    await _establish_entry_fence(old_adapter, intent, old_result, database.session)
+    malformed_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-malformed-replacement",
+    )
+
+    async def malformed_response(order):
+        if malformation == "missing_status":
+            data = {
+                "id": "order-malformed",
+                "filled_qty": "0",
+                "filled_avg_price": None,
+            }
+        else:
+            data = {
+                "status": "filled",
+                "filled_qty": "10",
+                "filled_avg_price": "100.25",
+                "filled_at": datetime.now(UTC).isoformat(),
+            }
+        return malformed_adapter._entry_result(order, data)
+
+    malformed_adapter._place_order_locked = malformed_response
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-after-malformed-replacement",
+    )
+    new_result = OrderResult(
+        order_id="order-new",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(minutes=1),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement_adapter._place_order_locked = replacement_fill
+
+    try:
+        malformed_result = await malformed_adapter.place_order(
+            malformed_order, session_factory=database.session
+        )
+        assert malformed_result.status == "failed"
+        if malformation == "missing_broker_id":
+            assert malformed_result.order_id == "uncertain-AAPL"
+            assert malformed_result.filled_qty == 10
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "entry_pending"
+            assert fence.client_order_id == malformed_order.client_order_id
+            assert fence.previous_order_id == old_result.order_id
+            assert fence.order_id is None
+
+        # A different valid system order cannot leapfrog the unresolved durable
+        # generation and leave the old adapter with a revived opposing fence.
+        blocked = await replacement_adapter.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert blocked.status == "rejected"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "entry_pending"
+            assert fence.client_order_id == malformed_order.client_order_id
+
+        # Only an exact later broker read may resolve the malformed response.
+        recovered = OrderResult(
+            order_id="order-malformed",
+            symbol="AAPL",
+            status="canceled",
+            client_order_id=malformed_order.client_order_id,
+        )
+        assert await malformed_adapter.recover_owned_entry(
+            malformed_order, recovered, session_factory=database.session
+        )
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == old_result.order_id
+
+        replaced = await replacement_adapter.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert replaced.status == "filled"
+
+        async def forbidden_session(*_args, **_kwargs):
+            raise AssertionError("the old generation must fail before broker I/O")
+
+        old_adapter.trading_session = forbidden_session
+        stale_close = await old_adapter.close_position(
+            "AAPL",
+            expected_direction=TradeDirection.LONG,
+            expected_quantity=10,
+            expected_entry_order_id=old_result.order_id,
+            expected_entry_opened_at=old_result.filled_at,
+            allow_legacy_empty=True,
+            session_factory=database.session,
+        )
+        assert stale_close.status == "failed"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == "order-new"
+    finally:
+        await old_adapter.close()
+        await malformed_adapter.close()
+        await replacement_adapter.close()
+
+
+async def _exercise_default_durable_coordination(database, monkeypatch):
+    monkeypatch.setattr(
+        "src.markets.alpaca.adapter.default_session_factory", database.session
+    )
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    old_adapter = AlpacaAdapter()
+    replacement_adapter = AlpacaAdapter()
+    # Neither adapter receives an explicit factory. Their production defaults
+    # must still resolve to the same durable account/symbol fence.
+    await _establish_entry_fence(old_adapter, intent, old_result, None)
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-default-shared-replacement",
+    )
+    new_result = OrderResult(
+        order_id="order-new-default",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(seconds=2),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement_adapter._place_order_locked = replacement_fill
+
+    async def forbidden_session(*_args, **_kwargs):
+        raise AssertionError("a stale default adapter must not reach the broker")
+
+    try:
+        placed = await replacement_adapter.place_order(replacement_order)
+        assert placed.status == "filled"
+        assert await old_adapter.owned_entry_state(
+            "AAPL", old_result.order_id
+        ) is None
+        assert await replacement_adapter.owned_entry_state(
+            "AAPL", new_result.order_id
+        ) == "active"
+
+        old_adapter.trading_session = forbidden_session
+        stale_close = await old_adapter.close_position(
+            "AAPL",
+            expected_direction=TradeDirection.LONG,
+            expected_quantity=10,
+            expected_entry_order_id=old_result.order_id,
+            expected_entry_opened_at=old_result.filled_at,
+            allow_legacy_empty=True,
+        )
+        assert stale_close.status == "failed"
+        async with database.session() as db:
+            fences = list((await db.execute(select(BrokerEntryFence))).scalars().all())
+            assert len(fences) == 1
+            assert fences[0].state == "active"
+            assert fences[0].order_id == new_result.order_id
+    finally:
+        await old_adapter.close()
+        await replacement_adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_default_adapters_share_one_durable_fence(database, monkeypatch):
+    await _exercise_default_durable_coordination(database, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_postgres_default_adapters_share_one_durable_fence(
+    postgres_database, monkeypatch
+):
+    await _exercise_default_durable_coordination(postgres_database, monkeypatch)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_protection_replacement_serialization(database):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    owner = AlpacaAdapter()
+    replacement = AlpacaAdapter()
+    await _establish_entry_fence(owner, intent, old_result, database.session)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    replacement_started = asyncio.Event()
+    mutations = []
+
+    async def mutate_stop(*_args, **_kwargs):
+        mutations.append("started")
+        started.set()
+        await finish.wait()
+        mutations.append("finished")
+        return True
+
+    owner._reconcile_protective_stop = mutate_stop
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-protection-race-replacement",
+    )
+    new_result = OrderResult(
+        order_id="order-after-protection",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(seconds=2),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        replacement_started.set()
+        return new_result
+
+    replacement._place_order_locked = replacement_fill
+    restore_task = asyncio.create_task(
+        owner.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+    )
+    entry_task = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        entry_task = asyncio.create_task(
+            replacement.place_order(
+                replacement_order, session_factory=database.session
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert not entry_task.done()
+        assert not replacement_started.is_set()
+        finish.set()
+        assert await restore_task is True
+        assert (await entry_task).status == "filled"
+        assert mutations == ["started", "finished"]
+
+        # Once the replacement commits, the old generation cannot mutate stops.
+        assert await owner.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        ) is False
+        assert mutations == ["started", "finished"]
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == new_result.order_id
+    finally:
+        finish.set()
+        if entry_task is not None:
+            await entry_task
+        await owner.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+async def test_protection_mutation_serializes_with_replacement(database):
+    await _exercise_protection_replacement_serialization(database)
+
+
+@pytest.mark.asyncio
+async def test_postgres_protection_mutation_serializes_with_replacement(
+    postgres_database,
+):
+    await _exercise_protection_replacement_serialization(postgres_database)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_pending_close_reconciliation(database, monkeypatch, already_closed):
+    monkeypatch.setattr("src.agents.monitor.async_session", database.session)
+    intent = _intent(_event(), "fill_received")
+    result = _filled()
+    trade = _trade("trace-1", protection="software")
+    trade.opened_at = result.filled_at.astimezone(UTC).replace(tzinfo=None)
+    if already_closed:
+        trade.status = "closed"
+        trade.reconciliation_status = "close_publish_pending"
+        trade.quantity = 0
+        trade.exit_price = 101
+        trade.closed_at = trade.opened_at + timedelta(minutes=1)
+    await _seed(database, intent, trade)
+    adapter = AlpacaAdapter()
+    replacement = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, result, database.session)
+    # Simulate a crash after the broker close but before its fence outcome commit.
+    async with adapter._entry_coordinator.operation(
+        "us_equity", "AAPL", session_factory=database.session
+    ) as operation:
+        assert await operation.begin_close(result.order_id)
+
+    closed_at = result.filled_at + timedelta(minutes=1)
+    fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        },
+        {
+            "id": "close-fill",
+            "order_id": "close-order",
+            "symbol": "AAPL",
+            "side": "sell",
+            "qty": 10,
+            "price": 101,
+            "time": closed_at,
+        },
+    ]
+
+    async def positions():
+        return []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def no_fees(_after):
+        return []
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            return _HttpResponse(404, {})
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def publish(_event):
+        return None
+
+    adapter.get_positions = positions
+    adapter.get_fills = activities
+    adapter.get_fee_activities = no_fees
+    adapter._client.get = get
+    monitor = MonitorAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(monitor.registry, "get", lambda _market: adapter)
+    monkeypatch.setattr(monitor, "_publish_close", publish)
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-after-pending-close-reconciliation",
+    )
+    new_result = OrderResult(
+        order_id="order-after-reconciled-close",
+        symbol="AAPL",
+        status="filled",
+        filled_price=101,
+        filled_qty=10,
+        filled_at=closed_at + timedelta(minutes=1),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement._place_order_locked = replacement_fill
+
+    try:
+        assert await monitor.reconcile_open_trades() == 1
+        async with database.session() as db:
+            persisted = await db.scalar(select(TradeRecord))
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert persisted.status == "closed"
+            assert persisted.reconciliation_status == "close_published"
+            assert fence.state == "empty"
+            assert fence.order_id is None
+
+        # Clearing the pending close is not merely cosmetic: the next valid
+        # coordinated generation must be able to enter immediately.
+        placed = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert placed.status == "filled"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == new_result.order_id
+    finally:
+        await adapter.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_closed", [False, True])
+async def test_reconciliation_resolves_pending_close_before_durable_completion(
+    database, monkeypatch, already_closed
+):
+    await _exercise_pending_close_reconciliation(
+        database, monkeypatch, already_closed
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_closed", [False, True])
+async def test_postgres_reconciliation_resolves_pending_close(
+    postgres_database, monkeypatch, already_closed
+):
+    await _exercise_pending_close_reconciliation(
+        postgres_database, monkeypatch, already_closed
+    )
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_legacy_empty_fence_exit(database, monkeypatch):
+    monkeypatch.setattr("src.agents.monitor.async_session", database.session)
+    intent = _intent(_event(), "fill_received")
+    result = _filled()
+    trade = _trade("trace-1", protection="software")
+    trade.status = "reconcile"
+    trade.reconciliation_status = "entry_fence_mismatch"
+    trade.opened_at = result.filled_at.astimezone(UTC).replace(tzinfo=None)
+    # Deliberately no BrokerEntryFence: this is a pre-fence durable trade.
+    await _seed(database, intent, trade)
+    adapter = AlpacaAdapter()
+    broker_quantity = 10.0
+    entry_data = {
+        "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    fills = [
+        {
+            "id": "legacy-entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": 10,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    close_orders = []
+    delete_calls = []
+    states_at_close = []
+
+    async def session(*_args, **_kwargs):
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity else []
+
+    async def activities(_after):
+        return list(fills)
+
+    async def no_fees(_after):
+        return []
+
+    async def quote(_symbol):
+        return Quote(
+            symbol="AAPL",
+            price=90,
+            bid=90,
+            ask=90.1,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            if not broker_quantity:
+                return _HttpResponse(404, {})
+            return _HttpResponse(
+                200,
+                {
+                    "qty": str(broker_quantity),
+                    "avg_entry_price": str(result.filled_price),
+                },
+            )
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [entry_data, *close_orders])
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def no_open_orders(_symbol):
+        return []
+
+    async def cancel(_symbol, **_kwargs):
+        return True
+
+    async def delete(_url, **_kwargs):
+        nonlocal broker_quantity
+        delete_calls.append("AAPL")
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            states_at_close.append(fence.state)
+            # Legacy recovery must never manufacture ACTIVE ownership.
+            assert fence.state == "legacy_close_pending"
+        broker_quantity = 0
+        filled_at = datetime.now(UTC)
+        data = {
+            "id": "legacy-monitor-close",
+            "symbol": "AAPL",
+            "side": "sell",
+            "status": "filled",
+            "filled_qty": "10",
+            "filled_avg_price": "90",
+            "submitted_at": filled_at.isoformat(),
+            "filled_at": filled_at.isoformat(),
+        }
+        close_orders.append(data)
+        fills.append(
+            {
+                "id": "legacy-monitor-close-fill",
+                "order_id": "legacy-monitor-close",
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": 10,
+                "price": 90,
+                "time": filled_at,
+            }
+        )
+        return _HttpResponse(200, data)
+
+    async def wait(_order_id, data):
+        return data
+
+    async def publish(_event):
+        return None
+
+    adapter.trading_session = session
+    adapter.get_positions = positions
+    adapter.get_fills = activities
+    adapter.get_fee_activities = no_fees
+    adapter.get_quote = quote
+    adapter._open_symbol_orders = no_open_orders
+    adapter._cancel_symbol_orders = cancel
+    adapter._client.get = get
+    adapter._client.delete = delete
+    adapter._wait_for_fill = wait
+    monitor = MonitorAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(monitor.registry, "get", lambda _market: adapter)
+    monkeypatch.setattr(monitor, "_publish_close", publish)
+
+    try:
+        assert await monitor.run_check() == 1
+        assert delete_calls == ["AAPL"]
+        assert states_at_close == ["legacy_close_pending"]
+        async with database.session() as db:
+            persisted = await db.scalar(select(TradeRecord))
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert persisted.status == "closed"
+            assert persisted.reconciliation_status == "close_published"
+            assert fence.state == "empty"
+            assert fence.order_id is None
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_open_trade_can_exit_from_empty_fence_without_adoption(
+    database, monkeypatch
+):
+    await _exercise_legacy_empty_fence_exit(database, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_postgres_legacy_open_trade_can_exit_from_empty_fence(
+    postgres_database, monkeypatch
+):
+    await _exercise_legacy_empty_fence_exit(postgres_database, monkeypatch)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["canceled", "expired"])
+async def test_monitor_terminal_extended_close_uses_a_new_generation_next_pass(
+    database, monkeypatch, terminal_status
+):
+    intent = _intent(_event(), "fill_received")
+    result = _filled()
+    trade = _trade("trace-1", protection="software")
+    trade.opened_at = result.filled_at.astimezone(UTC).replace(tzinfo=None)
+    trade.reconciliation_status = "reconciled"
+    await _seed(database, intent, trade)
+    adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, result, database.session)
+    broker_quantity = 10.0
+    entry_data = {
+        "id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "status": "filled",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "submitted_at": (result.filled_at - timedelta(seconds=1)).isoformat(),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    entry_fill = {
+        "id": "entry-fill",
+        "order_id": result.order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "qty": 10,
+        "price": result.filled_price,
+        "time": result.filled_at,
+    }
+    close_orders = {}
+    payloads = []
+    reconcile_calls = 0
+
+    async def session(*_args, **_kwargs):
+        return MarketSession.AFTER_HOURS
+
+    async def positions():
+        return [_position(quantity=broker_quantity)] if broker_quantity else []
+
+    async def quote(_symbol):
+        return Quote(
+            symbol="AAPL",
+            price=90,
+            bid=90,
+            ask=90.1,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def latest_bid_ask(_symbol, _session):
+        return 89.9, 90.1
+
+    async def recovered(client_order_id):
+        return close_orders.get(client_order_id)
+
+    async def activities(_after):
+        return [entry_fill]
+
+    async def cancel(_symbol, **_kwargs):
+        return True
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/positions/AAPL"):
+            if not broker_quantity:
+                return _HttpResponse(404, {})
+            return _HttpResponse(
+                200,
+                {
+                    "qty": str(broker_quantity),
+                    "avg_entry_price": str(result.filled_price),
+                },
+            )
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [entry_data, *close_orders.values()])
+        raise AssertionError(f"unexpected broker read: {url}")
+
+    async def post(_url, json):
+        nonlocal broker_quantity
+        payloads.append(dict(json))
+        client_order_id = json["client_order_id"]
+        order_id = f"extended-close-{len(payloads)}"
+        if len(payloads) == 1:
+            data = {
+                "id": order_id,
+                "client_order_id": client_order_id,
+                "symbol": "AAPL",
+                "side": "sell",
+                "status": terminal_status,
+                "filled_qty": "0",
+                "filled_avg_price": None,
+                "submitted_at": datetime.now(UTC).isoformat(),
+                "filled_at": None,
+            }
+        else:
+            broker_quantity = 0
+            filled_at = datetime.now(UTC)
+            data = {
+                "id": order_id,
+                "client_order_id": client_order_id,
+                "symbol": "AAPL",
+                "side": "sell",
+                "status": "filled",
+                "filled_qty": "10",
+                "filled_avg_price": "90",
+                "submitted_at": filled_at.isoformat(),
+                "filled_at": filled_at.isoformat(),
+            }
+        close_orders[client_order_id] = data
+        return _HttpResponse(201, data)
+
+    async def wait(_order_id, data):
+        return data
+
+    async def accounting():
+        nonlocal reconcile_calls
+        reconcile_calls += 1
+        return 0
+
+    async def no_escalation():
+        return None
+
+    adapter.trading_session = session
+    adapter.get_positions = positions
+    adapter.get_quote = quote
+    adapter._latest_bid_ask = latest_bid_ask
+    adapter.get_order_by_client_order_id = recovered
+    adapter.get_fills = activities
+    adapter._cancel_symbol_orders = cancel
+    adapter._client.get = get
+    adapter._client.post = post
+    adapter._wait_for_fill = wait
+    monitor = MonitorAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(monitor.registry, "get", lambda _market: adapter)
+    monkeypatch.setattr(monitor, "reconcile_open_trades", accounting)
+    monkeypatch.setattr(monitor, "_escalate_protection_failures", no_escalation)
+
+    try:
+        assert await monitor.run_check() == 0
+        assert len(payloads) == 1
+        assert reconcile_calls == 1  # no quote-only terminal exit was requested
+        first_client_id = payloads[0]["client_order_id"]
+        async with database.session() as db:
+            persisted = await db.scalar(select(TradeRecord))
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert persisted.exit_attempt == 1
+            assert persisted.exit_client_order_id is None
+            assert persisted.reconciliation_status == "protection_exit_failed"
+            assert not persisted.reconciliation_status.startswith("exit_requested:")
+            assert fence.state == "active"
+            assert fence.order_id == result.order_id
+
+        assert await monitor.run_check() == 0
+        assert len(payloads) == 2
+        assert reconcile_calls == 3  # initial read plus the real second close
+        second_client_id = payloads[1]["client_order_id"]
+        assert second_client_id != first_client_id
+        async with database.session() as db:
+            persisted = await db.scalar(select(TradeRecord))
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert persisted.exit_attempt == 2
+            assert persisted.exit_client_order_id == second_client_id
+            assert persisted.reconciliation_status.startswith("exit_requested:")
+            assert fence.state == "empty"
+            assert fence.order_id is None
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_server", [False, True])
+async def test_postgres_ambiguous_entry_lock_acquisition_invalidates_connection(
+    postgres_database, monkeypatch, after_server
+):
+    adapter = AlpacaAdapter()
+    original_execute = AsyncSession.execute
+    original_invalidate = AsyncSession.invalidate
+    armed = True
+    server_completed = False
+    target_sessions = []
+    invalidated = []
+
+    async def execute(session, statement, *args, **kwargs):
+        nonlocal server_completed
+        if armed and "pg_try_advisory_lock" in str(statement):
+            target_sessions.append(session)
+            if not after_server:
+                raise asyncio.CancelledError
+            await original_execute(session, statement, *args, **kwargs)
+            server_completed = True
+            # The server acquired the lock, but its client result is ambiguous.
+            raise asyncio.CancelledError
+        return await original_execute(session, statement, *args, **kwargs)
+
+    async def invalidate(session):
+        if session in target_sessions:
+            invalidated.append(session)
+        return await original_invalidate(session)
+
+    monkeypatch.setattr(AsyncSession, "execute", execute)
+    monkeypatch.setattr(AsyncSession, "invalidate", invalidate)
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            async with adapter._entry_coordinator.operation(
+                "us_equity", "AAPL", session_factory=postgres_database.session
+            ):
+                pass
+        armed = False
+        assert len(target_sessions) == 1
+        assert target_sessions[0] in invalidated
+        assert server_completed is after_server
+        assert await _postgres_advisory_lock_states(postgres_database) == []
+
+        # Reuse the same engine to prove that no server lock or reentrant pooled
+        # connection survived the ambiguous acquisition.
+        async with adapter._entry_coordinator.operation(
+            "us_equity", "AAPL", session_factory=postgres_database.session
+        ):
+            # The open transaction deliberately pins the lock-owning physical
+            # connection until pg_advisory_unlock runs on that same connection.
+            assert await _postgres_advisory_lock_states(postgres_database) == [
+                "idle in transaction"
+            ]
+        assert await _postgres_advisory_lock_states(postgres_database) == []
+    finally:
+        await adapter.close()
+
+
+async def _exercise_clean_rejection_restores_complete_owner(database):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    owner = AlpacaAdapter()
+    rejected = AlpacaAdapter()
+    await _establish_entry_fence(owner, intent, old_result, database.session)
+    order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-clean-rejection-complete-owner",
+    )
+
+    async def clean_rejection(_order):
+        return OrderResult(
+            order_id="order-cleanly-rejected",
+            symbol="AAPL",
+            status="rejected",
+            client_order_id=order.client_order_id,
+        )
+
+    rejected._place_order_locked = clean_rejection
+
+    async def open_stop(_url, **_kwargs):
+        return _HttpResponse(
+            200,
+            [
+                {
+                    "id": "old-native-stop",
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "type": "stop",
+                    "status": "new",
+                    "qty": "10",
+                    "filled_qty": "0",
+                    "stop_price": "95.00",
+                    "time_in_force": "day",
+                }
+            ],
+        )
+
+    owner._client.get = open_stop
+    try:
+        result = await rejected.place_order(order, session_factory=database.session)
+        assert result.status == "rejected"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == old_result.order_id
+            assert fence.direction == "LONG"
+            assert fence.filled_quantity == old_result.filled_qty
+            assert fence.filled_price == old_result.filled_price
+            assert fence.filled_at == old_result.filled_at.astimezone(UTC).replace(
+                tzinfo=None
+            )
+
+        assert await owner.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+    finally:
+        await owner.close()
+        await rejected.close()
+
+
+@pytest.mark.asyncio
+async def test_clean_rejection_restores_complete_previous_owner(database):
+    await _exercise_clean_rejection_restores_complete_owner(database)
+
+
+@pytest.mark.asyncio
+async def test_postgres_clean_rejection_restores_complete_previous_owner(
+    postgres_database,
+):
+    await _exercise_clean_rejection_restores_complete_owner(postgres_database)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_recovered_close_prefailure(database, failure_kind):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    adapter = AlpacaAdapter()
+    replacement = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, old_result, database.session)
+
+    async def session(*_args, **_kwargs):
+        return (
+            MarketSession.CLOSED
+            if failure_kind == "closed_market"
+            else MarketSession.REGULAR
+        )
+
+    async def position_read_failure(_url, **_kwargs):
+        raise BrokerDataUnavailable("disposable position-read failure")
+
+    adapter.trading_session = session
+    if failure_kind == "position_read_error":
+        adapter._client.get = position_read_failure
+    close_arguments = {
+        "expected_direction": TradeDirection.LONG,
+        "expected_quantity": 10,
+        "expected_entry_order_id": old_result.order_id,
+        "expected_entry_opened_at": old_result.filled_at,
+        "allow_legacy_empty": True,
+        "session_factory": database.session,
+    }
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id=f"ait-after-recovered-close-{failure_kind}",
+    )
+    new_result = OrderResult(
+        order_id=f"order-after-recovered-close-{failure_kind}",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(minutes=2),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement._place_order_locked = replacement_fill
+    try:
+        # A brand-new attempt that provably never submitted may return ACTIVE.
+        first = await adapter.close_position("AAPL", **close_arguments)
+        assert first.status == "failed"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+
+        # Simulate a crash after an earlier close became ambiguous. This retry's
+        # local failure cannot resolve that earlier request or reopen entries.
+        async with adapter._entry_coordinator.operation(
+            "us_equity", "AAPL", session_factory=database.session
+        ) as operation:
+            assert await operation.begin_close(old_result.order_id)
+        retry = await adapter.close_position("AAPL", **close_arguments)
+        assert retry.status == "failed"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "close_pending"
+            assert fence.order_id == old_result.order_id
+
+        blocked = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert blocked.status == "rejected"
+
+        async def flat(_url, **_kwargs):
+            return _HttpResponse(404, {})
+
+        adapter._client.get = flat
+        assert await adapter.confirm_owned_flat_close(
+            "AAPL", old_result.order_id, session_factory=database.session
+        )
+        placed = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert placed.status == "filled"
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == new_result.order_id
+    finally:
+        await adapter.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["closed_market", "position_read_error"])
+async def test_recovered_close_prefailure_never_restores_active(
+    database, failure_kind
+):
+    await _exercise_recovered_close_prefailure(database, failure_kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["closed_market", "position_read_error"])
+async def test_postgres_recovered_close_prefailure_never_restores_active(
+    postgres_database, failure_kind
+):
+    await _exercise_recovered_close_prefailure(postgres_database, failure_kind)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_protection_cancellation_recovery(database, mutation_kind):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    owner = AlpacaAdapter()
+    restarted = AlpacaAdapter()
+    replacement = AlpacaAdapter()
+    await _establish_entry_fence(owner, intent, old_result, database.session)
+    started = asyncio.Event()
+    interrupted = asyncio.Event()
+    submitted = {}
+    late_mutations = []
+    stop = (
+        {
+            "id": "old-stop",
+            "client_order_id": "old-stop-client",
+            "symbol": "AAPL",
+            "side": "sell",
+            "type": "stop",
+            "status": "new",
+            "qty": "10",
+            "filled_qty": "0",
+            "stop_price": "90.00",
+            "time_in_force": "day",
+        }
+        if mutation_kind == "patch"
+        else None
+    )
+
+    def apply_late_mutation():
+        nonlocal stop
+        if mutation_kind == "patch":
+            stop.update(
+                qty=submitted["qty"],
+                stop_price=submitted["stop_price"],
+            )
+        else:
+            stop = {
+                "id": "late-created-stop",
+                "client_order_id": submitted["client_order_id"],
+                "symbol": "AAPL",
+                "side": "sell",
+                "type": "stop",
+                "status": "new",
+                "qty": submitted["qty"],
+                "filled_qty": "0",
+                "stop_price": submitted["stop_price"],
+                "time_in_force": submitted["time_in_force"],
+            }
+        late_mutations.append("old-stop-applied")
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/orders:by_client_order_id"):
+            if stop is not None and mutation_kind == "post":
+                return _HttpResponse(200, stop)
+            return _HttpResponse(404, {})
+        if url.endswith("/v2/orders/old-stop"):
+            return _HttpResponse(200, stop)
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [stop] if stop is not None else [])
+        raise AssertionError(f"unexpected protection recovery read: {url}")
+
+    async def patch(_url, json):
+        submitted.update(json)
+        started.set()
+        await interrupted.wait()
+        raise AssertionError("the canceled client request must not return a response")
+
+    async def post(_url, json):
+        submitted.update(json)
+        started.set()
+        await interrupted.wait()
+        raise AssertionError("the canceled client request must not return a response")
+
+    owner._client.get = get
+    owner._client.patch = patch
+    owner._client.post = post
+    restarted._client.get = get
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id=f"ait-after-protection-cancel-{mutation_kind}",
+    )
+    new_result = OrderResult(
+        order_id=f"order-after-protection-cancel-{mutation_kind}",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(minutes=2),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement._place_order_locked = replacement_fill
+    restore_task = asyncio.create_task(
+        owner.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        restore_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await restore_task
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "protection_pending"
+            assert fence.order_id == old_result.order_id
+            assert fence.protection_attempt == 1
+            if mutation_kind == "patch":
+                assert fence.protection_order_id == "old-stop"
+            else:
+                assert fence.protection_client_order_id == submitted["client_order_id"]
+
+        # An unchanged order/404 does not prove the interrupted request died.
+        assert await restarted.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        ) is False
+        blocked = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert blocked.status == "rejected"
+
+        # The broker applies the old request only after the client cancellation
+        # and replacement rejection. It still cannot leapfrog the durable fence.
+        apply_late_mutation()
+        assert late_mutations == ["old-stop-applied"]
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "protection_pending"
+
+        assert await restarted.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+        placed = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert placed.status == "filled"
+        assert late_mutations == ["old-stop-applied"]
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == new_result.order_id
+            assert fence.protection_request is None
+    finally:
+        interrupted.set()
+        if not restore_task.done():
+            restore_task.cancel()
+            await restore_task
+        await owner.close()
+        await restarted.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation_kind", ["patch", "post"])
+async def test_protection_cancellation_blocks_replacement_until_exact_recovery(
+    database, mutation_kind
+):
+    await _exercise_protection_cancellation_recovery(database, mutation_kind)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation_kind", ["patch", "post"])
+async def test_postgres_protection_cancellation_blocks_replacement_until_recovery(
+    postgres_database, mutation_kind
+):
+    await _exercise_protection_cancellation_recovery(
+        postgres_database, mutation_kind
+    )
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_terminal_pending_protection(database, terminal_status):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, old_result, database.session)
+    async with adapter._entry_coordinator.operation(
+        "us_equity", "AAPL", session_factory=database.session
+    ) as operation:
+        pending = await operation.begin_protection(
+            old_result.order_id,
+            "LONG",
+            {
+                "payload": {"qty": "10", "stop_price": "95.0"},
+                "expected": {
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "type": "stop",
+                    "qty": "10",
+                    "stop_price": "95.0",
+                    "time_in_force": "day",
+                },
+            },
+            broker_order_id="old-stop",
+        )
+        assert pending is not None
+    terminal_row = {
+        "id": "old-stop",
+        "symbol": "AAPL",
+        "side": "sell",
+        "type": "stop",
+        "status": terminal_status,
+        "qty": "10",
+        "filled_qty": "10" if terminal_status == "filled" else "0",
+        "filled_avg_price": "95" if terminal_status == "filled" else None,
+        "stop_price": "95.0",
+        "time_in_force": "day",
+    }
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/orders/old-stop"):
+            return _HttpResponse(200, terminal_row)
+        if url.endswith("/v2/positions/AAPL"):
+            return _HttpResponse(404, {})
+        raise AssertionError(f"unexpected terminal protection read: {url}")
+
+    async def forbidden_mutation(*_args, **_kwargs):
+        raise AssertionError("terminal recovery must not submit another stop")
+
+    adapter._client.get = get
+    adapter._client.post = forbidden_mutation
+    adapter._client.patch = forbidden_mutation
+    try:
+        assert await adapter.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        ) is False
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == old_result.order_id
+            assert fence.protection_request is None
+        if terminal_status == "filled":
+            assert await adapter.confirm_owned_flat_close(
+                "AAPL", old_result.order_id, session_factory=database.session
+            )
+            async with database.session() as db:
+                fence = await db.scalar(select(BrokerEntryFence))
+                assert fence.state == "empty"
+                assert fence.order_id is None
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["canceled", "filled"])
+async def test_terminal_pending_protection_separates_mutation_and_trade_recovery(
+    database, terminal_status
+):
+    await _exercise_terminal_pending_protection(database, terminal_status)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal_status", ["canceled", "filled"])
+async def test_postgres_terminal_pending_protection_separates_trade_recovery(
+    postgres_database, terminal_status
+):
+    await _exercise_terminal_pending_protection(postgres_database, terminal_status)
+    assert await _postgres_advisory_lock_states(postgres_database) == []
+
+
+async def _exercise_monitor_flat_with_pending_protection(database, monkeypatch):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    owner = AlpacaAdapter()
+    restarted = AlpacaAdapter()
+    replacement = AlpacaAdapter()
+    await _establish_entry_fence(owner, intent, old_result, database.session)
+    trade = _trade("trace-1")
+    trade.opened_at = old_result.filled_at.astimezone(UTC).replace(tzinfo=None)
+    trade.entry_price = old_result.filled_price
+    await _seed(database, trade)
+
+    started = asyncio.Event()
+    interrupted = asyncio.Event()
+    submitted = {}
+    stop = None
+    locked_flat_reads = 0
+
+    async def get(url, **kwargs):
+        nonlocal locked_flat_reads
+        if url.endswith("/v2/orders:by_client_order_id"):
+            requested = (kwargs.get("params") or {}).get("client_order_id")
+            if (
+                stop is not None
+                and requested == stop["client_order_id"]
+            ):
+                return _HttpResponse(200, stop)
+            return _HttpResponse(404, {})
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [stop] if stop is not None else [])
+        if url.endswith("/v2/positions/AAPL"):
+            locked_flat_reads += 1
+            return _HttpResponse(404, {})
+        raise AssertionError(f"unexpected Monitor protection read: {url}")
+
+    async def post(_url, json):
+        submitted.update(json)
+        started.set()
+        await interrupted.wait()
+        raise AssertionError("the canceled client request must not return a response")
+
+    owner._client.get = get
+    owner._client.post = post
+    restarted._client.get = get
+
+    async def positions():
+        return []
+
+    async def fills(_after):
+        return [
+            {
+                "id": "owned-entry-fill",
+                "order_id": old_result.order_id,
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "price": old_result.filled_price,
+                "time": old_result.filled_at,
+            },
+            {
+                "id": "external-close-fill",
+                "order_id": "external-close",
+                "symbol": "AAPL",
+                "side": "sell",
+                "qty": 10,
+                "price": 101.0,
+                "time": old_result.filled_at + timedelta(minutes=1),
+            },
+        ]
+
+    async def fees(_after):
+        return []
+
+    restarted.get_positions = positions
+    restarted.get_fills = fills
+    restarted.get_fee_activities = fees
+
+    replacement_order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=10,
+        client_order_id="ait-after-monitor-flat-protection-pending",
+    )
+    new_result = OrderResult(
+        order_id="order-after-monitor-flat-protection-pending",
+        symbol="AAPL",
+        status="filled",
+        filled_price=100.25,
+        filled_qty=10,
+        filled_at=old_result.filled_at + timedelta(minutes=2),
+        client_order_id=replacement_order.client_order_id,
+    )
+
+    async def replacement_fill(_order):
+        return new_result
+
+    replacement._place_order_locked = replacement_fill
+    restore_task = asyncio.create_task(
+        owner.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        restore_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await restore_task
+
+        # The restarted exact-ID lookup is still a 404. A closed accounting cycle
+        # and broker-flat snapshot must not turn that ambiguity into ownership loss.
+        assert await restarted.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        ) is False
+        agent = MonitorAgent(MarketRegistry(), EventBus())
+        monkeypatch.setattr(agent.registry, "get", lambda _market: restarted)
+        published = []
+
+        async def capture(event):
+            published.append(event)
+
+        monkeypatch.setattr(agent, "_publish_close", capture)
+        assert await agent.reconcile_open_trades() == 0
+        async with database.session() as db:
+            persisted = await db.scalar(select(TradeRecord))
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert persisted.status == "reconcile"
+            assert persisted.reconciliation_status == "close_flat_confirmation_failed"
+            assert fence.state == "protection_pending"
+            assert fence.order_id == old_result.order_id
+            assert fence.protection_request is not None
+        assert published == []
+        assert locked_flat_reads == 0
+        blocked = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert blocked.status == "rejected"
+
+        # The old POST reaches the broker only after Monitor's flat reconciliation.
+        # Its arrival still does not resolve the durable fence by itself.
+        stop = {
+            "id": "late-monitor-stop",
+            "client_order_id": submitted["client_order_id"],
+            "symbol": "AAPL",
+            "side": "sell",
+            "type": "stop",
+            "status": "new",
+            "qty": submitted["qty"],
+            "filled_qty": "0",
+            "stop_price": submitted["stop_price"],
+            "time_in_force": submitted["time_in_force"],
+        }
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "protection_pending"
+        blocked_after_late_post = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert blocked_after_late_post.status == "rejected"
+
+        # Exact identity and values resolve the mutation, not the closed trade.
+        assert await restarted.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.order_id == old_result.order_id
+
+        # Model the broker canceling the now-orphaned native stop while flat. Only
+        # after exact mutation recovery may Monitor close the ledger/fence cycle.
+        stop["status"] = "canceled"
+        assert await agent.reconcile_open_trades() == 1
+        assert locked_flat_reads == 1
+        assert len(published) == 1
+        async with database.session() as db:
+            persisted = await db.scalar(select(TradeRecord))
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert persisted.status == "closed"
+            assert persisted.reconciliation_status == "close_published"
+            assert fence.state == "empty"
+            assert fence.order_id is None
+        placed = await replacement.place_order(
+            replacement_order, session_factory=database.session
+        )
+        assert placed.status == "filled"
+    finally:
+        interrupted.set()
+        if not restore_task.done():
+            restore_task.cancel()
+            await restore_task
+        await owner.close()
+        await restarted.close()
+        await replacement.close()
+
+
+@pytest.mark.asyncio
+async def test_monitor_flat_reconciliation_preserves_pending_protection(
+    database, monkeypatch
+):
+    await _exercise_monitor_flat_with_pending_protection(database, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_postgres_monitor_flat_reconciliation_preserves_pending_protection(
+    postgres_database, monkeypatch
+):
+    await _exercise_monitor_flat_with_pending_protection(postgres_database, monkeypatch)
+    assert await _postgres_advisory_lock_states(postgres_database) == []

@@ -1,10 +1,12 @@
+import asyncio
+import hashlib
 import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
 
-from src.accounting import FeeActivity, Fill, reconstruct
+from src.accounting import FeeActivity, Fill, OpenPosition, RoundTrip, reconstruct
 from src.agents.safety import record_incident, resolve_incident
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
@@ -180,9 +182,91 @@ def _naive_utc(value: datetime) -> datetime:
 class MonitorAgent:
     """Broker-led position reconciliation followed by deterministic software exits."""
 
-    def __init__(self, registry: MarketRegistry, bus: EventBus) -> None:
+    def __init__(
+        self,
+        registry: MarketRegistry,
+        bus: EventBus,
+        *,
+        batch_reads: bool = False,
+    ) -> None:
         self.registry = registry
         self.bus = bus
+        # Explicit opt-in keeps small embedded adapters/tests on their original
+        # get_quote contract. Production enables the multi-symbol Alpaca path.
+        self.batch_reads = batch_reads
+
+    async def _position_snapshots(self, markets) -> dict:
+        """One authoritative position read per market and protection phase."""
+        markets = list(markets)
+
+        async def read(market):
+            return market, await self.registry.get(market).get_positions()
+
+        if not markets:
+            return {}
+        pairs = await asyncio.gather(
+            *(read(market) for market in markets),
+            return_exceptions=True,
+        )
+        snapshots = {}
+        for market, pair in zip(markets, pairs, strict=True):
+            if isinstance(pair, BaseException):
+                snapshots[market] = pair
+            else:
+                _returned_market, positions = pair
+                snapshots[market] = positions
+        return snapshots
+
+    async def _quote_snapshots(self, trades) -> tuple[dict, dict]:
+        """Batch quote reads when supported, with per-symbol fail-closed fallback."""
+        from src.models.schemas import MarketType
+
+        by_market: dict[MarketType, list[str]] = {}
+        for trade in trades:
+            market = MarketType(trade.market)
+            by_market.setdefault(market, []).append(trade.symbol.upper())
+
+        async def read(market, symbols):
+            adapter = self.registry.get(market)
+            batch = getattr(adapter, "get_quotes", None) if self.batch_reads else None
+            if batch is not None:
+                return await batch(list(dict.fromkeys(symbols)))
+            # Non-Alpaca test/embedded adapters retain their original interface.
+            rows = await asyncio.gather(
+                *(adapter.get_quote(symbol) for symbol in dict.fromkeys(symbols)),
+                return_exceptions=True,
+            )
+            quotes = {}
+            errors = {}
+            for symbol, row in zip(dict.fromkeys(symbols), rows, strict=True):
+                if isinstance(row, BaseException):
+                    errors[symbol] = row
+                else:
+                    quotes[symbol] = row
+            return quotes, errors
+
+        quotes: dict[MarketType, dict] = {}
+        errors: dict[MarketType, dict | BaseException] = {}
+        for market, symbols in by_market.items():
+            try:
+                result = await read(market, symbols)
+                if isinstance(result, tuple):
+                    market_quotes, market_errors = result
+                else:
+                    market_quotes, market_errors = result, {}
+                quotes[market] = market_quotes
+                errors[market] = market_errors
+            except Exception as exc:  # noqa: BLE001
+                quotes[market] = {}
+                errors[market] = exc
+        return quotes, errors
+
+    @staticmethod
+    def _snapshot_value(snapshot: dict, key):
+        value = snapshot.get(key, [])
+        if isinstance(value, BaseException):
+            raise value
+        return value
 
     async def reconcile_open_trades(self) -> int:
         """Reconcile owned fills and retry durable close publication."""
@@ -230,6 +314,15 @@ class MonitorAgent:
                 if row.status == "closed"
                 and row.reconciliation_status in CLOSE_ROTATION_STATUSES
             )
+            from src.models.schemas import MarketType
+
+            position_snapshots = await self._position_snapshots(
+                {
+                    MarketType(row.market)
+                    for row in trades
+                    if row.status in {"open", "reconcile"}
+                }
+            )
             symbol_counts = {}
             for row in trades:
                 if row.status == "closed":
@@ -266,6 +359,13 @@ class MonitorAgent:
                                 symbol=trade.symbol,
                             )
                             continue
+                        if not await self._confirm_flat_owned_close(adapter, trade):
+                            # The closed accounting row remains retryable, but a
+                            # crashed CLOSE_PENDING fence must not strand re-entry.
+                            logger.error(
+                                "closed_trade_flat_fence_unresolved",
+                                symbol=trade.symbol,
+                            )
                         previous_accounting = (
                             trade.realized_pnl,
                             trade.fees,
@@ -311,7 +411,9 @@ class MonitorAgent:
                 adapter = self.registry.get(MarketType(trade.market))
                 position = None
                 try:
-                    positions = await adapter.get_positions()
+                    positions = self._snapshot_value(
+                        position_snapshots, MarketType(trade.market)
+                    )
                     position = next(
                         (p for p in positions if p.symbol.upper() == trade.symbol.upper()), None
                     )
@@ -360,14 +462,40 @@ class MonitorAgent:
                                 UTC
                             ).replace(tzinfo=None)
                             continue
+                        if not await self._confirm_flat_owned_close(adapter, trade):
+                            trade.status = "reconcile"
+                            trade.reconciliation_status = "close_flat_confirmation_failed"
+                            trade.protection_failed_at = (
+                                trade.protection_failed_at
+                                or datetime.now(UTC).replace(tzinfo=None)
+                            )
+                            continue
                         self._apply_round_trip(trade, item)
                         closed_publications.append((trade, self._close_event(trade)))
                         continue
 
                     if position is None:
-                        trade.status = "reconcile"
-                        trade.reconciliation_status = "open_ledger_but_no_broker_position"
-                        continue
+                        # The shared snapshot predates this trade's ledger read. A
+                        # fill can become visible between them, so refresh this
+                        # inconsistency instead of skipping software protection.
+                        refreshed_positions = await adapter.get_positions()
+                        position = next(
+                            (
+                                row
+                                for row in refreshed_positions
+                                if row.symbol.upper() == trade.symbol.upper()
+                            ),
+                            None,
+                        )
+                        if position is None:
+                            trade.status = "reconcile"
+                            trade.reconciliation_status = "open_ledger_but_no_broker_position"
+                            trade.protection_failed_at = (
+                                trade.protection_failed_at
+                                or datetime.now(UTC).replace(tzinfo=None)
+                            )
+                            continue
+                        position_snapshots[MarketType(trade.market)] = refreshed_positions
                     expected_direction = (
                         TradeDirection.LONG if item.side.value == "long" else TradeDirection.SHORT
                     )
@@ -381,8 +509,36 @@ class MonitorAgent:
                             UTC
                         ).replace(tzinfo=None)
                         continue
-
+                    entry_fence_state = None
+                    if isinstance(adapter, AlpacaAdapter) and trade.broker_order_id:
+                        entry_fence_state = await adapter.owned_entry_state(
+                            trade.symbol,
+                            trade.broker_order_id,
+                            session_factory=async_session,
+                        )
                     prior_status = trade.reconciliation_status or ""
+                    if entry_fence_state == "close_pending":
+                        # Do not restore a stop while a close response is unresolved.
+                        # run_check may retry only this entry's deterministic close.
+                        if not prior_status.startswith(("entry_cleanup_", "entry_risk")):
+                            trade.reconciliation_status = "entry_close_pending"
+                        continue
+                    if (
+                        isinstance(adapter, AlpacaAdapter)
+                        and trade.broker_order_id
+                        and entry_fence_state not in {"active", "protection_pending"}
+                    ):
+                        # Accounting may describe a historical cycle, but only
+                        # the latest coordinated entry can authorize stop changes.
+                        # A durable pending stop is retried through the same exact
+                        # entry; it is never treated as replacement ownership.
+                        trade.status = "reconcile"
+                        trade.reconciliation_status = "entry_fence_mismatch"
+                        trade.protection_failed_at = (
+                            trade.protection_failed_at
+                            or datetime.now(UTC).replace(tzinfo=None)
+                        )
+                        continue
                     trade.entry_price = float(item.average_entry_price)
                     if trade.initial_quantity is None:
                         trade.initial_quantity = float(item.entry_quantity)
@@ -409,12 +565,23 @@ class MonitorAgent:
                             trade.reconciliation_status = "protection_restore_unsupported"
                             trade.protection_failed_at = trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
                             continue
-                        if not await restore_stop(
-                            trade.symbol,
-                            expected_direction,
-                            float(item.remaining_quantity),
-                            trade.stop_loss,
-                        ):
+                        if isinstance(adapter, AlpacaAdapter):
+                            restored = await restore_stop(
+                                trade.symbol,
+                                expected_direction,
+                                float(item.remaining_quantity),
+                                trade.stop_loss,
+                                expected_entry_order_id=trade.broker_order_id or "",
+                                session_factory=async_session,
+                            )
+                        else:
+                            restored = await restore_stop(
+                                trade.symbol,
+                                expected_direction,
+                                float(item.remaining_quantity),
+                                trade.stop_loss,
+                            )
+                        if not restored:
                             trade.status = "reconcile"
                             trade.reconciliation_status = "protection_restore_failed"
                             trade.protection_failed_at = trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
@@ -512,6 +679,16 @@ class MonitorAgent:
             await resolve_incident(f"protection:{trace_id}", session_factory=async_session)
         return len(closed_publications)
 
+    @staticmethod
+    async def _confirm_flat_owned_close(adapter, trade: TradeRecord) -> bool:
+        if not isinstance(adapter, AlpacaAdapter) or not trade.broker_order_id:
+            return True
+        return await adapter.confirm_owned_flat_close(
+            trade.symbol,
+            trade.broker_order_id,
+            session_factory=async_session,
+        )
+
     async def _ledger_for_trade(self, adapter, trade: TradeRecord):
         symbol = trade.symbol.upper()
         after = trade.opened_at - timedelta(minutes=5)
@@ -580,8 +757,7 @@ class MonitorAgent:
     @staticmethod
     def _matching_cycle(trade: TradeRecord, ledger):
         order_by_fill = {
-            item.fill.activity_id: item.fill.order_id
-            for item in ledger.fills
+            item.fill.activity_id: item.fill.order_id for item in ledger.fills
         }
 
         def matches(entries) -> bool:
@@ -595,19 +771,84 @@ class MonitorAgent:
                 for component in entries
             )
 
-        candidates = [
+        cycles = [
             ("closed", trip)
             for trip in ledger.round_trips
-            if trip.symbol == trade.symbol.upper() and matches(trip.entries)
+            if trip.symbol == trade.symbol.upper()
         ]
-        candidates.extend(
+        cycles.extend(
             ("open", position)
             for position in ledger.open_positions
-            if position.symbol == trade.symbol.upper() and matches(position.entries)
+            if position.symbol == trade.symbol.upper()
         )
-        # A legacy row without its entry order ID cannot safely choose between
-        # adjacent cycles that both match its coarse timestamp.
-        return candidates[0] if len(candidates) == 1 else None
+        candidates = [item for item in cycles if matches(item[1].entries)]
+        if len(candidates) == 1:
+            return candidates[0]
+        if not trade.broker_order_id or len(candidates) != len(cycles) or not cycles:
+            # A legacy row without its entry order ID cannot safely choose between
+            # adjacent cycles that both match its coarse timestamp. An exact-order
+            # merge is also forbidden when any other entry cycle is present.
+            return None
+        if any(
+            not cycle.entries
+            or any(
+                order_by_fill.get(component.fill_id) != trade.broker_order_id
+                for component in cycle.entries
+            )
+            or cycle.side != cycles[0][1].side
+            for _kind, cycle in cycles
+        ):
+            return None
+
+        # One order can fill around an external exit that briefly made the account
+        # flat. Accounting represents that as adjacent cycles; merge them only
+        # when every entry since the durable boundary belongs to this same order.
+        cycles.sort(key=lambda item: item[1].opened_at)
+        entries = tuple(
+            component for _kind, cycle in cycles for component in cycle.entries
+        )
+        exits = tuple(component for _kind, cycle in cycles for component in cycle.exits)
+        open_cycles = [cycle for kind, cycle in cycles if kind == "open"]
+        if len(open_cycles) > 1 or (
+            open_cycles and cycles[-1][1] is not open_cycles[0]
+        ):
+            return None
+        if open_cycles:
+            current = open_cycles[0]
+            return "open", OpenPosition(
+                symbol=current.symbol,
+                side=current.side,
+                opened_at=cycles[0][1].opened_at,
+                last_activity_at=cycles[-1][1].last_activity_at,
+                entries=entries,
+                exits=exits,
+                remaining_quantity=current.remaining_quantity,
+                cost_basis=current.cost_basis,
+                gross_realized_pnl=sum(
+                    (
+                        cycle.gross_pnl if kind == "closed" else cycle.gross_realized_pnl
+                        for kind, cycle in cycles
+                    ),
+                    Decimal(0),
+                ),
+                realized_fees=sum(
+                    (
+                        cycle.fees if kind == "closed" else cycle.realized_fees
+                        for kind, cycle in cycles
+                    ),
+                    Decimal(0),
+                ),
+                carried_entry_fees=current.carried_entry_fees,
+            )
+        return "closed", RoundTrip(
+            symbol=cycles[0][1].symbol,
+            side=cycles[0][1].side,
+            opened_at=cycles[0][1].opened_at,
+            closed_at=cycles[-1][1].closed_at,
+            entries=entries,
+            exits=exits,
+            gross_pnl=sum((cycle.gross_pnl for _kind, cycle in cycles), Decimal(0)),
+        )
 
     @staticmethod
     def _unowned_entry_fill_ids(trade: TradeRecord, cycle, ledger) -> list[str]:
@@ -764,12 +1005,58 @@ class MonitorAgent:
             "protection_unresolved",
             "execution_price_limit_exceeded",
             "fill_risk_limit_exceeded",
+            "open_ledger_but_no_broker_position",
+            "entry_close_pending",
+            # Pre-fence rows remain software-protected. The adapter permits only
+            # an empty-fence legacy exit and still requires exact broker evidence.
+            "entry_fence_mismatch",
         }
         async with async_session() as session:
             result = await session.execute(
                 select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
             )
             monitored_trades = result.scalars().all()
+            from src.models.schemas import MarketType
+
+            external_candidates = [
+                row
+                for row in monitored_trades
+                if not (
+                    row.status == "reconcile"
+                    and (row.reconciliation_status or "") not in protected_reconcile
+                    and not (row.reconciliation_status or "").startswith(
+                        ("protection_cleanup_", "entry_cleanup_")
+                    )
+                )
+                and levels_are_sane(
+                    row.direction, row.entry_price, row.stop_loss, row.target_price
+                )
+            ]
+            markets = list({MarketType(row.market) for row in external_candidates})
+
+            async def read_session(market):
+                adapter = self.registry.get(market)
+                if isinstance(adapter, AlpacaAdapter):
+                    return await adapter.trading_session(require_known=True)
+                return MarketSession.REGULAR
+
+            session_results = await asyncio.gather(
+                *(read_session(market) for market in markets),
+                return_exceptions=True,
+            )
+            session_snapshots = dict(zip(markets, session_results, strict=True))
+            external_candidates = [
+                row
+                for row in external_candidates
+                if not isinstance(session_snapshots.get(MarketType(row.market)), BaseException)
+                and session_snapshots.get(MarketType(row.market)) is not MarketSession.CLOSED
+            ]
+            open_markets = {MarketType(row.market) for row in external_candidates}
+            position_snapshots, quote_bundle = await asyncio.gather(
+                self._position_snapshots(open_markets),
+                self._quote_snapshots(external_candidates),
+            )
+            quote_snapshots, quote_errors = quote_bundle
 
             for trade in monitored_trades:
                 from src.models.schemas import MarketType
@@ -794,25 +1081,25 @@ class MonitorAgent:
                     logger.error("levels_reconcile_required", symbol=trade.symbol)
                     continue
 
-                adapter = self.registry.get(MarketType(trade.market))
-                trading_session = MarketSession.REGULAR
-                if isinstance(adapter, AlpacaAdapter):
-                    try:
-                        trading_session = await adapter.trading_session(require_known=True)
-                    except Exception as exc:  # noqa: BLE001
-                        if trade.protection != "broker_stop":
-                            if not (trade.reconciliation_status or "").startswith(
-                                ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
-                            ):
-                                trade.reconciliation_status = "protection_session_unavailable"
-                            trade.protection_failed_at = (
-                                trade.protection_failed_at
-                                or datetime.now(UTC).replace(tzinfo=None)
-                            )
-                        logger.warning(
-                            "monitor_session_failed", symbol=trade.symbol, error=str(exc)
+                market = MarketType(trade.market)
+                adapter = self.registry.get(market)
+                trading_session = session_snapshots.get(market, MarketSession.REGULAR)
+                if isinstance(trading_session, BaseException):
+                    exc = trading_session
+                    if trade.protection != "broker_stop":
+                        if not (trade.reconciliation_status or "").startswith(
+                            ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                        ):
+                            trade.reconciliation_status = "protection_session_unavailable"
+                        trade.protection_failed_at = (
+                            trade.protection_failed_at
+                            or datetime.now(UTC).replace(tzinfo=None)
                         )
-                        continue
+                    logger.warning(
+                        "monitor_session_failed", symbol=trade.symbol, error=str(exc)
+                    )
+                    continue
+                if isinstance(adapter, AlpacaAdapter):
                     if (
                         trading_session is not MarketSession.REGULAR
                         and trade.protection == "broker_stop"
@@ -826,7 +1113,9 @@ class MonitorAgent:
                 # Accounting degradation is not proof that a position vanished.
                 # Require current broker ownership/direction before any exit request.
                 try:
-                    positions = await adapter.get_positions()
+                    positions = self._snapshot_value(
+                        position_snapshots, MarketType(trade.market)
+                    )
                 except Exception as exc:  # noqa: BLE001
                     trade.reconciliation_status = "broker_data_unavailable"
                     trade.protection_failed_at = trade.protection_failed_at or datetime.now(
@@ -871,12 +1160,22 @@ class MonitorAgent:
                     restored = False
                     if restore is not None:
                         try:
-                            restored = await restore(
-                                trade.symbol,
-                                position.direction,
-                                float(position.quantity),
-                                trade.stop_loss,
-                            )
+                            if isinstance(adapter, AlpacaAdapter):
+                                restored = await restore(
+                                    trade.symbol,
+                                    position.direction,
+                                    float(position.quantity),
+                                    trade.stop_loss,
+                                    expected_entry_order_id=trade.broker_order_id or "",
+                                    session_factory=async_session,
+                                )
+                            else:
+                                restored = await restore(
+                                    trade.symbol,
+                                    position.direction,
+                                    float(position.quantity),
+                                    trade.stop_loss,
+                                )
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(
                                 "monitor_protection_upgrade_failed",
@@ -894,7 +1193,15 @@ class MonitorAgent:
                         ).replace(tzinfo=None)
 
                 try:
-                    quote = await adapter.get_quote(trade.symbol)
+                    market = MarketType(trade.market)
+                    market_error = quote_errors.get(market)
+                    if isinstance(market_error, BaseException):
+                        raise market_error
+                    if isinstance(market_error, dict) and trade.symbol.upper() in market_error:
+                        raise market_error[trade.symbol.upper()]
+                    quote = quote_snapshots.get(market, {}).get(trade.symbol.upper())
+                    if quote is None:
+                        raise RuntimeError("No usable authoritative quote in this protection pass")
                 except Exception as exc:  # noqa: BLE001
                     if trade.protection != "broker_stop":
                         if not (trade.reconciliation_status or "").startswith(
@@ -950,10 +1257,28 @@ class MonitorAgent:
                 if reason:
                     try:
                         if isinstance(adapter, AlpacaAdapter):
+                            if not trade.exit_client_order_id:
+                                trade.exit_attempt = max(0, int(trade.exit_attempt or 0)) + 1
+                                trade.exit_client_order_id = (
+                                    "aitm-"
+                                    + hashlib.sha256(
+                                        f"{trade.trace_id}:{trade.exit_attempt}".encode()
+                                    ).hexdigest()[:32]
+                                )
+                                # The exact close generation must survive a crash
+                                # before any broker request can be attempted.
+                                await session.commit()
                             close_result = await adapter.close_position(
                                 trade.symbol,
                                 expected_direction=TradeDirection(trade.direction),
                                 expected_quantity=float(position.quantity),
+                                expected_entry_order_id=trade.broker_order_id or "",
+                                expected_entry_opened_at=trade.opened_at,
+                                client_order_id=trade.exit_client_order_id,
+                                # Only an actually empty durable fence is eligible;
+                                # a newer ACTIVE generation still rejects this trade.
+                                allow_legacy_empty=True,
+                                session_factory=async_session,
                             )
                         else:
                             close_result = await adapter.close_position(trade.symbol)
@@ -969,7 +1294,13 @@ class MonitorAgent:
                         )
                         continue
                     close_status = getattr(close_result, "status", "")
-                    if close_status in {"failed", "rejected"}:
+                    if close_status in {"failed", "rejected", "canceled", "expired"}:
+                        if close_status in {"rejected", "canceled", "expired"}:
+                            # This exact generation is terminal. The next pass may
+                            # use a new client ID; ambiguous failures retain theirs.
+                            trade.exit_client_order_id = None
+                        if getattr(close_result, "filled_qty", None):
+                            exit_requested = True
                         if not (trade.reconciliation_status or "").startswith(
                             ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
                         ):

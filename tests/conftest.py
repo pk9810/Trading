@@ -1,8 +1,28 @@
+import asyncio
 from dataclasses import dataclass
 
 import pytest
 
 from src.models.schemas import MarketType
+
+
+@pytest.fixture(autouse=True)
+def isolate_default_alpaca_coordination(tmp_path, monkeypatch):
+    """Default adapter construction must never touch a real test-runner DB."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.models.db import BrokerEntryFence
+
+    path = tmp_path / "default-alpaca-fence.db"
+    sync_engine = create_engine(f"sqlite:///{path}")
+    BrokerEntryFence.__table__.create(sync_engine)
+    sync_engine.dispose()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr("src.markets.alpaca.adapter.default_session_factory", factory)
+    yield factory
+    asyncio.run(engine.dispose())
 
 
 @pytest.fixture(autouse=True)

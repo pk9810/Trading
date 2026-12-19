@@ -1,3 +1,6 @@
+from collections.abc import Mapping
+from typing import Any
+
 from src.agents.analysts.common import bar_metrics, report
 from src.models.schemas import AnalystReport, Bar
 
@@ -7,8 +10,14 @@ class QuantAnalyst:
 
     role = "quant"
 
-    def analyze(self, symbol: str, bars: list[Bar], setup: dict) -> AnalystReport:
-        m = bar_metrics(bars)
+    def analyze(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        setup: dict,
+        tape: Mapping[str, Any] | None = None,
+    ) -> AnalystReport:
+        m = bar_metrics(bars, tape=tape)
         levels = setup.get("levels") or {}
         scores = setup.get("scores") or {}
         if not m:

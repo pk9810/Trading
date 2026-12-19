@@ -7,7 +7,7 @@ from src.bus.events import EventBus
 from src.markets.errors import MarketDataUnavailable
 from src.markets.freshness import require_recent_bars
 from src.markets.registry import MarketRegistry
-from src.models.db import AgentMemo, TradeSetupRecord
+from src.models.db import AgentMemo, StageReceipt, TradeSetupRecord
 from src.models.schemas import (
     Bar,
     EventType,
@@ -61,6 +61,7 @@ class _MemoryDatabase:
     def __init__(self):
         self.records = []
         self.memos = []
+        self.receipts = []
 
     def session(self):
         return _MemorySession(self)
@@ -80,6 +81,25 @@ class _MemorySession:
     def add(self, item):
         self.pending.append(item)
 
+    async def execute(self, query):
+        params = query.compile().params
+        trace = params.get("trace_id_1")
+        stage = params.get("stage_1")
+        rows = [
+            receipt
+            for receipt in self.database.receipts
+            if receipt.trace_id == trace and receipt.stage == stage
+        ]
+
+        class Result:
+            def scalars(self):
+                return self
+
+            def first(self):
+                return rows[0] if rows else None
+
+        return Result()
+
     async def scalar(self, _query):
         return None
 
@@ -89,6 +109,8 @@ class _MemorySession:
                 self.database.records.append(item)
             elif isinstance(item, AgentMemo):
                 self.database.memos.append(item)
+            elif isinstance(item, StageReceipt):
+                self.database.receipts.append(item)
         self.pending.clear()
 
     async def rollback(self):

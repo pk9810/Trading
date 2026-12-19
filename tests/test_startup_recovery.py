@@ -11,7 +11,9 @@ from src.main import Orchestrator
 
 def _worker():
     learn = SimpleNamespace(catch_up=AsyncMock())
-    bus = SimpleNamespace(connect=AsyncMock(), consume=AsyncMock(), close=AsyncMock())
+    bus = SimpleNamespace(
+        connect=AsyncMock(), ensure_group=AsyncMock(), consume=AsyncMock(), close=AsyncMock()
+    )
     execute = SimpleNamespace(recover=AsyncMock())
     monitor = SimpleNamespace(reconcile_open_trades=AsyncMock())
     calls = {"scan": 0, "monitor": 0}
@@ -22,6 +24,12 @@ def _worker():
     async def monitor_loop():
         calls["monitor"] += 1
 
+    async def learning_loop():
+        return None
+
+    async def latency_report_loop():
+        return None
+
     worker = SimpleNamespace(
         learn=learn,
         bus=bus,
@@ -30,11 +38,17 @@ def _worker():
         monitor=monitor,
         _scan_loop=scan_loop,
         _monitor_loop=monitor_loop,
+        _learning_loop=learning_loop,
+        _latency_report_loop=latency_report_loop,
         _route_event=AsyncMock(),
+        _route_learning_event=AsyncMock(),
         _running=False,
         _consumer_task=None,
+        _learning_consumer_task=None,
         _scan_task=None,
         _monitor_task=None,
+        _learning_task=None,
+        _latency_reporter_task=None,
         _start_task=None,
         _stop_lock=asyncio.Lock(),
         _stop_requested=False,
@@ -78,10 +92,11 @@ async def test_learning_catch_up_failure_does_not_block_recovery_or_monitor_task
     assert worker.bus.connect.await_count == 1
     assert worker.execute.recover.await_count == 1
     assert worker.monitor.reconcile_open_trades.await_count == 1
-    assert worker.bus.consume.await_count == 1
+    assert worker.bus.consume.await_count == 2
+    assert worker.bus.ensure_group.await_count == 1
     assert calls == {"scan": 1, "monitor": 1}
     assert worker._running is True
-    assert len(tasks) == 3
+    assert len(tasks) == 6
     assert all(task.done() and not task.cancelled() for task in tasks)
 
 
@@ -104,7 +119,7 @@ async def test_rule_restore_failure_isolated_from_recovery_and_protection(monkey
     assert worker.execute.recover.await_count == 1
     assert worker.monitor.reconcile_open_trades.await_count == 1
     assert calls == {"scan": 1, "monitor": 1}
-    assert len(tasks) == 3
+    assert len(tasks) == 6
     assert all(task.done() for task in tasks)
 
 
@@ -162,7 +177,7 @@ async def test_start_retains_tasks_and_stop_awaits_consumer_before_redis_close(
     consume_cancelled = asyncio.Event()
     close_order = []
 
-    async def consume(_consumer_name, _handler):
+    async def consume(_consumer_name, _handler, **_kwargs):
         consume_started.set()
         try:
             await asyncio.Event().wait()
@@ -173,6 +188,7 @@ async def test_start_retains_tasks_and_stop_awaits_consumer_before_redis_close(
 
     def close_bus():
         assert worker._consumer_task.done()
+        assert worker._latency_reporter_task.done()
         assert consume_cancelled.is_set()
         close_order.append("redis")
 
@@ -326,7 +342,7 @@ async def test_consumer_failure_cancels_siblings_and_cleans_up_before_raising(
         finally:
             siblings_cancelled.append("monitor")
 
-    async def failed_consume(_consumer_name, _handler):
+    async def failed_consume(_consumer_name, _handler, **_kwargs):
         await asyncio.wait_for(scan_started.wait(), timeout=1)
         await asyncio.wait_for(monitor_started.wait(), timeout=1)
         raise RuntimeError("consumer failed")
