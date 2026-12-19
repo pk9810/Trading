@@ -44,8 +44,10 @@ RECOVERABLE_INTENT_STATUSES = (
     "submitting",
     "uncertain",
     "fill_received",
+    "protection_failed",
 )
 PROTECTION_CONFIRMATION_ATTEMPTS = 3
+CLEANUP_RETRY_STATUSES = {"failed", "rejected", "canceled", "expired"}
 PROTECTION_CONFIRMATION_INTERVAL_SECONDS = 0.5
 
 
@@ -655,11 +657,14 @@ class ExecuteAgent:
                 if attempt + 1 < PROTECTION_CONFIRMATION_ATTEMPTS:
                     await asyncio.sleep(PROTECTION_CONFIRMATION_INTERVAL_SECONDS)
 
-        all_ok = protection_ok and execution_ok
+        recovery_rejected = intent.status == "protection_failed"
+        all_ok = protection_ok and execution_ok and not recovery_rejected
         if not execution_ok:
             failure = "execution_price_limit_exceeded" if not price_ok else "fill_risk_limit_exceeded"
         elif not protection_ok:
             failure = "protection_or_levels_failed"
+        elif recovery_rejected:
+            failure = intent.error or "entry_recovery_rejected"
         else:
             failure = None
         now = datetime.now(UTC).replace(tzinfo=None)
@@ -670,18 +675,84 @@ class ExecuteAgent:
                 stored_intent = await db.scalar(
                     select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
                 )
+                rejected_entry = trade.close_reason == "execution_risk_failed" or (
+                    recovery_rejected and trade.status == "reconcile"
+                )
                 if stored_intent:
-                    stored_intent.status = trade.status if all_ok else "protection_failed"
+                    if rejected_entry:
+                        stored_intent.status = (
+                            "cleanup_complete" if trade.status == "closed" else "protection_failed"
+                        )
+                    else:
+                        # Reprocessing an accepted trade is publication recovery,
+                        # never a new entry-risk decision or a reason to liquidate it.
+                        stored_intent.status = trade.status
                     stored_intent.broker_order_id = result.order_id
                 await db.commit()
-                # Exact broker ownership is already durable. Informational event
-                # delivery is retried without reopening execution uncertainty.
                 await resolve_incident(
                     f"execution:{intent.trace_id}", session_factory=async_session
                 )
-                if trade.status == "open" and all_ok:
-                    await self._publish_trade_opened(event, intent, trade)
-                return trade.status == "open"
+                if rejected_entry and trade.status == "closed":
+                    # Terminal cleanup must not recreate incidents on later cycles.
+                    await resolve_incident(
+                        f"entry_risk:{intent.trace_id}", session_factory=async_session
+                    )
+                    await resolve_incident(
+                        f"protection:{intent.trace_id}", session_factory=async_session
+                    )
+                    return False
+                if not rejected_entry:
+                    if trade.status == "open":
+                        # Exact broker ownership is already durable. Informational
+                        # event delivery is independent of transient protection reads.
+                        await self._publish_trade_opened(event, intent, trade)
+                        return True
+                    return False
+
+                reconciliation = trade.reconciliation_status or ""
+                cleanup_status = (
+                    reconciliation.removeprefix("entry_cleanup_")
+                    if reconciliation.startswith("entry_cleanup_")
+                    else None
+                )
+                retry_cleanup = cleanup_status is None or cleanup_status in CLEANUP_RETRY_STATUSES
+                known_failures = {
+                    "execution_price_limit_exceeded",
+                    "fill_risk_limit_exceeded",
+                    "protection_or_levels_failed",
+                }
+                rejection_failure = (
+                    intent.error
+                    if intent.error in known_failures
+                    else reconciliation if reconciliation in known_failures else failure
+                ) or "entry_validation_failed"
+                protection_rejected = rejection_failure == "protection_or_levels_failed" or (
+                    rejection_failure == "entry_validation_failed"
+                    and trade.protection == "unresolved"
+                )
+                await record_incident(
+                    (
+                        f"protection:{intent.trace_id}"
+                        if protection_rejected
+                        else f"entry_risk:{intent.trace_id}"
+                    ),
+                    intent.symbol,
+                    intent.market,
+                    "protection" if protection_rejected else "entry_risk",
+                    rejection_failure,
+                    session_factory=async_session,
+                )
+                if retry_cleanup:
+                    await self._request_owned_close(
+                        intent, adapter, result, rejection_failure
+                    )
+                else:
+                    logger.info(
+                        "owned_entry_cleanup_already_requested",
+                        symbol=intent.symbol,
+                        status=cleanup_status,
+                    )
+                return False
 
             trade = TradeRecord(
                 trace_id=event.trace_id,
@@ -894,11 +965,35 @@ class ExecuteAgent:
                     "cleanup": cleanup.model_dump(mode="json"),
                     "reason": reason,
                 }
+                if cleanup.status in {"filled", "closed"}:
+                    # A confirmed terminal cleanup leaves recovery permanently;
+                    # the monitor still reconciles actual exit fills and incidents.
+                    stored_intent.status = "cleanup_complete"
             await db.commit()
         return cleanup.status in {"filled", "closed"}
 
+    async def _resolve_closed_cleanup_incidents(self) -> None:
+        """Finish DB-only cleanup reconciliation without another broker request."""
+        async with async_session() as db:
+            rows = await db.execute(
+                select(TradeRecord.trace_id)
+                .join(ExecutionIntent, ExecutionIntent.trace_id == TradeRecord.trace_id)
+                .where(
+                    ExecutionIntent.status == "cleanup_complete",
+                    TradeRecord.status == "closed",
+                    TradeRecord.close_reason == "execution_risk_failed",
+                )
+            )
+            trace_ids = list(rows.scalars().all())
+        for trace_id in trace_ids:
+            # The closed trade is committed evidence that broker-fill reconciliation
+            # finished. A crash before the following incident writes is recoverable.
+            for prefix in ("execution", "entry_risk", "protection"):
+                await resolve_incident(f"{prefix}:{trace_id}", session_factory=async_session)
+
     async def recover(self) -> int:
         """Recover exact client orders; never resubmit or flatten a whole symbol."""
+        await self._resolve_closed_cleanup_incidents()
         recovered = 0
         async with async_session() as db:
             rows = await db.execute(
@@ -973,11 +1068,17 @@ class ExecuteAgent:
                                 "Exact entry filled, but another active trade owns the symbol",
                             )
                             continue
+                    recovery_status = (
+                        "protection_failed"
+                        if intent.status == "protection_failed"
+                        else "fill_received"
+                    )
                     await self._set_intent_status(
                         intent,
-                        "fill_received",
+                        recovery_status,
                         result=result.model_dump(mode="json"),
                         broker_order_id=result.order_id,
+                        error=intent.error if recovery_status == "protection_failed" else None,
                     )
                     if await self._record_fill(intent, result):
                         recovered += 1

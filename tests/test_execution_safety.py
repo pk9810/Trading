@@ -547,6 +547,144 @@ async def _no_sleep(_seconds):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reconciliation",
+    [
+        "execution_price_limit_exceeded",
+        "entry_cleanup_failed",
+        "protection_or_levels_failed",
+    ],
+)
+async def test_rejected_entry_cleanup_recovers_without_duplicate_close(
+    database, monkeypatch, reconciliation
+):
+    event = _event()
+    protection_failure = reconciliation == "protection_or_levels_failed"
+    result = _filled(price=100.25 if protection_failure else 102)
+    intent = _intent(event, "protection_failed")
+    trade = _trade(
+        "trace-1", protection="unresolved" if protection_failure else "broker_stop"
+    )
+    trade.status = "reconcile"
+    trade.entry_price = result.filled_price
+    trade.stop_loss = 95.05 if protection_failure else 96.90
+    trade.target_price = 110.75 if protection_failure else 112.65
+    trade.reconciliation_status = reconciliation
+    trade.close_reason = "execution_risk_failed"
+    # Simulate a crash after the trade/intent commit but before the separate
+    # incident write, or an unsuccessful first owned-cleanup request.
+    await _seed(database, intent, trade, _reservation())
+    broker = _Broker(
+        recovered_order={
+            "id": result.order_id,
+            "status": "filled",
+            "filled_qty": str(result.filled_qty),
+            "filled_avg_price": str(result.filled_price),
+            "filled_at": result.filled_at.isoformat(),
+        }
+    )
+    broker.positions = [_position()]
+    broker.fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": result.filled_qty,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    agent = _agent(broker, monkeypatch)
+
+    await agent.recover()
+
+    # Even a protection-only rejection remains rejected when the stop later
+    # becomes available; recovery must not convert it into an accepted trade.
+    assert broker.closed == ["AAPL"]
+    assert broker.recovery_ids == [intent.client_order_id]
+
+    # A terminal cleanup result is durable evidence not to submit another close.
+    await agent.recover()
+
+    assert broker.closed == ["AAPL"]
+    assert broker.recovery_ids == [intent.client_order_id]
+    incident_key = f"{'protection' if protection_failure else 'entry_risk'}:trace-1"
+    async with database.session() as session:
+        persisted_trade = await session.scalar(select(TradeRecord))
+        persisted_intent = await session.scalar(select(ExecutionIntent))
+        persisted_incident = await session.scalar(
+            select(RecoveryIncident).where(RecoveryIncident.incident_key == incident_key)
+        )
+        assert persisted_trade.reconciliation_status == "entry_cleanup_filled"
+        assert persisted_intent.status == "cleanup_complete"
+        assert persisted_incident.status == "open"
+
+        # Simulate a crash after broker-fill reconciliation commits the closed
+        # trade but before its separate incident-resolution write.
+        persisted_trade.status = "closed"
+        await session.commit()
+    broker.positions = []
+    await agent.recover()
+
+    async with database.session() as session:
+        persisted_intent = await session.scalar(select(ExecutionIntent))
+        persisted_incident = await session.scalar(
+            select(RecoveryIncident).where(RecoveryIncident.incident_key == incident_key)
+        )
+        assert persisted_intent.status == "cleanup_complete"
+        assert persisted_incident.status == "resolved"
+    assert broker.closed == ["AAPL"]
+    assert broker.recovery_ids == [intent.client_order_id]
+
+
+@pytest.mark.asyncio
+async def test_open_trade_publication_recovery_never_requests_entry_cleanup(
+    database, monkeypatch
+):
+    event = _event()
+    result = _filled()
+    intent = _intent(event, "fill_received")
+    trade = _trade("trace-1")
+    await _seed(database, intent, trade, _reservation())
+    broker = _Broker(
+        recovered_order={
+            "id": result.order_id,
+            "status": "filled",
+            "filled_qty": str(result.filled_qty),
+            "filled_avg_price": str(result.filled_price),
+            "filled_at": result.filled_at.isoformat(),
+        },
+        protection=False,
+    )
+    broker.positions = [_position()]
+    broker.fills = [
+        {
+            "id": "entry-fill",
+            "order_id": result.order_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "qty": result.filled_qty,
+            "price": result.filled_price,
+            "time": result.filled_at,
+        }
+    ]
+    agent = _agent(broker, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.asyncio.sleep", _no_sleep)
+
+    await agent.recover()
+
+    assert broker.closed == []
+    async with database.session() as session:
+        persisted_trade = await session.scalar(select(TradeRecord))
+        persisted_intent = await session.scalar(select(ExecutionIntent))
+        incidents = list((await session.execute(select(RecoveryIncident))).scalars().all())
+        assert persisted_trade.status == "open"
+        assert persisted_intent.status == "open"
+        assert incidents == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["none", "fees", "fills", "wide", "stale"])
 async def test_software_stop_survives_accounting_outages_but_not_bad_quotes(
     database, monkeypatch, failure
