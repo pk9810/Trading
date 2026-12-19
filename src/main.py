@@ -1,26 +1,43 @@
 import asyncio
 import signal
 
+from sqlalchemy import select
+
 from src.agents.analysts import AnalystPanel
 from src.agents.analyze import AnalyzeAgent
 from src.agents.backtest import BacktestAgent
 from src.agents.execute import ExecuteAgent
-from src.agents.learn import LearnAgent
+from src.agents.learn import LearnAgent, SQLAlchemyLearningCursor
 from src.agents.monitor import MonitorAgent
 from src.agents.research import ResearchAgent
 from src.agents.risk import RiskAgent
-from src.bus.events import EventBus
+from src.bus.events import STREAM_KEY, EventBus
 from src.committee.deliberate import InvestmentCommittee
 from src.config import settings
 from src.logging_config import logger
+from src.markets.alpaca.stream import AlpacaMarketDataStream, StreamWakeup
 from src.markets.registry import MarketRegistry
-from src.models.db import init_db
+from src.models.db import TradeRecord, async_session, init_db
 from src.models.schemas import (
     EventType,
     TradeEvent,
 )
+from src.observability import latency_metrics
+from src.observability.bus import LatencyEventObserver
 
 ORCHESTRATOR_SHUTDOWN_TIMEOUT = 5.0
+LEARNING_CONSUMER_GROUP = "ai_trader_learning"
+LATENCY_REPORT_INTERVAL_SECONDS = 5.0
+PIPELINE_HANDLED_EVENT_TYPES = frozenset(
+    {
+        EventType.CANDIDATE_FOUND,
+        EventType.SETUP_SCORED,
+        EventType.ANALYSTS_READY,
+        EventType.BACKTEST_PASSED,
+        EventType.RISK_APPROVED,
+        EventType.COMMITTEE_GO,
+    }
+)
 
 
 async def _wait_for_tasks(tasks: list[asyncio.Task]) -> bool:
@@ -42,7 +59,9 @@ class Orchestrator:
 
     def __init__(self) -> None:
         self.registry = MarketRegistry()
-        self.bus = EventBus()
+        self.bus = EventBus(
+            observer=LatencyEventObserver(include_event_types=PIPELINE_HANDLED_EVENT_TYPES)
+        )
         self.research = ResearchAgent(self.registry, self.bus)
         self.analyze = AnalyzeAgent(self.registry, self.bus)
         self.analysts = AnalystPanel(self.registry, self.bus)
@@ -50,13 +69,18 @@ class Orchestrator:
         self.risk = RiskAgent(self.registry, self.bus)
         self.committee = InvestmentCommittee(self.bus)
         self.execute = ExecuteAgent(self.registry, self.bus)
-        self.monitor = MonitorAgent(self.registry, self.bus)
-        self.learn = LearnAgent(self.bus)
+        self.monitor = MonitorAgent(self.registry, self.bus, batch_reads=True)
+        self.learn = LearnAgent(self.bus, change_cursor=SQLAlchemyLearningCursor())
+        self.stream = AlpacaMarketDataStream(on_wakeup=self._stream_wakeup)
         self._running = False
         self._consumer_task: asyncio.Task | None = None
+        self._learning_consumer_task: asyncio.Task | None = None
         self._scan_task: asyncio.Task | None = None
         self._monitor_task: asyncio.Task | None = None
+        self._learning_task: asyncio.Task | None = None
+        self._latency_reporter_task: asyncio.Task | None = None
         self._start_task: asyncio.Task | None = None
+        self._protection_wakeup = asyncio.Event()
         self._stop_lock = asyncio.Lock()
         self._stop_requested = False
         self._started_once = False
@@ -90,6 +114,10 @@ class Orchestrator:
             self._ensure_start_allowed()
             await self.bus.connect()
             self._ensure_start_allowed()
+            # The independent learning group must exist before recovery or scans
+            # can publish and before acknowledged-history trimming can run.
+            await self.bus.ensure_group(LEARNING_CONSUMER_GROUP, stream_key=STREAM_KEY)
+            self._ensure_start_allowed()
             # Resolve durable pre-submission intents before consuming new events.
             # A recovery outage must not disable broker-position monitoring.
             try:
@@ -102,21 +130,51 @@ class Orchestrator:
             except Exception as exc:  # noqa: BLE001
                 logger.error("startup_reconciliation_failed", error=str(exc))
             self._ensure_start_allowed()
+            if settings.alpaca_stream_enabled:
+                try:
+                    await self._refresh_stream_watchlist()
+                    await self.stream.start()
+                except Exception as exc:  # noqa: BLE001
+                    # Streaming is only an optimization. Polling remains the
+                    # authoritative protection path when startup cannot connect.
+                    logger.error("stream_startup_failed", error=str(exc)[:300])
+            self._ensure_start_allowed()
 
             # No await occurs between this final check and task retention. A
             # concurrent stop therefore sees either no running state or all tasks.
             self._running = True
             logger.info("orchestrator_started", mode=settings.trading_mode)
             self._consumer_task = asyncio.create_task(
-                self.bus.consume("worker-1", self._route_event)
+                self.bus.consume(
+                    "worker-1",
+                    self._route_event,
+                    max_concurrency=settings.event_handler_max_concurrency,
+                )
+            )
+            self._learning_consumer_task = asyncio.create_task(
+                self.bus.consume(
+                    "learner-1",
+                    self._route_learning_event,
+                    max_concurrency=settings.learning_handler_max_concurrency,
+                    stream_key=STREAM_KEY,
+                    group_name=LEARNING_CONSUMER_GROUP,
+                    observer=LatencyEventObserver(
+                        include_event_types={EventType.TRADE_CLOSED}
+                    ),
+                )
             )
             self._scan_task = asyncio.create_task(self._scan_loop())
             self._monitor_task = asyncio.create_task(self._monitor_loop())
+            self._learning_task = asyncio.create_task(self._learning_loop())
+            self._latency_reporter_task = asyncio.create_task(self._latency_report_loop())
 
             await asyncio.gather(
                 self._consumer_task,
+                self._learning_consumer_task,
                 self._scan_task,
                 self._monitor_task,
+                self._learning_task,
+                self._latency_reporter_task,
             )
         except asyncio.CancelledError:
             logger.info("orchestrator_stopping")
@@ -144,7 +202,17 @@ class Orchestrator:
             current = asyncio.current_task()
             start_task = self._start_task
             consumer = self._consumer_task
-            others = [task for task in (self._scan_task, self._monitor_task) if task is not None]
+            others = [
+                task
+                for task in (
+                    getattr(self, "_learning_consumer_task", None),
+                    self._scan_task,
+                    self._monitor_task,
+                    getattr(self, "_learning_task", None),
+                    getattr(self, "_latency_reporter_task", None),
+                )
+                if task is not None
+            ]
             tasks = [start_task, consumer, *others]
             tasks = [task for task in tasks if task is not None and task is not current]
             for task in tasks:
@@ -159,6 +227,9 @@ class Orchestrator:
                 # A later stop may retry. Never report completion while startup or
                 # a consumer can still run; process exit is the final boundary.
                 return
+            stream = getattr(self, "stream", None)
+            if stream is not None:
+                await stream.close()
             await self.bus.close()
             await self.registry.close_all()
             self._stopped = True
@@ -177,8 +248,9 @@ class Orchestrator:
                 await self.committee.handle(event)
             elif event.event_type == EventType.COMMITTEE_GO:
                 await self.execute.handle(event)
-            elif event.event_type == EventType.TRADE_CLOSED:
-                await self.learn.handle(event)
+            # TRADE_CLOSED is acknowledged by the pipeline group without doing
+            # model/database learning work. Its independent durable group below
+            # owns that slower, isolated failure domain.
         except Exception as e:
             logger.error(
                 "route_error",
@@ -190,18 +262,66 @@ class Orchestrator:
             # publication fails. Logging is not acknowledgement-safe handling.
             raise
 
+    async def _route_learning_event(self, event: TradeEvent) -> None:
+        if event.event_type == EventType.TRADE_CLOSED:
+            # Receipts and adaptive snapshots make this redelivery-safe. Every
+            # other event is only retained for this independent group's cursor.
+            await self.learn.handle(event)
+
     async def _scan_loop(self) -> None:
         while self._running:
+            latency_metrics.scheduler_tick("scan", expected_interval_seconds=settings.scan_interval)
             try:
                 await self.research.run_scan()
             except Exception as e:  # noqa: BLE001
                 logger.error("scan_loop_error", error=str(e))
             await asyncio.sleep(settings.scan_interval)
 
+    async def _stream_wakeup(self, wakeup: StreamWakeup) -> None:
+        """Coalesce validated hints into an authoritative monitor pass only."""
+        if not self._running or not isinstance(wakeup, StreamWakeup):
+            return
+        # Do not use the hinted price to authorize anything. MonitorAgent fetches
+        # fresh positions/quotes and repeats all session/risk/protection checks.
+        self._protection_wakeup.set()
+
+    async def _refresh_stream_watchlist(self) -> None:
+        if not settings.alpaca_stream_enabled:
+            return
+        async with async_session() as session:
+            rows = await session.execute(
+                select(TradeRecord.symbol)
+                .where(
+                    TradeRecord.market == "us_equity",
+                    TradeRecord.status.in_(("open", "reconcile")),
+                )
+                .order_by(TradeRecord.id.asc())
+                .limit(settings.alpaca_stream_max_symbols)
+            )
+            symbols = list(rows.scalars().all())
+        await self.stream.update_watchlist(symbols)
+
+    async def _wait_for_protection_wakeup(self) -> None:
+        try:
+            await asyncio.wait_for(
+                self._protection_wakeup.wait(), timeout=settings.monitor_interval
+            )
+        except TimeoutError:
+            return
+        # The websocket dispatcher is serial and bounded. A short coalescing delay
+        # avoids running one full broker pass per quote during an active burst.
+        await asyncio.sleep(settings.alpaca_stream_wakeup_debounce_seconds)
+
     async def _monitor_loop(self) -> None:
         while self._running:
-            # Recovery, protection, circuit breakers, and learning have isolated
-            # failure domains: one unavailable dependency cannot silence the rest.
+            # Clear before, not after, the pass: a hint arriving during broker I/O
+            # must schedule another authoritative pass rather than be lost.
+            self._protection_wakeup.clear()
+            latency_metrics.scheduler_tick(
+                "protection", expected_interval_seconds=settings.monitor_interval
+            )
+            # Recovery, protection, and circuit breakers have isolated failure
+            # domains. Learning has its own consumer and scheduler entirely.
             try:
                 await self.execute.recover()
             except Exception as exc:  # noqa: BLE001
@@ -216,11 +336,38 @@ class Orchestrator:
                     await risk.refresh_entry_circuit_breakers()
             except Exception as exc:  # noqa: BLE001
                 logger.error("risk_circuit_loop_error", error=str(exc))
+            if settings.alpaca_stream_enabled:
+                try:
+                    await self._refresh_stream_watchlist()
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("stream_watchlist_error", error=str(exc)[:300])
+            await self._wait_for_protection_wakeup()
+
+    async def _latency_report_loop(self) -> None:
+        """Publish aggregate worker telemetry off the event-handler hot path."""
+        while self._running:
+            try:
+                await self.bus.publish_latency_snapshot(
+                    latency_metrics.snapshot(include_records=False)
+                )
+            except Exception as exc:  # noqa: BLE001
+                # Observability is best-effort and has its own failure domain.
+                # Log only the class, never a provider/client exception message.
+                logger.warning("latency_report_failed", error=type(exc).__name__)
+            await asyncio.sleep(LATENCY_REPORT_INTERVAL_SECONDS)
+
+    async def _learning_loop(self) -> None:
+        while self._running:
+            await asyncio.sleep(settings.monitor_interval)
+            if not self._running:
+                break
+            latency_metrics.scheduler_tick(
+                "learning", expected_interval_seconds=settings.monitor_interval
+            )
             try:
                 await self.learn.catch_up()
             except Exception as exc:  # noqa: BLE001
                 logger.error("learn_loop_error", error=str(exc))
-            await asyncio.sleep(settings.monitor_interval)
 
 
 async def main() -> None:

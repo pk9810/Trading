@@ -1,3 +1,4 @@
+import asyncio
 import math
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -5,12 +6,17 @@ from datetime import UTC, datetime
 from sqlalchemy import and_, func, or_, select, text, update
 
 from src.agents.safety import entry_halt_state, refresh_entry_halt_state, unresolved_incidents
+from src.agents.stage_receipts import (
+    add_stage_receipt,
+    load_stage_receipt,
+    new_stage_receipt,
+)
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
 from src.markets.alpaca.sessions import NY_TZ
 from src.markets.registry import MarketRegistry
-from src.models.db import AgentMemo, ExecutionIntent, RiskReservation, async_session
+from src.models.db import AgentMemo, ExecutionIntent, RiskReservation, StageReceipt, async_session
 from src.models.schemas import EventType, PipelineStage, RiskAssessment, TradeEvent
 
 _UNKNOWN_SECTORS = {"other", "unknown", "unavailable"}
@@ -134,6 +140,22 @@ class RiskAgent:
         if event.event_type != EventType.BACKTEST_PASSED:
             return
 
+        receipt = await load_stage_receipt(
+            event.trace_id, PipelineStage.RISK, session_factory=async_session
+        )
+        if receipt is not None:
+            await publish_stage_event(
+                self.bus,
+                trace_id=receipt.trace_id,
+                event_type=EventType(receipt.event_type),
+                stage=receipt.stage,
+                symbol=receipt.symbol,
+                market=receipt.market,
+                payload=receipt.payload or {},
+                memo=receipt.memo or "",
+            )
+            return
+
         setup = event.payload.get("setup", {})
         levels = setup.get("levels", {})
         entry = levels.get("entry", 0)
@@ -145,8 +167,10 @@ class RiskAgent:
         circuit = {"halted": True, "reasons": ["risk_state_unavailable"]}
         incidents = []
         try:
-            equity = await adapter.get_equity()
-            positions = await adapter.get_positions()
+            equity, positions = await asyncio.gather(
+                adapter.get_equity(),
+                adapter.get_positions(),
+            )
             self.daily_risk_used = await self._load_daily_risk_used()
             async with async_session() as session:
                 circuit = await entry_halt_state(equity, session)
@@ -154,15 +178,53 @@ class RiskAgent:
                 await session.commit()
         except Exception as exc:  # noqa: BLE001
             logger.error("risk_state_unavailable", symbol=event.symbol, error=str(exc))
+            memo_text = "Risk Engine: REJECTED. Authoritative broker/risk state unavailable."
+            payload = {"violations": ["Authoritative broker/risk state unavailable"]}
+            try:
+                async with async_session() as session, session.begin():
+                    # Broker-state failures race normal approvals too. Serialize on
+                    # the reservation lock and recheck before adding either row so a
+                    # winning approval/rejection is the only receipt ever published.
+                    await self._lock_daily_risk(session)
+                    result = await session.execute(
+                        select(StageReceipt).where(
+                            StageReceipt.trace_id == event.trace_id,
+                            StageReceipt.stage == PipelineStage.RISK.value,
+                        )
+                    )
+                    receipt = result.scalars().first()
+                    if receipt is None:
+                        memo = AgentMemo(
+                            trace_id=event.trace_id,
+                            stage=PipelineStage.RISK.value,
+                            symbol=event.symbol,
+                            market=event.market.value,
+                            memo=memo_text,
+                            payload=payload,
+                        )
+                        receipt, _created = await add_stage_receipt(
+                            session,
+                            new_stage_receipt(
+                                event,
+                                stage=PipelineStage.RISK,
+                                event_type=EventType.RISK_REJECTED,
+                                payload=payload,
+                                memo=memo_text,
+                            ),
+                            records=[memo],
+                        )
+            except Exception:
+                logger.exception("risk_rejection_commit_failed", symbol=event.symbol)
+                raise
             await publish_stage_event(
                 self.bus,
-                trace_id=event.trace_id,
-                event_type=EventType.RISK_REJECTED,
-                stage=PipelineStage.RISK.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                payload={"violations": ["Authoritative broker/risk state unavailable"]},
-                memo="Risk Engine: REJECTED. Authoritative broker/risk state unavailable.",
+                trace_id=receipt.trace_id,
+                event_type=EventType(receipt.event_type),
+                stage=receipt.stage,
+                symbol=receipt.symbol,
+                market=receipt.market,
+                payload=receipt.payload or {},
+                memo=receipt.memo or "",
             )
             return
 
@@ -185,62 +247,88 @@ class RiskAgent:
             assessment.approved = False
             assessment.violations.extend(account_violations)
             assessment.memo = "Risk Engine: REJECTED. " + "; ".join(assessment.violations)
-        if assessment.approved:
-            reserved = await self._reserve_daily_risk(event, assessment)
-            if not reserved:
-                assessment.approved = False
-                assessment.violations.append("Daily risk reservation could not be committed")
-                assessment.memo = (
-                    "Risk Engine: REJECTED. Daily risk reservation could not be committed."
+        try:
+            async with async_session() as session, session.begin():
+                await self._lock_daily_risk(session)
+                # A competing worker may have committed a terminal rejection while
+                # this delivery was calculating. Recheck under the reservation lock
+                # before creating any new durable risk consumption.
+                result = await session.execute(
+                    select(StageReceipt).where(
+                        StageReceipt.trace_id == event.trace_id,
+                        StageReceipt.stage == PipelineStage.RISK.value,
+                    )
                 )
+                receipt = result.scalars().first()
+                if receipt is None:
+                    if assessment.approved:
+                        reserved = await self._reserve_daily_risk_in_session(
+                            session, event, assessment
+                        )
+                        if not reserved:
+                            assessment.approved = False
+                            assessment.violations.append(
+                                "Daily risk reservation could not be committed"
+                            )
+                            assessment.memo = (
+                                "Risk Engine: REJECTED. Daily risk reservation could not be committed."
+                            )
 
-        async with async_session() as session:
-            memo = AgentMemo(
-                trace_id=event.trace_id,
-                stage=PipelineStage.RISK.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                memo=assessment.memo,
-                payload=assessment.model_dump(),
-            )
-            session.add(memo)
-            await session.commit()
-
-        if assessment.approved:
-            await publish_stage_event(
-                self.bus,
-                trace_id=event.trace_id,
-                event_type=EventType.RISK_APPROVED,
-                stage=PipelineStage.RISK.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                payload={
-                    "risk": assessment.model_dump(),
-                    "setup": setup,
-                    "equity": equity,
-                    "total_score": event.payload.get("total_score", 0),
-                    "analysts": event.payload.get("analysts"),
-                    "backtest": event.payload.get("backtest"),
-                },
-                memo=assessment.memo,
-            )
-        else:
-            await publish_stage_event(
-                self.bus,
-                trace_id=event.trace_id,
-                event_type=EventType.RISK_REJECTED,
-                stage=PipelineStage.RISK.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                payload={"risk": assessment.model_dump(), "violations": assessment.violations},
-                memo=assessment.memo,
-            )
-
+                    event_type = (
+                        EventType.RISK_APPROVED if assessment.approved else EventType.RISK_REJECTED
+                    )
+                    payload = (
+                        {
+                            "risk": assessment.model_dump(),
+                            "setup": setup,
+                            "equity": equity,
+                            "total_score": event.payload.get("total_score", 0),
+                            "analysts": event.payload.get("analysts"),
+                            "backtest": event.payload.get("backtest"),
+                        }
+                        if assessment.approved
+                        else {"risk": assessment.model_dump(), "violations": assessment.violations}
+                    )
+                    memo = AgentMemo(
+                        trace_id=event.trace_id,
+                        stage=PipelineStage.RISK.value,
+                        symbol=event.symbol,
+                        market=event.market.value,
+                        memo=assessment.memo,
+                        payload=assessment.model_dump(),
+                    )
+                    receipt, _created = await add_stage_receipt(
+                        session,
+                        new_stage_receipt(
+                            event,
+                            stage=PipelineStage.RISK,
+                            event_type=event_type,
+                            payload=payload,
+                            memo=assessment.memo,
+                        ),
+                        records=[memo],
+                    )
+                # The surrounding transaction commits the reservation, memo, and
+                # exact handoff together. No publication occurs before that commit.
+        except Exception:
+            logger.exception("risk_receipt_commit_failed", symbol=event.symbol)
+            raise
+        await publish_stage_event(
+            self.bus,
+            trace_id=receipt.trace_id,
+            event_type=EventType(receipt.event_type),
+            stage=receipt.stage,
+            symbol=receipt.symbol,
+            market=receipt.market,
+            payload=receipt.payload or {},
+            memo=receipt.memo or "",
+        )
+        persisted = (receipt.payload or {}).get("risk") or assessment.model_dump()
         logger.info(
             "risk_assessment",
             symbol=event.symbol,
-            approved=assessment.approved,
-            violations=assessment.violations,
+            approved=persisted.get("approved", False),
+            violations=persisted.get("violations", []),
         )
 
     @staticmethod
@@ -260,79 +348,95 @@ class RiskAgent:
             )
             return float(value or 0.0)
 
+    @staticmethod
+    async def _lock_daily_risk(session) -> None:
+        if session.bind and session.bind.dialect.name == "postgresql":
+            # Serializes reservations across processes without exposing the
+            # database or relying on an in-memory worker singleton.
+            await session.execute(text("SELECT pg_advisory_xact_lock(741852963)"))
+        elif session.bind and session.bind.dialect.name == "sqlite":
+            # Concurrent handlers require a write transaction before reading the
+            # daily total. SQLAlchemy's SQLite dialect accepts this explicit BEGIN
+            # as the transaction's first statement.
+            await session.execute(text("BEGIN IMMEDIATE"))
+
     async def _reserve_daily_risk(self, event: TradeEvent, assessment: RiskAssessment) -> bool:
+        """Compatibility wrapper owning a standalone reservation transaction."""
         try:
             async with async_session() as session, session.begin():
-                if session.bind and session.bind.dialect.name == "postgresql":
-                    # Serializes reservations across processes without exposing
-                    # the database or relying on an in-memory worker singleton.
-                    await session.execute(text("SELECT pg_advisory_xact_lock(741852963)"))
-                existing = await session.scalar(
-                    select(RiskReservation).where(RiskReservation.trace_id == event.trace_id)
-                )
-                if existing:
-                    self.daily_risk_used = float(
-                        await session.scalar(
-                            select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
-                                RiskReservation.trade_date == self._trade_date(),
-                                RiskReservation.status == "reserved",
-                            )
-                        )
-                        or 0.0
-                    )
-                    persisted = (existing.risk_pct, existing.risk_amount, existing.position_size)
-                    if (
-                        existing.status != "reserved"
-                        or existing.trade_date != self._trade_date()
-                        or existing.symbol.upper() != event.symbol.upper()
-                        or any(
-                            isinstance(value, bool)
-                            or not isinstance(value, (int, float))
-                            or not math.isfinite(value)
-                            or value <= 0
-                            for value in persisted
-                        )
-                    ):
-                        # Legacy rows without an exact quantity cannot authorize a
-                        # retry whose newly calculated size might be larger.
-                        return False
-                    assessment.position_size = float(existing.position_size)
-                    assessment.risk_pct = float(existing.risk_pct)
-                    assessment.risk_amount = float(existing.risk_amount)
-                    assessment.memo = (
-                        "Risk Engine: APPROVED_FOR_SIMULATION. Reused persisted reservation: "
-                        f"Size={assessment.position_size:.2f}, "
-                        f"Risk={assessment.risk_pct:.2%}, "
-                        f"Amount=${assessment.risk_amount:.2f}."
-                    )
-                    return True
-                used = float(
-                    await session.scalar(
-                        select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
-                            RiskReservation.trade_date == self._trade_date(),
-                            RiskReservation.status == "reserved",
-                        )
-                    )
-                    or 0.0
-                )
-                if used + assessment.risk_pct > settings.daily_risk_limit + 1e-12:
-                    self.daily_risk_used = used
-                    return False
-                session.add(
-                    RiskReservation(
-                        trace_id=event.trace_id,
-                        symbol=event.symbol,
-                        trade_date=self._trade_date(),
-                        risk_pct=assessment.risk_pct,
-                        risk_amount=assessment.risk_amount,
-                        position_size=assessment.position_size,
-                    )
-                )
-                self.daily_risk_used = used + assessment.risk_pct
-            return True
+                await self._lock_daily_risk(session)
+                return await self._reserve_daily_risk_in_session(session, event, assessment)
         except Exception as exc:  # noqa: BLE001
             logger.error("daily_risk_reservation_failed", symbol=event.symbol, error=str(exc))
             return False
+
+    async def _reserve_daily_risk_in_session(
+        self, session, event: TradeEvent, assessment: RiskAssessment
+    ) -> bool:
+        """Reserve inside a caller-owned locked transaction without committing."""
+        existing = await session.scalar(
+            select(RiskReservation).where(RiskReservation.trace_id == event.trace_id)
+        )
+        if existing:
+            self.daily_risk_used = float(
+                await session.scalar(
+                    select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
+                        RiskReservation.trade_date == self._trade_date(),
+                        RiskReservation.status == "reserved",
+                    )
+                )
+                or 0.0
+            )
+            persisted = (existing.risk_pct, existing.risk_amount, existing.position_size)
+            if (
+                existing.status != "reserved"
+                or existing.trade_date != self._trade_date()
+                or existing.symbol.upper() != event.symbol.upper()
+                or any(
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or value <= 0
+                    for value in persisted
+                )
+            ):
+                # Legacy rows without an exact quantity cannot authorize a retry
+                # whose newly calculated size might be larger.
+                return False
+            assessment.position_size = float(existing.position_size)
+            assessment.risk_pct = float(existing.risk_pct)
+            assessment.risk_amount = float(existing.risk_amount)
+            assessment.memo = (
+                "Risk Engine: APPROVED_FOR_SIMULATION. Reused persisted reservation: "
+                f"Size={assessment.position_size:.2f}, "
+                f"Risk={assessment.risk_pct:.2%}, "
+                f"Amount=${assessment.risk_amount:.2f}."
+            )
+            return True
+        used = float(
+            await session.scalar(
+                select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
+                    RiskReservation.trade_date == self._trade_date(),
+                    RiskReservation.status == "reserved",
+                )
+            )
+            or 0.0
+        )
+        if used + assessment.risk_pct > settings.daily_risk_limit + 1e-12:
+            self.daily_risk_used = used
+            return False
+        session.add(
+            RiskReservation(
+                trace_id=event.trace_id,
+                symbol=event.symbol,
+                trade_date=self._trade_date(),
+                risk_pct=assessment.risk_pct,
+                risk_amount=assessment.risk_amount,
+                position_size=assessment.position_size,
+            )
+        )
+        self.daily_risk_used = used + assessment.risk_pct
+        return True
 
     async def _assess(
         self,

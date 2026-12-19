@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     flag_score_threshold: int = 55
     top_setup_score_threshold: int = 65
     max_concurrent_setups: int = 12
+    # Unrelated traces may overlap, but each trace remains ordered and all
+    # external provider/model admission remains independently bounded.
+    event_handler_max_concurrency: int = Field(default=4, ge=1, le=16)
+    learning_handler_max_concurrency: int = Field(default=1, ge=1, le=4)
+    llm_max_concurrent_calls: int = Field(default=2, ge=1, le=12)
     scan_interval: int = 30
     monitor_interval: int = 60
     recovery_grace_seconds: int = Field(default=120, ge=30, le=900)
@@ -67,6 +72,25 @@ class Settings(BaseSettings):
     llm_learn_model: str = KIMI_MODEL
     llm_committee_model: str = KIMI_MODEL
     llm_analyst_model: str = KIMI_MODEL
+
+    # Optional Alpaca market-data wakeups. These settings never enable order
+    # submission or replace the adapter's authoritative freshness/safety checks.
+    alpaca_stream_enabled: bool = False
+    alpaca_stream_url: str = "wss://stream.data.alpaca.markets/v2/iex"
+    alpaca_stream_max_symbols: int = Field(default=64, ge=1, le=500)
+    alpaca_stream_queue_size: int = Field(default=256, ge=1, le=10_000)
+    alpaca_stream_subscription_batch_size: int = Field(default=50, ge=1, le=100)
+    alpaca_stream_heartbeat_seconds: float = Field(default=20.0, gt=0, le=120)
+    alpaca_stream_stale_after_seconds: float = Field(default=90.0, gt=0, le=600)
+    alpaca_stream_reconnect_initial_seconds: float = Field(default=1.0, gt=0, le=60)
+    alpaca_stream_reconnect_max_seconds: float = Field(default=30.0, gt=0, le=300)
+    alpaca_stream_reconnect_jitter: float = Field(default=0.2, ge=0.0, le=1.0)
+    alpaca_stream_max_quote_age_seconds: float = Field(default=30.0, gt=0, le=900)
+    alpaca_stream_max_event_age_seconds: float = Field(default=120.0, gt=0, le=900)
+    alpaca_stream_max_future_skew_seconds: float = Field(default=5.0, ge=0.0, le=60)
+    alpaca_stream_max_spread_pct: float = Field(default=1.0, gt=0, le=10)
+    alpaca_stream_max_message_bytes: int = Field(default=1_000_000, ge=1024, le=10_000_000)
+    alpaca_stream_wakeup_debounce_seconds: float = Field(default=0.5, gt=0, le=10)
 
     @property
     def is_paper(self) -> bool:

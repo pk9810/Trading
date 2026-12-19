@@ -18,6 +18,7 @@ from src.models.db import (
     async_session,
     init_db,
 )
+from src.observability import latency_metrics
 
 app = FastAPI(title="AI Trader", version="1.0.0")
 registry = MarketRegistry()
@@ -50,6 +51,21 @@ async def health():
         "order_submission_enabled": settings.order_submission_enabled,
         "timestamp": datetime.now(UTC).isoformat(),
     }
+
+
+@app.get("/api/latency")
+async def latency():
+    """Prefer worker-shared aggregate metrics; never expose per-record data."""
+    try:
+        shared = await bus.read_latency_snapshot()
+    except Exception as exc:  # noqa: BLE001
+        # Metrics transport is nonessential. Local telemetry remains useful when
+        # Redis is unavailable, and a closed API bus must not reconnect for reads.
+        shared = None
+        logger.warning("latency_snapshot_unavailable", error=type(exc).__name__)
+    if shared is not None:
+        return shared
+    return latency_metrics.snapshot(include_records=False)
 
 
 @app.get("/api/scan-feed")

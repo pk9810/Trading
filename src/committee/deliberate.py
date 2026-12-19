@@ -5,6 +5,11 @@ from collections.abc import Callable
 from sqlalchemy import select
 
 from src.agents.risk import release_daily_risk
+from src.agents.stage_receipts import (
+    commit_stage_receipt,
+    load_stage_receipt,
+    new_stage_receipt,
+)
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.llm.common import LLMResponse
@@ -44,6 +49,28 @@ class InvestmentCommittee:
             )
             return
 
+        receipt = await load_stage_receipt(
+            event.trace_id, PipelineStage.COMMITTEE, session_factory=async_session
+        )
+        if receipt is not None:
+            if receipt.event_type == EventType.COMMITTEE_NO_GO.value:
+                await release_daily_risk(
+                    event.trace_id,
+                    async_session,
+                    allow_unsubmitted_intent=False,
+                )
+            await publish_stage_event(
+                self.bus,
+                trace_id=receipt.trace_id,
+                event_type=EventType(receipt.event_type),
+                stage=receipt.stage,
+                symbol=receipt.symbol,
+                market=receipt.market,
+                payload=receipt.payload or {},
+                memo=receipt.memo or "",
+            )
+            return
+
         setup = event.payload.get("setup", {})
         risk = event.payload.get("risk", {})
         memos = await self._gather_memos(event.trace_id)
@@ -51,52 +78,58 @@ class InvestmentCommittee:
         decision = await self._deliberate(event, setup, risk, memos)
         decision = self._sanitize_decision(decision, risk)
 
-        async with async_session() as session:
-            memo = AgentMemo(
-                trace_id=event.trace_id,
-                stage=PipelineStage.COMMITTEE.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                memo=f"Committee: {decision.decision} — {decision.thesis}",
-                payload=decision.model_dump(),
-            )
-            session.add(memo)
-            await session.commit()
-
-        if decision.decision == "GO":
-            await publish_stage_event(
-                self.bus,
-                trace_id=event.trace_id,
-                event_type=EventType.COMMITTEE_GO,
-                stage=PipelineStage.COMMITTEE.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                payload={
-                    "setup": setup,
-                    "risk": risk,
-                    "decision": decision.model_dump(),
-                    "capital_allocation_pct": decision.capital_allocation_pct,
-                },
+        going = decision.decision == "GO"
+        event_type = EventType.COMMITTEE_GO if going else EventType.COMMITTEE_NO_GO
+        payload = (
+            {
+                "setup": setup,
+                "risk": risk,
+                "decision": decision.model_dump(),
+                "capital_allocation_pct": decision.capital_allocation_pct,
+            }
+            if going
+            else {"decision": decision.model_dump()}
+        )
+        memo = AgentMemo(
+            trace_id=event.trace_id,
+            stage=PipelineStage.COMMITTEE.value,
+            symbol=event.symbol,
+            market=event.market.value,
+            memo=f"Committee: {decision.decision} — {decision.thesis}",
+            payload=decision.model_dump(),
+        )
+        receipt, _created = await commit_stage_receipt(
+            new_stage_receipt(
+                event,
+                stage=PipelineStage.COMMITTEE,
+                event_type=event_type,
+                payload=payload,
                 memo=decision.thesis,
-            )
-        else:
+            ),
+            records=[memo],
+            session_factory=async_session,
+        )
+        decision = CommitteeDecision.model_validate(receipt.payload["decision"])
+
+        if receipt.event_type == EventType.COMMITTEE_NO_GO.value:
             # Risk is reserved before deliberation to serialize the daily budget.
             # A decision not to enter must not consume that budget for the day.
+            # Redelivery repeats this idempotent release before the handoff.
             await release_daily_risk(
                 event.trace_id,
                 async_session,
                 allow_unsubmitted_intent=False,
             )
-            await publish_stage_event(
-                self.bus,
-                trace_id=event.trace_id,
-                event_type=EventType.COMMITTEE_NO_GO,
-                stage=PipelineStage.COMMITTEE.value,
-                symbol=event.symbol,
-                market=event.market.value,
-                payload={"decision": decision.model_dump()},
-                memo=decision.thesis,
-            )
+        await publish_stage_event(
+            self.bus,
+            trace_id=receipt.trace_id,
+            event_type=EventType(receipt.event_type),
+            stage=receipt.stage,
+            symbol=receipt.symbol,
+            market=receipt.market,
+            payload=receipt.payload or {},
+            memo=receipt.memo or "",
+        )
 
         logger.info(
             "committee_decision",

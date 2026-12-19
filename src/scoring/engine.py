@@ -1,3 +1,6 @@
+from collections.abc import Mapping
+from typing import Any
+
 from src.config import settings
 from src.models.schemas import Bar, FactorScores, SetupLevels, TradeDirection, TradeSetup
 from src.scoring.tape import read_tape, rsi, sma
@@ -20,8 +23,16 @@ class ScoringEngine:
     MAX_CATALYST = 15.0
     MAX_RISK = 10.0
 
-    def score(self, symbol: str, bars: list[Bar], sector: str | None = None) -> TradeSetup:
-        tape = read_tape(bars)
+    def score(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        sector: str | None = None,
+        tape: Mapping[str, Any] | None = None,
+    ) -> TradeSetup:
+        # Optional derived evidence preserves the legacy API while allowing all
+        # desks to share the exact same immutable newest-100 tape snapshot.
+        tape = read_tape(bars) if tape is None else tape
         if not tape or tape.get("bars", 0) < 20:
             return self._default_setup(symbol, bars)
 

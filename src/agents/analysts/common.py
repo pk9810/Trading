@@ -1,3 +1,6 @@
+from collections.abc import Mapping
+from typing import Any
+
 from src.models.schemas import AnalystReport, Bar
 from src.scoring.tape import read_tape
 
@@ -32,8 +35,11 @@ def headline_sentiment(texts: list[str]) -> float:
     return max(-1.0, min(1.0, score / max(n, 1)))
 
 
-def bar_metrics(bars: list[Bar]) -> dict:
-    return read_tape(bars)
+def bar_metrics(
+    bars: list[Bar], tape: Mapping[str, Any] | None = None
+) -> Mapping[str, Any]:
+    """Return legacy tape or a precomputed snapshot for the identical window."""
+    return read_tape(bars) if tape is None else tape
 
 
 def report(role: str, stance: str, confidence: float, summary: str, points: list[str], headlines: list[str] | None = None) -> AnalystReport:

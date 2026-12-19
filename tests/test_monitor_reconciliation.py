@@ -192,6 +192,32 @@ async def test_partial_exit_then_external_residual_close_reconciles_actual_fills
 
 
 @pytest.mark.asyncio
+async def test_open_ledger_refreshes_a_stale_missing_position_snapshot(monkeypatch):
+    trade = _open_trade()
+    session = _Session(trade)
+    monkeypatch.setattr("src.agents.monitor.async_session", lambda: session)
+    broker = _Broker()
+    position_reads = 0
+
+    async def positions():
+        nonlocal position_reads
+        position_reads += 1
+        if position_reads == 1:
+            return []
+        return await _Broker.get_positions(broker)
+
+    broker.get_positions = positions
+    agent = MonitorAgent(MarketRegistry(), EventBus())
+    monkeypatch.setattr(agent.registry, "get", lambda _market: broker)
+
+    assert await agent.reconcile_open_trades() == 0
+    assert position_reads == 2
+    assert trade.status == "open"
+    assert trade.reconciliation_status == "partial_exit_reconciled"
+    assert trade.protection_failed_at is None
+
+
+@pytest.mark.asyncio
 async def test_failed_stop_restoration_stays_visibly_in_reconcile(monkeypatch):
     trade = _open_trade()
     session = _Session(trade)
@@ -359,6 +385,83 @@ async def test_legacy_trade_with_adjacent_matching_cycles_is_ambiguous():
     ledger = await agent._ledger_for_trade(broker, trade)
 
     assert agent._matching_cycle(trade, ledger) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_same_order_flat_resume_cycles_merge_without_adopting_replacement(replacement):
+    trade = _open_trade()
+    trade.quantity = 6
+    trade.initial_quantity = 4 if replacement else 10
+    final_order = "order-new" if replacement else "order-1"
+    broker = _attribution_broker(
+        [
+            _attribution_fill("order-1", 0, 100, "buy", 4),
+            _attribution_fill("external-exit", 30, 110, "sell", 4),
+            _attribution_fill(final_order, 60, 100, "buy", 6),
+        ]
+    )
+    agent = MonitorAgent(None, None)
+    ledger = await agent._ledger_for_trade(broker, trade)
+
+    matched = agent._matching_cycle(trade, ledger)
+
+    assert matched is not None
+    kind, cycle = matched
+    if replacement:
+        assert kind == "closed"
+        assert {component.fill_id for component in cycle.entries} == {"order-1-0"}
+    else:
+        assert kind == "open"
+        assert cycle.remaining_quantity == 6
+        assert cycle.entry_quantity == 10
+        assert cycle.closed_quantity == 4
+        assert cycle.average_entry_price == 100
+        assert {component.fill_id for component in cycle.entries} == {
+            "order-1-0",
+            "order-1-60",
+        }
+
+
+@pytest.mark.asyncio
+async def test_same_order_flat_resume_reconciles_open_residual_end_to_end(monkeypatch):
+    trade = _open_trade()
+    trade.quantity = 6
+    session = _Session(trade)
+    monkeypatch.setattr("src.agents.monitor.async_session", lambda: session)
+    position = Position(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.LONG,
+        quantity=6,
+        entry_price=100,
+        current_price=107,
+    )
+    broker = _cycle_broker(
+        [
+            _attribution_fill("order-1", 0, 100, "buy", 4),
+            _attribution_fill("external-exit", 30, 110, "sell", 4),
+            _attribution_fill("order-1", 60, 100, "buy", 6),
+        ],
+        positions=[position],
+    )
+    stop_checks = []
+
+    async def restore(symbol, direction, quantity, stop):
+        stop_checks.append((symbol, direction, quantity, stop))
+        return True
+
+    broker.restore_protective_stop = restore
+    agent = MonitorAgent(None, None)
+    monkeypatch.setattr(agent, "registry", SimpleNamespace(get=lambda _market: broker))
+
+    assert await agent.reconcile_open_trades() == 0
+    assert trade.status == "open"
+    assert trade.reconciliation_status == "partial_exit_reconciled"
+    assert trade.quantity == 6
+    assert trade.initial_quantity == 10
+    assert trade.last_fill_id == "external-exit-30"
+    assert stop_checks == [("AAPL", TradeDirection.LONG, 6.0, 95)]
 
 
 def _cycle_broker(rows, fees=(), positions=()):

@@ -5,6 +5,7 @@ import pytest
 
 from src.agents.analysts.panel import AnalystPanel
 from src.llm.common import LLMResponse
+from src.models.db import AgentMemo
 from src.models.schemas import AnalystReport, Bar, EventType, MarketType, PipelineStage, TradeEvent
 
 ROLES = ("news", "fundamental", "technical", "quant")
@@ -125,6 +126,16 @@ async def test_panel_enriches_only_sector_eligible_setups_without_changing_live_
         def add(self, item):
             self.added.append(item)
 
+        async def execute(self, _query):
+            class Result:
+                def scalars(self):
+                    return self
+
+                def first(self):
+                    return None
+
+            return Result()
+
         async def commit(self):
             pass
 
@@ -181,11 +192,12 @@ async def test_panel_enriches_only_sector_eligible_setups_without_changing_live_
 
     await panel.handle(event)
 
-    assert len(session.added) == 6
-    news = next(memo for memo in session.added if memo.stage == "news")
+    memos = [item for item in session.added if isinstance(item, AgentMemo)]
+    assert len(memos) == 6
+    news = next(memo for memo in memos if memo.stage == "news")
     if sector == "Technology":
         assert enrich_calls == [True]
-        assert all("shadow_deterministic" in memo.payload for memo in session.added)
+        assert all("shadow_deterministic" in memo.payload for memo in memos)
         assert news.payload["summary"] == "Enriched news uses supplied evidence."
         assert news.payload["shadow_deterministic"]["summary"] != news.payload["summary"]
         assert news.payload["shadow_setup"] == setup
