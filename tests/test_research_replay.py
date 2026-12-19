@@ -149,7 +149,16 @@ def make_data(
     )
 
 
-def config(*, start=None, end=None, initial="10000", fee="0", slippage="0", benchmark="CASH"):
+def config(
+    *,
+    start=None,
+    end=None,
+    initial="10000",
+    fee="0",
+    slippage="0",
+    benchmark="CASH",
+    max_quote_age=60,
+):
     start = start or at(DAY, 9)
     end = end or at(DAY, 16)
     return ReplayConfig(
@@ -159,6 +168,7 @@ def config(*, start=None, end=None, initial="10000", fee="0", slippage="0", benc
         initial_cash=Decimal(initial),
         fee_per_fill=Decimal(fee),
         slippage_bps=Decimal(slippage),
+        max_quote_age_seconds=max_quote_age,
         benchmark=benchmark,
     )
 
@@ -167,16 +177,63 @@ def technical(decision=None, decide_exit=None, entry=None):
     decision = decision or EntryDecision(Decimal(1), Decimal(95), Decimal(110))
     return TechnicalCoreStrategy(
         entry=entry or (lambda bar, history: decision),
-        decide_exit=decide_exit,
+        decide_exit=decide_exit or target_exit,
     )
 
 
 def target_exit(**kwargs):
-    if kwargs["current"] >= kwargs["target"]:
-        return "target_hit"
-    if kwargs["current"] <= kwargs["stop"]:
-        return "stop_hit"
+    if kwargs["direction"] == Direction.SHORT.value:
+        if kwargs["current"] <= kwargs["target"]:
+            return "target_hit"
+        if kwargs["current"] >= kwargs["stop"]:
+            return "stop_hit"
+    else:
+        if kwargs["current"] >= kwargs["target"]:
+            return "target_hit"
+        if kwargs["current"] <= kwargs["stop"]:
+            return "stop_hit"
     return None
+
+
+def test_production_style_technical_strategy_requires_full_exit_evaluator():
+    def entry(bar, history):
+        return None
+
+    with pytest.raises(TypeError):
+        TechnicalCoreStrategy(entry=entry)
+    with pytest.raises(TypeError, match="full production decide_exit"):
+        TechnicalCoreStrategy(entry=entry, decide_exit=None)
+
+
+def test_explicit_production_exit_evaluator_can_signal_active_exit():
+    calls = []
+
+    def active_exit(**kwargs):
+        calls.append(kwargs)
+        if kwargs["current"] == 101:
+            return "trail_exit"
+        return None
+
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99", ask="100"),
+            quote(at(DAY, 10, 2), bid="101", ask="102"),
+            quote(at(DAY, 10, 3), bid="100", ask="101"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    strategy = technical(
+        EntryDecision(Decimal(1), Decimal(90), Decimal(200)),
+        decide_exit=active_exit,
+    )
+    result = replay(data, strategy, config())
+
+    assert [fill.side for fill in result.fills] == [FillSide.BUY, FillSide.SELL]
+    assert result.fills[-1].reason == "trail_exit"
+    assert result.fills[-1].signal_at == at(DAY, 10, 2)
+    assert result.fills[-1].timestamp == at(DAY, 10, 3)
+    assert calls[-1]["peak"] == 101
+    assert result.closed_trades[0].exit_reason == "trail_exit"
 
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
@@ -282,8 +339,8 @@ def test_short_gap_stop_triggers_on_ask_and_covers_on_next_ask():
     assert exit_fill.price not in {Decimal(105), Decimal(106)}
     trade = result.closed_trades[0]
     assert trade.direction is Direction.SHORT
-    assert trade.gross_pnl == Decimal("-70")
-    assert trade.net_pnl == Decimal("-70")
+    assert trade.gross_pnl == Decimal(-70)
+    assert trade.net_pnl == Decimal(-70)
     assert result.daily_equity[-1].cash == Decimal(9930)
     assert result.daily_equity[-1].equity == Decimal(9930)
 
@@ -342,6 +399,7 @@ def test_open_short_is_marked_at_ask_and_proceeds_cannot_be_reused():
         [
             quote(at(DAY, 10, 1), bid="100", ask="100.2"),
             quote(at(DAY, 10, 2), bid="99", ask="101"),
+            quote(at(DAY, 16), bid="99", ask="101"),
         ],
         [completed_bar(at(DAY, 10))],
     )
@@ -481,6 +539,84 @@ def test_marks_use_bid_for_longs_and_ask_for_shorts():
     assert mark_price(Direction.SHORT, sample) == Decimal(101)
 
 
+def test_stale_same_session_mark_invalidates_daily_equity():
+    data = make_data(
+        [
+            quote(at(DAY, 10, 1), bid="99", ask="100"),
+            quote(at(DAY, 10, 2), bid="98", ask="100"),
+        ],
+        [completed_bar(at(DAY, 10))],
+    )
+    result = replay(data, technical(), config(max_quote_age=60))
+
+    assert len(result.fills) == 1
+    point = result.daily_equity[-1]
+    assert point.equity is None
+    assert point.marked_symbols == ()
+    assert point.missing_symbols == ("AAA",)
+    assert result.summary.status == "invalid_data"
+    assert any("stale quote" in error and "marks" in error for error in result.data_errors)
+
+
+def test_benchmark_uses_only_post_start_quotes():
+    data = make_data(
+        [
+            quote(at(DAY, 10), "49", "50", symbol="SPY"),
+            quote(at(DAY, 13), "99", "100", symbol="SPY"),
+            quote(at(DAY, 16), "100", "101", symbol="SPY"),
+        ],
+        [completed_bar(at(DAY, 16), symbol="SPY")],
+    )
+
+    result = replay(data, technical(), config(start=at(DAY, 12), benchmark="SPY"))
+
+    assert result.benchmarks[0].daily[-1].equity == Decimal(10000)
+
+
+def test_benchmark_split_preserves_value():
+    tomorrow = DAY + timedelta(days=1)
+    action = CorporateAction(
+        symbol="SPY",
+        kind="SPLIT",
+        effective_at=at(tomorrow, 9),
+        known_at=at(DAY, 8),
+        value=Decimal(2),
+    )
+    data = make_data(
+        [
+            quote(at(DAY, 10), "99", "100", symbol="SPY"),
+            quote(at(DAY, 16), "100", "101", symbol="SPY"),
+            quote(at(tomorrow, 16), "50", "51", symbol="SPY"),
+        ],
+        [completed_bar(at(DAY, 16), symbol="SPY")],
+        sessions=[session(DAY, "SPY"), session(tomorrow, "SPY")],
+        actions=[action],
+    )
+
+    result = replay(data, technical(), config(end=at(tomorrow, 16), benchmark="SPY"))
+
+    assert result.benchmarks[0].daily[-1].equity == Decimal(10000)
+
+
+def test_flat_terminal_equity_includes_last_intraday_realized_loss():
+    tomorrow = DAY + timedelta(days=1)
+    data = make_data(
+        [
+            quote(at(DAY, 16), "100", "101"),
+            quote(at(tomorrow, 10, 1), "99", "100"),
+            quote(at(tomorrow, 10, 2), "90", "91"),
+            quote(at(tomorrow, 10, 3), "89", "90"),
+        ],
+        [completed_bar(at(tomorrow, 10))],
+        sessions=[session(), session(tomorrow)],
+    )
+
+    result = replay(data, technical(), config(end=at(tomorrow, 12)))
+
+    assert result.summary.net_pnl == Decimal(-11)
+    assert result.summary.final_equity == Decimal(9989)
+
+
 def test_manifest_checksum_immutability_and_synthetic_rejection():
     original = quote(at(DAY, 10))
     data = make_data([original], [completed_bar(at(DAY, 10))])
@@ -578,7 +714,61 @@ def test_spy_missing_post_entry_close_quote_is_invalid_not_fabricated():
     assert [fill.side for fill in result.fills] == [FillSide.BUY]
     assert result.closed_trades == ()
     assert result.summary.status == "invalid_data"
+    assert result.daily_equity[-1].equity is None
+    assert result.daily_equity[-1].missing_symbols == ("SPY",)
     assert any("no eligible post-entry bid/ask" in error for error in result.data_errors)
+    assert any("stale quote" in error for error in result.data_errors)
+
+
+def test_spy_close_exit_uses_fresh_quote_with_costs():
+    data = spy_data("101")
+    fresh_quotes = data.quotes[:-2] + (
+        quote(at(DAY, 15, 59, 30), bid="202", ask="203", symbol="SPY"),
+    )
+    fresh = make_data(
+        fresh_quotes,
+        data.bars,
+        sessions=data.sessions,
+        universe=data.universe,
+        dataset_id="fresh-close-quote",
+    )
+    result = replay(
+        fresh,
+        SPYIntradayMomentumStrategy(),
+        config(max_quote_age=60, fee="1", slippage="100"),
+    )
+
+    assert [fill.side for fill in result.fills] == [FillSide.BUY, FillSide.SELL]
+    assert result.fills[-1].timestamp == at(DAY, 15, 59, 30)
+    assert result.fills[-1].price == Decimal("199.98")
+    assert result.closed_trades[0].fees == Decimal(2)
+    assert result.closed_trades[0].net_pnl == Decimal("-5.03")
+    assert result.data_errors == ()
+
+
+def test_spy_post_close_quote_cannot_fabricate_close_exit():
+    data = spy_data("101")
+    quotes = data.quotes[:-2] + (
+        quote(at(DAY, 16, 0, 1), bid="999", ask="1000", symbol="SPY"),
+    )
+    post_close = make_data(
+        quotes,
+        data.bars,
+        sessions=data.sessions,
+        universe=data.universe,
+        dataset_id="post-close-quote",
+    )
+    result = replay(
+        post_close,
+        SPYIntradayMomentumStrategy(),
+        config(end=at(DAY, 16, 0, 1)),
+    )
+
+    assert [fill.side for fill in result.fills] == [FillSide.BUY]
+    assert result.closed_trades == ()
+    assert result.daily_equity[-1].equity is None
+    assert result.summary.status == "invalid_data"
+    assert result.data_errors
 
 
 def test_spy_requires_actual_previous_regular_close():
@@ -812,6 +1002,40 @@ def test_summary_reports_metrics_and_meaningful_cagr():
     assert costed.net_expectancy == Decimal(25)
 
 
+def test_open_position_terminal_equity_rejects_stale_prior_close_mark():
+    cutoff = datetime(2024, 1, 2, 12, tzinfo=UTC)
+    cfg = ReplayConfig(
+        start=datetime(2024, 1, 1, tzinfo=UTC),
+        end=cutoff,
+        as_of=cutoff,
+        minimum_trades=1,
+        minimum_days=2,
+    )
+    daily = (
+        DailyEquity(
+            session_date=date(2024, 1, 1),
+            timestamp=datetime(2024, 1, 1, 21, tzinfo=UTC),
+            cash=Decimal(10000),
+            equity=Decimal(9999),
+            marked_symbols=("AAA",),
+            missing_symbols=(),
+        ),
+    )
+
+    summary = summarize(
+        cfg,
+        daily,
+        (),
+        fills=(),
+        terminal_cash=Decimal(9950),
+        terminal_open_positions=True,
+    )
+
+    assert summary.final_equity is None
+    assert summary.total_return is None
+    assert "terminal equity requires fresh marks for open positions" in summary.reasons
+
+
 def _json_value(value):
     if isinstance(value, (Decimal, datetime, date)):
         return value.isoformat() if hasattr(value, "isoformat") else str(value)
@@ -905,6 +1129,12 @@ def test_research_package_has_no_live_order_or_network_imports():
                 path,
                 module,
             )
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_replay_requires_strict_positive_integer_quote_age(value):
+    with pytest.raises(ResearchDataError, match="max_quote_age_seconds"):
+        replace(config(), max_quote_age_seconds=value)
 
 
 def test_replay_rejects_end_after_as_of():

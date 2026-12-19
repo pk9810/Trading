@@ -37,7 +37,7 @@ if [[ $healthy != true ]]; then
   echo "Web health endpoint did not become ready" >&2
   exit 1
 fi
-python3 -c 'import json, sys; data=json.load(open(sys.argv[1])); assert data.get("mode") == "paper", data; assert data.get("execution_mode") == "paper", data; assert data.get("order_submission_enabled") is True, data' "$health_file"
+python3 -c 'import json, sys; data=json.load(open(sys.argv[1])); assert data.get("mode") == "paper", data; assert data.get("execution_mode") == "shadow", data; assert data.get("order_submission_enabled") is False, data' "$health_file"
 rm -f "$health_file"
 
 # Make minimal streaming and non-streaming structured completions per distinct

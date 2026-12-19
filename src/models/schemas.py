@@ -80,6 +80,8 @@ class OrderRequest(BaseModel):
     direction: TradeDirection
     quantity: float
     order_type: str = "market"
+    # Entry cap/floor is distinct from a bracket's take-profit limit_price.
+    entry_limit_price: float | None = None
     limit_price: float | None = None
     stop_price: float | None = None
     reference_price: float | None = None

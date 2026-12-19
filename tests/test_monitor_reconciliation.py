@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +34,9 @@ class _Session:
 
     async def execute(self, _query):
         return _Result(self.trade)
+
+    async def scalar(self, _query):
+        return None
 
     async def commit(self):
         self.commits += 1
@@ -246,3 +250,97 @@ async def test_rapid_reentry_ledger_starts_at_current_broker_entry_order():
     assert [component.fill_id for component in cycle.entries] == ["new-fill"]
     assert cycle.side.value == "long"
     assert cycle.remaining_quantity == 6
+
+
+_ATTRIBUTION_TIME = datetime(2026, 8, 17, 15, tzinfo=UTC)
+
+
+def _attribution_fill(order_id, seconds, price, side, quantity=10):
+    return {
+        "id": f"{order_id}-{seconds}",
+        "symbol": "AAPL",
+        "order_id": order_id,
+        "time": _ATTRIBUTION_TIME + timedelta(seconds=seconds),
+        "side": side,
+        "qty": quantity,
+        "price": price,
+    }
+
+
+def _attribution_broker(rows, fees=()):
+    async def get_fills(after):
+        return [row for row in rows if row["time"].replace(tzinfo=None) >= after]
+
+    async def get_fee_activities(_after):
+        return list(fees)
+
+    return SimpleNamespace(get_fills=get_fills, get_fee_activities=get_fee_activities)
+
+
+@pytest.mark.asyncio
+async def test_prior_cycle_symbol_fee_cannot_contaminate_current_round_trip():
+    trade = _open_trade()
+    broker = _attribution_broker(
+        [
+            _attribution_fill("old", -90, 100, "buy"),
+            _attribution_fill("old-close", -60, 90, "sell"),
+            _attribution_fill("order-1", 0, 100, "buy"),
+            _attribution_fill("new-close", 30, 101, "sell"),
+        ],
+        [
+            {
+                "id": "fee-old",
+                "symbol": "AAPL",
+                "net_amount": "-12",
+                "timestamp": _ATTRIBUTION_TIME - timedelta(seconds=59),
+            }
+        ],
+    )
+
+    agent = MonitorAgent(None, None)
+    ledger = await agent._ledger_for_trade(broker, trade)
+    kind, trip = agent._matching_cycle(trade, ledger)
+
+    assert kind == "closed"
+    assert trip.gross_pnl == 10
+    assert trip.fees == 0
+    assert trip.net_pnl == 10
+
+
+@pytest.mark.asyncio
+async def test_earlier_partial_entry_is_retrieved_before_profit_attribution():
+    trade = _open_trade()
+    broker = _attribution_broker(
+        [
+            _attribution_fill("order-1", -360, 100, "buy", 5),
+            _attribution_fill("order-1", 0, 100, "buy", 5),
+            _attribution_fill("new-close", 30, 101, "sell"),
+        ]
+    )
+
+    agent = MonitorAgent(None, None)
+    ledger = await agent._ledger_for_trade(broker, trade)
+    kind, trip = agent._matching_cycle(trade, ledger)
+
+    assert kind == "closed"
+    assert trip.quantity == 10
+    assert trip.net_pnl == 10
+
+
+@pytest.mark.asyncio
+async def test_legacy_trade_with_adjacent_matching_cycles_is_ambiguous():
+    trade = _open_trade()
+    trade.broker_order_id = None
+    broker = _attribution_broker(
+        [
+            _attribution_fill("old", -90, 100, "buy"),
+            _attribution_fill("old-close", -60, 90, "sell"),
+            _attribution_fill("order-1", 0, 100, "buy"),
+            _attribution_fill("new-close", 30, 101, "sell"),
+        ]
+    )
+
+    agent = MonitorAgent(None, None)
+    ledger = await agent._ledger_for_trade(broker, trade)
+
+    assert agent._matching_cycle(trade, ledger) is None

@@ -163,6 +163,40 @@ async def test_daily_risk_reservation_survives_restart_and_is_idempotent(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_duplicate_approval_reuses_original_reserved_size(monkeypatch):
+    database = _RiskDatabase()
+    agent = _agent(database, monkeypatch)
+    event = _event("risk-duplicate")
+    original = _assessment()
+    assert await agent._reserve_daily_risk(event, original)
+
+    enlarged = RiskAssessment(
+        approved=True,
+        position_size=40,
+        risk_amount=2000,
+        risk_pct=0.04,
+        exposure_pct=0.04,
+    )
+    assert await agent._reserve_daily_risk(event, enlarged)
+    assert enlarged.position_size == pytest.approx(original.position_size)
+    assert enlarged.risk_amount == pytest.approx(original.risk_amount)
+    assert enlarged.risk_pct == pytest.approx(original.risk_pct)
+    assert len(database.reservations) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_duplicate_without_exact_size_fails_closed(monkeypatch):
+    database = _RiskDatabase()
+    agent = _agent(database, monkeypatch)
+    event = _event("risk-legacy")
+    assert await agent._reserve_daily_risk(event, _assessment())
+    database.reservations[0].position_size = None
+
+    assert not await agent._reserve_daily_risk(event, _assessment())
+    assert len(database.reservations) == 1
+
+
+@pytest.mark.asyncio
 async def test_daily_risk_reservation_fails_closed_when_persistence_is_unavailable(monkeypatch):
     agent = _agent(_RiskDatabase(fail=True), monkeypatch)
 

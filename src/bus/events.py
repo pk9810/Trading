@@ -1,5 +1,6 @@
 import json
-from collections.abc import AsyncIterator, Callable
+import time
+from collections.abc import Callable
 from typing import Any
 
 import redis.asyncio as redis
@@ -59,19 +60,40 @@ class EventBus:
         assert self._redis
 
         recovered_pending = False
+        pending_cursor = "0"
+        next_pending_read = 0.0
+        retry_after: dict[str, float] = {}
+        # A poison pending entry must not prevent independent new events from
+        # reaching their handlers. Retries remain pending and use bounded backoff.
+        retry_delay = min(max(block_ms / 1000, 0.1), 5.0)
         while True:
+            now = time.monotonic()
+            reading_pending = not recovered_pending or now >= next_pending_read
             try:
-                if not recovered_pending:
+                if reading_pending:
                     messages = await self._redis.xreadgroup(
                         CONSUMER_GROUP,
                         consumer_name,
-                        {STREAM_KEY: "0"},
+                        {STREAM_KEY: pending_cursor},
                         count=count,
                         block=1,
                     )
-                    if not self._has_entries(messages):
-                        recovered_pending = True
-                        continue
+                    recovered_pending = True
+                    pending_ids = [
+                        msg_id
+                        for _stream, entries in (messages or [])
+                        for msg_id, _fields in entries
+                    ]
+                    if pending_ids:
+                        # Advance even when handling fails. Otherwise the oldest
+                        # poison batch hides every later pending ID forever.
+                        pending_cursor = pending_ids[-1]
+                        next_pending_read = time.monotonic()
+                    else:
+                        # A complete pass restarts at zero after bounded backoff so
+                        # failed IDs are retried without blocking this pass or new work.
+                        pending_cursor = "0"
+                        next_pending_read = time.monotonic() + retry_delay
                 else:
                     messages = await self._redis.xreadgroup(
                         CONSUMER_GROUP,
@@ -91,15 +113,27 @@ class EventBus:
                 continue
             for _stream, entries in messages:
                 for msg_id, fields in entries:
+                    if reading_pending and retry_after.get(msg_id, 0.0) > time.monotonic():
+                        continue
                     try:
                         raw = json.loads(fields["data"])
                         event = TradeEvent.model_validate(raw)
                         await handler(event)
-                    except Exception as e:
-                        logger.error("event_handler_error", msg_id=msg_id, error=str(e))
+                    except Exception as e:  # noqa: BLE001
+                        # Malformed events and failed downstream publication stay
+                        # pending. Acknowledging either would silently discard work.
+                        retry_after[msg_id] = time.monotonic() + retry_delay
+                        logger.error(
+                            "event_handler_error",
+                            msg_id=msg_id,
+                            error=str(e),
+                            retry_seconds=retry_delay,
+                        )
+                        continue
+                    retry_after.pop(msg_id, None)
                     try:
                         await self._redis.xack(STREAM_KEY, CONSUMER_GROUP, msg_id)
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001
                         logger.error("event_ack_error", msg_id=msg_id, error=str(e))
 
     async def read_recent(self, count: int = 50) -> list[TradeEvent]:

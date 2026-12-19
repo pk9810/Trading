@@ -34,7 +34,7 @@ Backup timer ----- outbound HTTPS + scoped B2 key ---------> private B2 bucket
 
 ## 24/5 trading behavior and protection limits
 
-The continuously running worker trades only during sessions derived from Alpaca's real calendar:
+The continuously running worker schedules shadow evaluation and existing-position protection from Alpaca's real calendar:
 
 - Overnight runs from 20:00 to 04:00 ET before an Alpaca trade date, normally starting Sunday through Thursday. A full holiday suppresses the immediately preceding overnight session; trading can resume on the holiday evening for the next trading day.
 - Pre-market starts at 04:00 ET. Regular and early-close times come from the calendar. Full-day after-hours trading ends at 20:00 ET; half-days have no after-hours session.
@@ -43,9 +43,9 @@ The continuously running worker trades only during sessions derived from Alpaca'
 
 Latest quotes and snapshots use `feed=overnight` overnight and `feed=iex` in other sessions. Extended-session scanning and monitoring require a valid bid/ask timestamp no more than 15 minutes old. The free overnight quote is indicative and its trade is delayed, so entries and exits use the bid/ask rather than the delayed last trade. Historical analysis bars continue to use IEX.
 
-Regular entries keep Alpaca-attached protective stops. Extended entries use fresh-quote-derived limit prices, `extended_hours=true`, the configured slippage cap, and—overnight—current asset eligibility/halt attributes. Unfilled orders are polled and canceled so Alpaca cannot carry an unattended overnight `day` order into a later session. Only terminal fills create trades, using actual filled quantity and average price. Ambiguous submissions/cancellations trigger cancel-and-flatten reconciliation and error logs.
+The reviewed deployment keeps `ORDER_SUBMISSION_ENABLED=false` and `EXTENDED_HOURS_ENTRIES_ENABLED=false`, so no new entries are submitted. If a separate paper-parity release enables regular entries, they use marketable limits with Alpaca-attached protective stops and the all-session slippage cap. Extended-hours entries additionally require their own reviewed protection release. Unfilled orders are polled and canceled so Alpaca cannot carry an unattended `day` order into a later session. Only terminal fills create trades, using actual filled quantity and average price. Ambiguous submissions/cancellations quarantine the affected symbol and block entries; owned cleanup requires exact client-order and fill evidence rather than whole-symbol liquidation.
 
-Extended positions rely on the worker's software monitor and limit exits, not broker-attached stops. Monitoring can be delayed by its 60-second interval, halts, gaps, stale data, wide spreads, closed sessions, or unfilled limits. This is weaker than a broker-held stop and must be considered when reviewing overnight risk. Regular positions retain their broker stop.
+Existing extended positions rely on the worker's software monitor and limit exits, not broker-attached stops. Monitoring can be delayed by its 60-second interval, halts, gaps, stale data, closed sessions, or unfilled limits. Wide, invalid, or stale quotes cannot trigger a software exit or cancel broker-native protection. Software protection is weaker than a broker-held stop and must be considered when reviewing overnight risk. Regular positions retain their broker stop.
 
 ## Cost and resource limits
 
@@ -236,9 +236,9 @@ Add repository configuration variables, because the job-level deployment gate mu
 
 - `DEPLOY_HOST=ai-trader-paper` (or the exact `tailscale_hostname` selected)
 - `DEPLOY_ENABLED=false` until every infrastructure check above is complete
-- Optional: `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT=0.5`. This is the maximum adverse percentage difference between the approved setup entry and the extended-hours limit price; the application accepts values greater than 0 and at most 2. If unset, deployment writes `0.5`.
+- Optional: `EXTENDED_MAX_ENTRY_SLIPPAGE_PCT=0.5`. This legacy ceiling applies only if a separate release enables extended-hours entries; the application accepts values greater than 0 and at most 2. If unset, deployment writes `0.5`. The all-session `MAX_ENTRY_SLIPPAGE_PCT=0.5` and `EXTENDED_HOURS_ENTRIES_ENABLED=false` safeguards are written explicitly.
 
-The generated application environment explicitly sets `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=true`. This submission-enabled paper release may place new **Alpaca paper** entries after fresh-quote, eligibility, committee, risk, sizing, and execution checks all pass. Recovery may cancel stale entry orders, and monitoring may cancel related orders or submit risk-reducing paper exits to flatten/reconcile positions. Never enable submission by editing only the VM file: use a reviewed code/deployment change so the setting persists. Live trading remains prohibited.
+The generated application environment explicitly sets `TRADING_MODE=paper`, `ALPACA_PAPER=true`, and `ORDER_SUBMISSION_ENABLED=false`. This shadow release persists execution intents without placing new entries. Recovery may resolve exactly owned stale entry orders, and monitoring may cancel related orders or submit risk-reducing paper exits for existing positions. Ambiguous ownership blocks affected entries and is never resolved by whole-symbol liquidation. Never enable submission by editing only the VM file: use a reviewed code/deployment change so the setting persists. Live trading remains prohibited.
 
 Keep the database password stable across normal deploys. The PostgreSQL image uses `POSTGRES_PASSWORD` to initialize a new volume; changing only GitHub/.env later does not change an existing database role password.
 
@@ -253,9 +253,9 @@ After pushing the deployment files to `main`, set `DEPLOY_ENABLED=true`. Run **V
 
 ### Additive database upgrade
 
-Take and verify a PostgreSQL backup before starting a revision containing this integrity release. Startup uses `create_all` for the new `execution_intents` and `risk_reservations` tables, then applies additive-only `ALTER TABLE ... ADD COLUMN` statements for new nullable trade lineage/accounting fields. It does not drop or rewrite existing trades. Existing open trades still require broker-fill reconciliation; nullable new fields are not backfilled with quotes, current timestamps, or estimated PnL.
+Take and verify a PostgreSQL backup before starting a revision containing this integrity release. Startup uses `create_all` for execution, reservation, recovery-incident, and daily-risk tables, then applies additive-only `ALTER TABLE ... ADD COLUMN` statements for new nullable reservation and trade lineage/accounting fields. It does not drop or rewrite existing trades. Existing open trades still require broker-fill reconciliation; nullable new fields are not backfilled with quotes, current timestamps, estimated quantities, or estimated PnL. Legacy duplicate reservations without an exact persisted quantity fail closed.
 
-After startup, inspect the schema and logs before relying on submission-enabled operation. Confirm both new tables, the added `trades` columns, exactly one worker, and no migration errors. Do not manually populate missing fill timestamps, prices, quantities, or PnL to make old rows appear complete.
+After startup, inspect the schema and logs before relying on shadow recovery and protection. Confirm the new tables and columns, exactly one worker, and no migration errors. Do not manually populate missing fill timestamps, prices, quantities, reservation sizes, or PnL to make old rows appear complete.
 
 Subsequent pushes to `main` deploy only when `DEPLOY_ENABLED=true` and environment approval passes. Set it to `false` to freeze application deployments without stopping the existing worker.
 
@@ -278,7 +278,7 @@ cd /opt/ai-trader/app/deploy
 docker compose --env-file ../.env -f compose.yaml ps
 test "$(docker compose --env-file ../.env -f compose.yaml ps --status running -q worker | wc -l)" -eq 1
 docker compose --env-file ../.env -f compose.yaml exec -T worker \
-  python -c 'from src.config import settings; assert settings.is_paper and settings.alpaca_paper and settings.order_submission_enabled; print("paper submission safeguards verified")'
+  python -c 'from src.config import settings; assert settings.is_paper and settings.alpaca_paper and not settings.order_submission_enabled and not settings.extended_hours_entries_enabled; assert settings.flag_score_threshold == 55 and settings.top_setup_score_threshold == 65 and settings.llm_monthly_cap_usd == 0; print("paper shadow safeguards verified")'
 sudo systemctl list-timers ai-trader-backup.timer
 sudo systemctl status ai-trader-backup.service --no-pager
 sudo -n ls -l /opt/ai-trader/backups
@@ -332,7 +332,7 @@ https://ai-trader-paper.YOUR-TAILNET.ts.net/health
 https://ai-trader-paper.YOUR-TAILNET.ts.net/dashboard
 ```
 
-The health response must include `"mode":"paper"`, `"execution_mode":"paper"`, and `"order_submission_enabled":true`. If broker PnL is unavailable, `/api/pnl` returns HTTP 503 and the dashboard displays **PnL unavailable**, not zeroes or a database estimate. Disconnect Tailscale on the browser device and confirm the dashboard becomes unreachable; reconnect and confirm it returns. Disconnecting the browser does not stop the droplet worker. From outside the tailnet, the public IPv4 must not respond on ports `443`, `8000`, `5432`, or `6379`.
+The health response must include `"mode":"paper"`, `"execution_mode":"shadow"`, and `"order_submission_enabled":false`. If broker PnL is unavailable, `/api/pnl` returns HTTP 503 and the dashboard displays **PnL unavailable**, not zeroes or a database estimate. Disconnect Tailscale on the browser device and confirm the dashboard becomes unreachable; reconnect and confirm it returns. Disconnecting the browser does not stop the droplet worker. From outside the tailnet, the public IPv4 must not respond on ports `443`, `8000`, `5432`, or `6379`.
 
 Useful logs:
 
@@ -345,7 +345,7 @@ sudo journalctl -u tailscale-serve.service --since today --no-pager
 
 Watch for `entry_cancel_unconfirmed`, `alpaca_cancel_unconfirmed`, `execute_uncertain_entry_cleanup`, and `extended_close_not_filled`. If cancellation or cleanup fails, inspect the Alpaca paper account's open orders and positions before replaying any event or deploying again; an ambiguous order can fill after the last API response. Do not create a duplicate database trade to make the dashboard agree with the broker.
 
-If memory remains under pressure or swap is continually active, take a verified backup and deliberately resize to `s-2vcpu-4gb` after reviewing the current price and plan. This submission-enabled release may place new **paper** entries only under the deterministic risk and execution rules; it never enables live trading. Callosum failures still make committee decisions fail closed; learning remains evidence-only.
+If memory remains under pressure or swap is continually active, take a verified backup and deliberately resize to `s-2vcpu-4gb` after reviewing the current price and plan. This shadow release places no new entries; existing-position protection and recovery remain active, and live trading is never enabled. Callosum failures still make committee decisions fail closed; learning remains evidence-only.
 
 ## 8. Restart recovery
 
@@ -357,7 +357,7 @@ Test during a paper-only maintenance window:
 sudo reboot
 ```
 
-After the droplet and Tailscale return, repeat the one-worker, paper-setting, health, session-routing, dashboard, and memory checks. Before consuming new events, the worker resolves recoverable execution intents through deterministic client order IDs and reconciles open trades from broker fills. It never blindly resubmits a stale signal. Daily-risk use is reloaded from persistent reservations rather than reset by restart. The worker then resumes its 60-second scan/monitor loops and reads persisted stream state before new stream entries. Compare execution intents and database open trades with Alpaca paper positions and open orders, especially after an unclean shutdown or an ambiguous submission/cancellation log.
+After the droplet and Tailscale return, repeat the one-worker, paper-setting, health, session-routing, dashboard, and memory checks. Before consuming new events, the worker resolves recoverable execution intents through deterministic client order IDs and reconciles open trades from broker fills. It never blindly resubmits a stale signal. Daily-risk use is reloaded from persistent reservations rather than reset by restart. The worker then resumes its 30-second scan and 60-second recovery/monitor loops and reads persisted stream state before new stream entries. Compare execution intents and database open trades with Alpaca paper positions and open orders, especially after an unclean shutdown or an ambiguous submission/cancellation log.
 
 For any separately enabled paper-submission release, regular-session broker stops remain at Alpaca during a worker outage, but extended-hours software protection does not run while the worker or market session is unavailable. After recovery, the monitor uses fresh session quotes and retries an exit when appropriate; it cannot recover a price that gapped during downtime. Confirm that no unfilled entry remains open without a corresponding monitored trade, and that no terminal fill is recorded without its actual price, quantity, and timezone-aware timestamp.
 

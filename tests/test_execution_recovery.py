@@ -3,10 +3,18 @@ from datetime import UTC, datetime
 import pytest
 
 from src.agents.execute import ExecuteAgent
+from src.agents.safety import trade_date
 from src.bus.events import EventBus
 from src.markets.alpaca.adapter import AlpacaAdapter
 from src.markets.registry import MarketRegistry
-from src.models.db import AgentMemo, ExecutionIntent, TradeRecord
+from src.models.db import (
+    AgentMemo,
+    DailyRiskState,
+    ExecutionIntent,
+    RecoveryIncident,
+    RiskReservation,
+    TradeRecord,
+)
 from src.models.schemas import (
     EventType,
     MarketType,
@@ -20,8 +28,9 @@ from src.models.schemas import (
 
 
 class _Result:
-    def __init__(self, values):
+    def __init__(self, values=(), rowcount=0):
         self.values = list(values)
+        self.rowcount = rowcount
 
     def scalars(self):
         return self
@@ -38,12 +47,29 @@ class _MemoryDatabase:
         self.intents = {}
         self.trades = {}
         self.memos = []
+        self.reservations = {}
+        self.incidents = {}
+        self.daily_risk = {}
 
     def session(self):
         return _MemorySession(self)
 
 
+class _MemoryBegin:
+    def __init__(self, session):
+        self.session = session
+
+    async def __aenter__(self):
+        return self.session
+
+    async def __aexit__(self, exc_type, _exc, _tb):
+        if exc_type is None:
+            await self.session.commit()
+
+
 class _MemorySession:
+    bind = None
+
     def __init__(self, database):
         self.database = database
         self.pending = []
@@ -54,6 +80,9 @@ class _MemorySession:
     async def __aexit__(self, *_args):
         self.pending.clear()
 
+    def begin(self):
+        return _MemoryBegin(self)
+
     def add(self, item):
         self.pending.append(item)
 
@@ -61,13 +90,86 @@ class _MemorySession:
         for item in self.pending:
             if isinstance(item, ExecutionIntent):
                 self.database.intents[item.trace_id] = item
+                # Risk approval normally persists this before COMMITTEE_GO.
+                if item.trace_id not in self.database.reservations:
+                    risk = item.request["event"]["payload"].get("risk", {})
+                    self.database.reservations[item.trace_id] = RiskReservation(
+                        trace_id=item.trace_id,
+                        symbol=item.symbol,
+                        risk_pct=risk.get("risk_pct", 0.0005),
+                        risk_amount=risk.get("risk_amount", 50),
+                        trade_date=trade_date(),
+                        status="reserved",
+                    )
             elif isinstance(item, TradeRecord):
                 self.database.trades[item.trace_id] = item
             elif isinstance(item, AgentMemo):
                 self.database.memos.append(item)
+            elif isinstance(item, RecoveryIncident):
+                self.database.incidents[item.incident_key] = item
+            elif isinstance(item, DailyRiskState):
+                self.database.daily_risk[item.trade_date] = item
         self.pending.clear()
 
+    async def rollback(self):
+        self.pending.clear()
+
+    async def flush(self):
+        await self.commit()
+
+    async def get(self, entity, key):
+        if entity is DailyRiskState:
+            return self.database.daily_risk.get(key)
+        return None
+
+    async def scalar(self, query):
+        descriptions = getattr(query, "column_descriptions", [])
+        entity = descriptions[0].get("entity") if descriptions else None
+        expression = descriptions[0].get("expr") if descriptions else None
+        values = {
+            ExecutionIntent: self.database.intents,
+            TradeRecord: self.database.trades,
+            RiskReservation: self.database.reservations,
+            RecoveryIncident: self.database.incidents,
+        }.get(entity)
+        if values is not None and expression is entity:
+            trace_id = next(
+                (
+                    criterion.right.value
+                    for criterion in getattr(query, "_where_criteria", ())
+                    if getattr(criterion.left, "key", None) in {"trace_id", "incident_key"}
+                ),
+                None,
+            )
+            if trace_id is not None:
+                return values.get(trace_id)
+            return next(iter(values.values()), None)
+        if "realized_pnl" in str(query):
+            return sum(float(row.realized_pnl or 0) for row in self.database.trades.values())
+        return sum(
+            row.risk_pct
+            for row in self.database.reservations.values()
+            if row.status == "reserved" and row.trade_date == trade_date()
+        )
+
     async def execute(self, query):
+        values = getattr(query, "_values", None)
+        if values:
+            trace_id = next(
+                (
+                    criterion.right.value
+                    for criterion in getattr(query, "_where_criteria", ())
+                    if getattr(criterion.left, "key", None) == "trace_id"
+                ),
+                None,
+            )
+            row = self.database.reservations.get(trace_id)
+            if row is None or row.status != "reserved":
+                return _Result(rowcount=0)
+            for key, value in values.items():
+                setattr(row, key.key, value.value)
+            return _Result(rowcount=1)
+
         descriptions = getattr(query, "column_descriptions", [])
         entity = descriptions[0].get("entity") if descriptions else None
         if entity is ExecutionIntent:
@@ -76,7 +178,17 @@ class _MemorySession:
             return _Result(self.database.trades.values())
         if entity is AgentMemo:
             return _Result(self.database.memos)
-        return _Result([])
+        if entity is RecoveryIncident:
+            rows = list(self.database.incidents.values())
+            for criterion in getattr(query, "_where_criteria", ()):
+                key = getattr(criterion.left, "key", None)
+                if key in {"status", "market", "incident_key", "symbol"}:
+                    expected = criterion.right.value
+                    rows = [row for row in rows if getattr(row, key) == expected]
+            return _Result(rows)
+        if entity is RiskReservation:
+            return _Result(self.database.reservations.values())
+        return _Result()
 
 
 class _Broker:
@@ -93,6 +205,12 @@ class _Broker:
         self.quote_requests = 0
 
     async def get_positions(self):
+        return []
+
+    async def get_equity(self):
+        return 100_000.0
+
+    async def get_fills(self, _after):
         return []
 
     async def get_quote(self, symbol):
@@ -137,9 +255,15 @@ def _event(trace_id="trace-1"):
         payload={
             "setup": {
                 "direction": "LONG",
+                "sector": "Technology",
                 "levels": {"entry": 100, "stop": 95, "target": 110},
             },
-            "risk": {"approved": True, "position_size": 10},
+            "risk": {
+                "approved": True,
+                "position_size": 10,
+                "risk_pct": 0.0005,
+                "risk_amount": 50,
+            },
             "decision": {"decision": "GO", "entry_confirmed": True},
             "capital_allocation_pct": 1.0,
         },
@@ -188,6 +312,7 @@ def _filled(filled_at=datetime(2026, 8, 17, 15, 0, tzinfo=UTC)):
 def _agent(broker, database, monkeypatch):
     agent = ExecuteAgent(MarketRegistry(), EventBus())
     monkeypatch.setattr(agent.registry, "get", lambda _market: broker)
+    monkeypatch.setattr(agent.registry, "enabled_markets", lambda: [MarketType.US_EQUITY])
     monkeypatch.setattr("src.agents.execute.async_session", database.session)
 
     async def publish(*_args, **_kwargs):
@@ -436,7 +561,7 @@ async def test_restart_recovers_terminal_fill_by_client_id_without_resubmission(
 
 
 @pytest.mark.asyncio
-async def test_restart_cleans_up_malformed_terminal_fill_instead_of_rejecting(monkeypatch):
+async def test_restart_quarantines_malformed_terminal_fill_without_symbol_liquidation(monkeypatch):
     database = _MemoryDatabase()
     database.intents["trace-1"] = _intent()
     broker = _Broker(
@@ -451,12 +576,13 @@ async def test_restart_cleans_up_malformed_terminal_fill_instead_of_rejecting(mo
     agent = _agent(broker, database, monkeypatch)
 
     assert await agent.recover() == 0
-    assert broker.closed == ["AAPL"]
+    assert broker.closed == []
     assert database.intents["trace-1"].status == "uncertain"
+    assert database.incidents["execution:trace-1"].status == "open"
 
 
 @pytest.mark.asyncio
-async def test_restart_cleans_up_fill_missing_timestamp(monkeypatch):
+async def test_restart_quarantines_fill_missing_timestamp_without_liquidation(monkeypatch):
     database = _MemoryDatabase()
     database.intents["trace-1"] = _intent()
     broker = _Broker(
@@ -474,13 +600,14 @@ async def test_restart_cleans_up_fill_missing_timestamp(monkeypatch):
 
     assert recovered == 0
     assert broker.submissions == []
-    assert broker.closed == ["AAPL"]
+    assert broker.closed == []
     assert database.trades == {}
     assert database.intents["trace-1"].status == "uncertain"
+    assert database.incidents["execution:trace-1"].status == "open"
 
 
 @pytest.mark.asyncio
-async def test_failed_stop_reconciliation_persists_reconcile_and_flattens(monkeypatch):
+async def test_failed_stop_reconciliation_quarantines_without_unverified_liquidation(monkeypatch):
     database = _MemoryDatabase()
     database.intents["trace-1"] = _intent(status="fill_received")
     broker = _Broker(protection=False)
@@ -497,12 +624,14 @@ async def test_failed_stop_reconciliation_persists_reconcile_and_flattens(monkey
     assert recorded is False
     assert len(broker.stop_reconciliations) == 3
     assert sleeps == [0.5, 0.5]
-    assert broker.closed == ["AAPL"]
+    assert broker.closed == []
     trade = database.trades["trace-1"]
     assert trade.status == "reconcile"
     assert trade.protection == "unresolved"
-    assert trade.close_reason == "protection_failed"
-    assert trade.reconciliation_status == "protection_cleanup_filled"
+    assert trade.close_reason == "execution_risk_failed"
+    assert trade.reconciliation_status == "protection_or_levels_failed"
+    assert trade.protection_failed_at is not None
+    assert database.incidents["protection:trace-1"].status == "open"
     assert database.intents["trace-1"].status == "protection_failed"
 
 

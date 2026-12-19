@@ -42,7 +42,7 @@ class BacktestAgent:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=120),
                 timeout=20,
             )
-            require_recent_bars(bars, timeframe="1H")
+            bars = require_recent_bars(bars, timeframe="1H")
         except Exception as e:  # noqa: BLE001
             logger.warning("backtest_bars_unavailable", symbol=event.symbol, error=str(e))
             bars = []

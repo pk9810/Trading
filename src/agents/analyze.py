@@ -36,8 +36,8 @@ class AnalyzeAgent:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=100),
                 timeout=15,
             )
-            require_recent_bars(bars, timeframe="1H")
-        except Exception as e:
+            bars = require_recent_bars(bars, timeframe="1H")
+        except Exception as e:  # noqa: BLE001
             logger.warning("analyze_bars_unavailable", symbol=event.symbol, error=str(e))
             await self._record_data_rejection(event, str(e))
             return

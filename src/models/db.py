@@ -67,7 +67,10 @@ class TradeRecord(Base):
     last_fill_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     sector: Mapped[str | None] = mapped_column(String(64), nullable=True)
     protection: Mapped[str | None] = mapped_column(String(24), nullable=True)
-    reconciliation_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    entry_session: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    protection_failed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    initial_risk_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reconciliation_status: Mapped[str | None] = mapped_column(String(64), nullable=True)
     close_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     peak_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     strategy_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -111,8 +114,43 @@ class RiskReservation(Base):
     trade_date: Mapped[str] = mapped_column(String(10), index=True)
     risk_pct: Mapped[float] = mapped_column(Float)
     risk_amount: Mapped[float] = mapped_column(Float)
+    # Exact approved quantity is required to replay duplicate events without
+    # letting a later portfolio snapshot increase the original reservation.
+    position_size: Mapped[float | None] = mapped_column(Float, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="reserved")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class RecoveryIncident(Base):
+    """Durable unresolved execution/protection state that blocks new entries."""
+
+    __tablename__ = "recovery_incidents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    incident_key: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    market: Mapped[str] = mapped_column(String(32))
+    kind: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    detail: Mapped[str] = mapped_column(Text)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class DailyRiskState(Base):
+    """Persistent session baseline for realized-loss and equity-drawdown halts."""
+
+    __tablename__ = "daily_risk_state"
+
+    trade_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    start_equity: Mapped[float] = mapped_column(Float)
+    last_equity: Mapped[float] = mapped_column(Float)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
 
 
 class ScanResult(Base):
@@ -201,7 +239,10 @@ _TRADE_ADDITIONS = {
     "last_fill_id": "VARCHAR(64)",
     "sector": "VARCHAR(64)",
     "protection": "VARCHAR(24)",
-    "reconciliation_status": "VARCHAR(32)",
+    "entry_session": "VARCHAR(16)",
+    "protection_failed_at": "TIMESTAMP",
+    "initial_risk_amount": "FLOAT",
+    "reconciliation_status": "VARCHAR(64)",
     "close_reason": "VARCHAR(32)",
     "peak_price": "FLOAT",
     "strategy_version": "VARCHAR(64)",
@@ -212,12 +253,31 @@ _TRADE_ADDITIONS = {
 def _migrate_columns(sync_conn) -> None:
     inspector = inspect(sync_conn)
     tables = set(inspector.get_table_names())
+    if "risk_reservations" in tables:
+        existing = {column["name"] for column in inspector.get_columns("risk_reservations")}
+        if "position_size" not in existing:
+            sync_conn.execute(text("ALTER TABLE risk_reservations ADD COLUMN position_size FLOAT"))
+
     if "trades" in tables:
-        existing = {column["name"] for column in inspector.get_columns("trades")}
+        columns = {column["name"]: column for column in inspector.get_columns("trades")}
         for name, sql_type in _TRADE_ADDITIONS.items():
-            if name in existing:
+            if name in columns:
                 continue
             sync_conn.execute(text(f"ALTER TABLE trades ADD COLUMN {name} {sql_type}"))
+        reconciliation = columns.get("reconciliation_status")
+        reconciliation_type = reconciliation.get("type") if reconciliation else None
+        dialect_name = getattr(getattr(sync_conn, "dialect", None), "name", None)
+        if (
+            dialect_name == "postgresql"
+            and getattr(reconciliation_type, "length", None) is not None
+            and reconciliation_type.length < 64
+        ):
+            sync_conn.execute(
+                text(
+                    "ALTER TABLE trades ALTER COLUMN reconciliation_status "
+                    "TYPE VARCHAR(64)"
+                )
+            )
 
     if "system_kpis" in tables:
         columns = {column["name"]: column for column in inspector.get_columns("system_kpis")}

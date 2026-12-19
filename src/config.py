@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     monitor_max_spread_pct: float = Field(default=1.0, gt=0, le=10)
     risk_per_trade: float = 0.01
     daily_risk_limit: float = 0.03
+    daily_realized_loss_limit: float = Field(default=0.03, gt=0, le=0.2)
+    daily_equity_drawdown_limit: float = Field(default=0.03, gt=0, le=0.2)
     max_exposure: float = 0.05
     max_position_exposure: float = 0.02
     min_position_notional: float = 250.0
@@ -43,6 +45,8 @@ class Settings(BaseSettings):
     max_concurrent_setups: int = 12
     scan_interval: int = 30
     monitor_interval: int = 60
+    recovery_grace_seconds: int = Field(default=120, ge=30, le=900)
+    protection_incident_grace_seconds: int = Field(default=300, ge=0, le=3600)
     scan_universe_size: int = 0
     scan_batch_size: int = 0
     scan_momentum_threshold: float = 2.5
@@ -52,6 +56,10 @@ class Settings(BaseSettings):
     scan_min_dollar_volume: float = 2_000_000
     scan_max_spread_pct: float = 0.5
     scan_max_flagged: int = Field(default=200, ge=1, le=200)
+    max_entry_slippage_pct: float = Field(default=0.5, gt=0, le=2.0)
+    extended_hours_entries_enabled: bool = False
+    # Retained as a stricter legacy ceiling for existing deployments. New entries
+    # use max_entry_slippage_pct in every session and extended hours default off.
     extended_max_entry_slippage_pct: float = Field(default=0.5, gt=0, le=2.0)
     # Zero disables only the application-side estimate cap. Provider limits,
     # usage accounting, and billing-error handling remain independent.

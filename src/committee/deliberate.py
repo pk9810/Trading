@@ -173,7 +173,11 @@ class InvestmentCommittee:
                     "dissent": decision.dissent or decision.thesis,
                 }
             )
-        allocation = min(max(allocation, 0.0), 1.0)
+        if allocation < 0 or allocation > 1:
+            return self._closed_decision(
+                "Capital allocation outside [0, 1] — trade blocked.",
+                "Invalid allocation",
+            )
         if decision.decision == "GO" and allocation <= 0:
             return self._closed_decision("Zero capital allocation — trade blocked.", "Invalid allocation")
         if decision.decision != "GO":

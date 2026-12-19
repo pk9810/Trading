@@ -276,6 +276,23 @@ class TestRiskGateEnforcement:
 
 
 class TestRiskOverviewStatus:
+    @pytest.fixture(autouse=True)
+    def isolated_circuit_state(self, monkeypatch):
+        async def circuit(_equity, session_factory):
+            return {
+                "halted": False,
+                "reasons": [],
+                "realized_pnl": 0.0,
+                "realized_loss_pct": 0.0,
+                "equity_drawdown_pct": 0.0,
+            }
+
+        async def no_incidents(_session):
+            return []
+
+        monkeypatch.setattr("src.agents.risk.refresh_entry_halt_state", circuit)
+        monkeypatch.setattr("src.agents.risk.unresolved_incidents", no_incidents)
+
     @pytest.mark.asyncio
     async def test_halts_when_daily_budget_exhausted(self, risk_agent, monkeypatch):
         monkeypatch.setattr("src.agents.risk.settings.daily_risk_limit", 0.03)

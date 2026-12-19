@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -95,6 +95,25 @@ class ReplayResult:
     summary: Summary
     issues: tuple[str, ...]
     data_errors: tuple[str, ...]
+
+
+def _close_quote_problem(
+    quote: Quote | None,
+    close_at: datetime,
+    max_quote_age_seconds: int,
+) -> str | None:
+    """Return why a quote cannot represent liquidation or marking at the close."""
+    if quote is None:
+        return "missing same-session quote"
+    if quote.timestamp > close_at:
+        return f"future/post-close quote at {quote.timestamp.isoformat()}"
+    age = close_at - quote.timestamp
+    if age > timedelta(seconds=max_quote_age_seconds):
+        return (
+            f"stale quote at {quote.timestamp.isoformat()} "
+            f"(age {age} exceeds {max_quote_age_seconds}s maximum)"
+        )
+    return None
 
 
 class _Replay:
@@ -425,11 +444,19 @@ class _Replay:
             ):
                 continue
             quote = self.last_quotes.get((symbol, session_date))
-            if quote is None or quote.timestamp <= position.opened_at:
+            quote_problem = _close_quote_problem(
+                quote, close_at, self.config.max_quote_age_seconds
+            )
+            if quote_problem is not None or (
+                quote is not None and quote.timestamp <= position.opened_at
+            ):
+                detail = quote_problem or "quote is not later than the entry fill"
                 self.data_errors.append(
-                    f"{symbol} {session_date}: no eligible post-entry bid/ask for scheduled regular-close exit"
+                    f"{symbol} {session_date}: no eligible post-entry bid/ask for "
+                    f"scheduled regular-close exit ({detail})"
                 )
                 continue
+            assert quote is not None
             self._order_sequence += 1
             order_id = self._id("C", self._order_sequence)
             pending = _Pending(
@@ -463,12 +490,18 @@ class _Replay:
 
         marked: list[str] = []
         missing: list[str] = []
+        mark_problems: list[str] = []
         equity = self.cash
         for symbol, position in sorted(self.positions.items()):
             quote = self.last_quotes.get((symbol, session_date))
-            if quote is None:
+            quote_problem = _close_quote_problem(
+                quote, close_at, self.config.max_quote_age_seconds
+            )
+            if quote_problem is not None:
                 missing.append(symbol)
+                mark_problems.append(f"{symbol} ({quote_problem})")
                 continue
+            assert quote is not None
             marked.append(symbol)
             market_value = position.quantity * mark_price(position.direction, quote)
             equity += (
@@ -476,7 +509,8 @@ class _Replay:
             )
         if missing:
             self.data_errors.append(
-                f"{session_date}: missing same-session marks for {', '.join(missing)}"
+                f"{session_date}: missing or stale same-session marks: "
+                f"{', '.join(mark_problems)}"
             )
         self.daily.append(
             DailyEquity(
@@ -533,6 +567,8 @@ class _Replay:
             tuple(self.trades),
             data_errors,
             fills=tuple(self.fills),
+            terminal_cash=self.cash,
+            terminal_open_positions=bool(self.positions),
         )
         benchmarks = _build_benchmarks(self.data, self.config, daily)
         return ReplayResult(
@@ -578,8 +614,21 @@ def _build_benchmarks(
     shares = Decimal(0)
     fee = config.fee_per_fill
     slip = config.slippage_bps / Decimal(10000)
+    cutoff = min(config.end, config.as_of)
+    actions = [action for action in data.corporate_actions if action.symbol == "SPY"]
+    action_index = 0
     daily_points = []
     for point in strategy_daily:
+        while action_index < len(actions) and actions[action_index].effective_at <= point.timestamp:
+            action = actions[action_index]
+            action_index += 1
+            if not config.start <= action.effective_at <= cutoff:
+                continue
+            if action.kind == "SPLIT":
+                shares *= action.value
+            elif action.kind == "CASH_DIVIDEND":
+                cash += shares * action.value
+
         session = data.session_on("SPY", point.session_date)
         quotes = (
             [
@@ -588,6 +637,8 @@ def _build_benchmarks(
                 if quote.symbol == "SPY"
                 and session is not None
                 and session.open_at <= quote.timestamp <= session.close_at
+                and config.start <= quote.timestamp <= point.timestamp
+                and quote.timestamp <= cutoff
             ]
             if session is not None
             else []
@@ -602,6 +653,13 @@ def _build_benchmarks(
                     shares = quantity
                     break
         last_quote = quotes[-1] if quotes else None
+        if (
+            _close_quote_problem(
+                last_quote, point.timestamp, config.max_quote_age_seconds
+            )
+            is not None
+        ):
+            last_quote = None
         if shares > 0 and last_quote is None:
             equity = None
             missing = ("SPY",)

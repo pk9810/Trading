@@ -49,6 +49,14 @@ def test_analysis_bars_reject_stale_naive_and_future_timestamps():
         require_recent_bars([], now=now)
 
 
+def test_analysis_bars_exclude_an_incomplete_hour_without_discarding_history():
+    latest_start = datetime(2026, 12, 18, 15, tzinfo=UTC)
+    bars = _bars(latest_start)
+
+    assert require_recent_bars(bars, now=latest_start + timedelta(minutes=5)) == bars[:-1]
+    assert require_recent_bars(bars, now=latest_start + timedelta(minutes=65)) == bars
+
+
 class _MemoryDatabase:
     def __init__(self):
         self.records = []
@@ -149,6 +157,23 @@ async def test_stale_analysis_data_is_recorded_without_scoring_or_publishing(mon
     assert len(database.memos) == 1
     assert database.memos[0].payload["status"] == "data_rejected"
     assert "Stale 1H" in database.memos[0].payload["rejection_reason"]
+
+
+@pytest.mark.asyncio
+async def test_analysis_scores_only_completed_bars_from_the_production_call_site(monkeypatch):
+    database = _MemoryDatabase()
+    bars = _bars(datetime.now(UTC))
+    agent = _agent(monkeypatch, bars, database)
+    scored_with = []
+
+    def score(_symbol, completed, **_kwargs):
+        scored_with.append(completed)
+        return _setup(54)
+
+    monkeypatch.setattr(agent.engine, "score", score)
+    await agent.handle(_event())
+
+    assert scored_with == [bars[:-1]]
 
 
 @pytest.mark.asyncio

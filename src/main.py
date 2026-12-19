@@ -46,9 +46,15 @@ class Orchestrator:
         await self.learn.catch_up()
         await self.bus.connect()
         # Resolve durable pre-submission intents before consuming any new events.
-        # Recovery uses client order IDs and never blindly resubmits stale signals.
-        await self.execute.recover()
-        await self.monitor.reconcile_open_trades()
+        # A recovery outage must not disable broker-position monitoring.
+        try:
+            await self.execute.recover()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("startup_recovery_failed", error=str(exc))
+        try:
+            await self.monitor.reconcile_open_trades()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("startup_reconciliation_failed", error=str(exc))
         self._running = True
         logger.info("orchestrator_started", mode=settings.trading_mode)
 
@@ -84,13 +90,16 @@ class Orchestrator:
                 await self.execute.handle(event)
             elif event.event_type == EventType.TRADE_CLOSED:
                 await self.learn.handle(event)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.error(
                 "route_error",
                 event_type=event.event_type.value,
                 symbol=event.symbol,
                 error=str(e),
             )
+            # EventBus must leave the input pending when any downstream write or
+            # publication fails. Logging is not acknowledgement-safe handling.
+            raise
 
     async def _scan_loop(self) -> None:
         while self._running:
@@ -102,11 +111,26 @@ class Orchestrator:
 
     async def _monitor_loop(self) -> None:
         while self._running:
+            # Recovery, protection, circuit breakers, and learning have isolated
+            # failure domains: one unavailable dependency cannot silence the rest.
+            try:
+                await self.execute.recover()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("continuous_recovery_error", error=str(exc))
             try:
                 await self.monitor.run_check()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("monitor_loop_error", error=str(exc))
+            try:
+                risk = getattr(self, "risk", None)
+                if risk is not None:
+                    await risk.refresh_entry_circuit_breakers()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("risk_circuit_loop_error", error=str(exc))
+            try:
                 await self.learn.catch_up()
-            except Exception as e:  # noqa: BLE001
-                logger.error("monitor_loop_error", error=str(e))
+            except Exception as exc:  # noqa: BLE001
+                logger.error("learn_loop_error", error=str(exc))
             await asyncio.sleep(settings.monitor_interval)
 
 

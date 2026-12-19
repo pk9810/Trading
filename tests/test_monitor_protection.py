@@ -1,6 +1,6 @@
 """Monitor agent protection — stops and targets must trigger exits."""
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
@@ -190,7 +190,9 @@ class TestExecutableQuotes:
         from src.agents.monitor import executable_quote_price
         from src.models.schemas import Quote
 
-        quote = Quote(symbol="AAPL", price=100.05, bid=100, ask=100.10)
+        quote = Quote(
+            symbol="AAPL", price=100.05, bid=100, ask=100.10, timestamp=datetime.now(UTC)
+        )
         assert executable_quote_price(quote, "LONG") == 100
         assert executable_quote_price(quote, "SHORT") == 100.10
 
@@ -199,7 +201,7 @@ class TestExecutableQuotes:
         from src.agents.monitor import executable_quote_price
         from src.models.schemas import Quote
 
-        quote = Quote(symbol="AAPL", price=100.05)
+        quote = Quote(symbol="AAPL", price=100.05, timestamp=datetime.now(UTC))
         with pytest.raises(ValueError, match="unavailable"):
             executable_quote_price(quote, direction)
 
@@ -209,7 +211,9 @@ class TestExecutableQuotes:
 
         # Actual 2026-12-18 quote: its $16.83 bid and $17.245 midpoint were both
         # below the $17.2931 stop while contemporaneous trades remained near $17.55.
-        quote = Quote(symbol="FRVO", price=17.245, bid=16.83, ask=17.66)
+        quote = Quote(
+            symbol="FRVO", price=17.245, bid=16.83, ask=17.66, timestamp=datetime.now(UTC)
+        )
         with pytest.raises(ValueError, match="spread"):
             executable_quote_price(quote, TradeDirection.LONG.value)
 
@@ -218,7 +222,9 @@ class TestExecutableQuotes:
         from src.agents.monitor import executable_quote_price
         from src.models.schemas import Quote
 
-        quote = Quote(symbol="AAPL", price=100, bid=99, ask=101)
+        quote = Quote(
+            symbol="AAPL", price=100, bid=99, ask=101, timestamp=datetime.now(UTC)
+        )
         with pytest.raises(ValueError, match="spread"):
             executable_quote_price(quote, direction)
 
@@ -226,7 +232,9 @@ class TestExecutableQuotes:
         from src.agents.monitor import executable_quote_price
         from src.models.schemas import Quote
 
-        quote = Quote(symbol="FRVO", price=17.29, bid=17.28, ask=17.30)
+        quote = Quote(
+            symbol="FRVO", price=17.29, bid=17.28, ask=17.30, timestamp=datetime.now(UTC)
+        )
         current = executable_quote_price(quote, TradeDirection.LONG.value)
         hit_stop, _, _, _ = evaluate_exit(
             entry=17.80,
@@ -242,7 +250,9 @@ class TestExecutableQuotes:
         from src.agents.monitor import executable_quote_price
         from src.models.schemas import Quote
 
-        quote = Quote(symbol="FRVO", price=17.555, bid=17.54, ask=17.57)
+        quote = Quote(
+            symbol="FRVO", price=17.555, bid=17.54, ask=17.57, timestamp=datetime.now(UTC)
+        )
         current = executable_quote_price(quote, TradeDirection.LONG.value)
         hit_stop, _, _, _ = evaluate_exit(
             entry=17.80,

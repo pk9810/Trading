@@ -334,6 +334,7 @@ class ReplayConfig:
     initial_cash: Decimal = Decimal(100000)
     slippage_bps: Decimal = Decimal(0)
     fee_per_fill: Decimal = Decimal(0)
+    max_quote_age_seconds: int = 60
     benchmark: str = "CASH"
     minimum_trades: int = 30
     minimum_days: int = 252
@@ -350,6 +351,12 @@ class ReplayConfig:
         _positive(self.fee_per_fill, "fee_per_fill", allow_zero=True)
         if self.slippage_bps >= Decimal(10000):
             raise ResearchDataError("slippage_bps must be below 10000")
+        if (
+            isinstance(self.max_quote_age_seconds, bool)
+            or not isinstance(self.max_quote_age_seconds, int)
+            or self.max_quote_age_seconds <= 0
+        ):
+            raise ResearchDataError("max_quote_age_seconds must be a positive integer")
         if self.benchmark not in {"CASH", "SPY", "NONE"}:
             raise ResearchDataError("benchmark must be CASH, SPY, or NONE")
         if self.minimum_trades < 1 or self.minimum_days < 2:

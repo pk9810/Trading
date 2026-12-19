@@ -13,17 +13,24 @@ MAX_ANALYSIS_BAR_AGE = {
     "4H": timedelta(hours=8),
     "1D": timedelta(days=2),
 }
+_BAR_DURATION = {
+    "15Min": timedelta(minutes=15),
+    "1H": timedelta(hours=1),
+    "4H": timedelta(hours=4),
+    "1D": timedelta(days=1),
+}
 _FUTURE_TOLERANCE = timedelta(minutes=5)
 
 
 def require_recent_bars(
     bars: list[Bar], timeframe: str = "1H", now: datetime | None = None
-) -> None:
-    """Fail closed when decision-stage bars are empty, naive, future, or stale."""
+) -> list[Bar]:
+    """Return fresh completed bars; never score an interval still in progress."""
     if not bars:
         raise MarketDataUnavailable(f"No real {timeframe} bars available for analysis")
     max_age = MAX_ANALYSIS_BAR_AGE.get(timeframe)
-    if max_age is None:
+    duration = _BAR_DURATION.get(timeframe)
+    if max_age is None or duration is None:
         raise MarketDataUnavailable(f"Unsupported analysis timeframe: {timeframe}")
 
     current = now or datetime.now(UTC)
@@ -39,13 +46,23 @@ def require_recent_bars(
         timestamps.append(timestamp.astimezone(UTC))
 
     latest = max(timestamps)
-    age = current - latest
-    if age < -_FUTURE_TOLERANCE:
+    if current - latest < -_FUTURE_TOLERANCE:
         raise MarketDataUnavailable(
             f"Latest {timeframe} analysis bar is in the future: {latest.isoformat()}"
         )
+
+    completed = [
+        bar
+        for bar, timestamp in zip(bars, timestamps, strict=True)
+        if timestamp + duration <= current
+    ]
+    if not completed:
+        raise MarketDataUnavailable(f"No completed {timeframe} bars available for analysis")
+    latest_completed = max(bar.timestamp for bar in completed).astimezone(UTC)
+    age = current - latest_completed
     if age > max_age:
         raise MarketDataUnavailable(
-            f"Stale {timeframe} analysis bars: latest={latest.isoformat()}, "
+            f"Stale {timeframe} analysis bars: latest={latest_completed.isoformat()}, "
             f"age={age}, maximum={max_age}"
         )
+    return completed

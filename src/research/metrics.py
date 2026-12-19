@@ -112,9 +112,26 @@ def summarize(
     trades: tuple[ClosedTrade, ...],
     data_errors: tuple[str, ...] = (),
     fills: tuple[Fill, ...] | None = None,
+    terminal_cash: Decimal | None = None,
+    terminal_open_positions: bool | None = None,
 ) -> Summary:
     complete = [point for point in daily if point.equity is not None]
-    final_equity = complete[-1].equity if complete else None
+    # The last observation, not the last historically complete observation, is
+    # authoritative. A flat replay can always value terminal equity as actual cash.
+    final_equity = daily[-1].equity if daily else None
+    cutoff = min(config.end, config.as_of)
+    terminal_mark_stale = bool(
+        terminal_open_positions
+        and (not daily or cutoff > daily[-1].timestamp)
+    )
+    if terminal_open_positions is False and terminal_cash is not None:
+        final_equity = terminal_cash
+    elif terminal_mark_stale or (
+        fills and daily and max(fill.timestamp for fill in fills) > daily[-1].timestamp
+    ):
+        # Any later cutoff or fill invalidates an earlier close-only equity value.
+        # Open positions require a fresh executable terminal mark, not stale equity.
+        final_equity = None
     winning_trades = [trade for trade in trades if trade.net_pnl > 0]
     losing_trades = [trade for trade in trades if trade.net_pnl < 0]
     wins = sum((trade.net_pnl for trade in winning_trades), Decimal(0))
@@ -139,6 +156,8 @@ def summarize(
     average_loss = losses / len(losing_trades) if losing_trades else None
 
     reasons = list(data_errors)
+    if terminal_mark_stale:
+        reasons.append("terminal equity requires fresh marks for open positions")
     if len(trades) < config.minimum_trades:
         reasons.append(f"insufficient closed trades: {len(trades)} < {config.minimum_trades}")
     if len(complete) < config.minimum_days:
@@ -196,7 +215,7 @@ def summarize_benchmark(
     initial_cash: Decimal,
 ) -> BenchmarkResult:
     complete = [point for point in daily if point.equity is not None]
-    final_equity = complete[-1].equity if complete else None
+    final_equity = daily[-1].equity if daily else None
     total_return = (
         float((final_equity - initial_cash) / initial_cash)
         if final_equity is not None and initial_cash > 0

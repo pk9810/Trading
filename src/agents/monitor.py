@@ -1,9 +1,11 @@
 import math
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy import select
 
-from src.accounting import reconstruct
+from src.accounting import FeeActivity, Fill, reconstruct
+from src.agents.safety import record_incident, resolve_incident
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
@@ -86,7 +88,13 @@ def _held_seconds(opened_at: datetime | None, now: datetime) -> float:
 
 
 def executable_quote_price(quote, direction: str) -> float:
-    """Return a trustworthy executable-side exit price, never a midpoint fallback."""
+    """Return a fresh trustworthy executable-side exit price, never a midpoint."""
+    timestamp = getattr(quote, "timestamp", None)
+    if timestamp is None or timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        raise ValueError("Executable quote timestamp must include a timezone")
+    age = datetime.now(UTC) - timestamp.astimezone(UTC)
+    if age > timedelta(seconds=settings.quote_max_age_seconds) or age < -timedelta(minutes=5):
+        raise ValueError("Executable quote is stale or future-dated")
     if quote.bid is None or quote.ask is None:
         raise ValueError("Executable bid/ask is unavailable")
     try:
@@ -136,20 +144,19 @@ def decide_exit(
     ):
         return "stop_hit" if hit_stop else "target_hit"
 
-    if pnl_pct < MIN_TARGET_PNL_PCT:
-        return None
     held = _held_seconds(opened_at, now)
-    if held < profit_min_hold:
-        return None
-
     is_short = direction in {TradeDirection.SHORT.value, "SHORT"}
     peak_gain = (entry - peak) if is_short else (peak - entry)
     giveback = (current - peak) if is_short else (peak - current)
     peak_r = peak_gain / abs(entry - stop) if entry != stop else 0.0
     giveback_frac = giveback / peak_gain if peak_gain > 0 else 0.0
 
-    if peak_r >= TRAIL_ARM_R and giveback_frac >= TRAIL_GIVEBACK:
+    # Once armed, a fast reversal must not disarm the trail merely because the
+    # current quote fell below the profit-booking threshold. Stops still win above.
+    if held >= profit_min_hold and peak_r >= TRAIL_ARM_R and giveback_frac >= TRAIL_GIVEBACK:
         return "trail_exit"
+    if pnl_pct < MIN_TARGET_PNL_PCT or held < profit_min_hold:
+        return None
     if r_multiple >= BOOK_AT_R:
         return "book_1r"
     if held >= stall_seconds and pnl_pct >= STALL_MIN_PNL_PCT and giveback_frac >= 0.15:
@@ -175,15 +182,29 @@ class MonitorAgent:
     async def reconcile_open_trades(self) -> int:
         """Apply actual FILL activities, including partial and external exits."""
         closed_events: list[dict] = []
+        protection_resolved: list[str] = []
+        ownership_resolved: list[str] = []
         async with async_session() as session:
             rows = await session.execute(
                 select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
             )
             trades = rows.scalars().all()
+            symbol_counts = {}
+            for row in trades:
+                key = (row.market, row.symbol.upper())
+                symbol_counts[key] = symbol_counts.get(key, 0) + 1
             for trade in trades:
                 from src.models.schemas import MarketType
 
+                if symbol_counts[(trade.market, trade.symbol.upper())] != 1:
+                    trade.status = "reconcile"
+                    trade.reconciliation_status = "ambiguous_trade_ownership"
+                    trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                        UTC
+                    ).replace(tzinfo=None)
+                    continue
                 adapter = self.registry.get(MarketType(trade.market))
+                position = None
                 try:
                     positions = await adapter.get_positions()
                     position = next(
@@ -192,8 +213,21 @@ class MonitorAgent:
                     ledger = await self._ledger_for_trade(adapter, trade)
                     cycle = self._matching_cycle(trade, ledger)
                     if cycle is None:
-                        trade.status = "reconcile"
-                        trade.reconciliation_status = "matching_fill_cycle_not_found"
+                        if (
+                            position is not None
+                            and position.direction.value == trade.direction
+                            and abs(position.quantity - trade.quantity) <= 1e-7
+                            and trade.broker_order_id
+                        ):
+                            # The exact broker entry ID and current residual are
+                            # known; a delayed activities feed must not disable exits.
+                            trade.reconciliation_status = "accounting_unavailable"
+                        else:
+                            trade.status = "reconcile"
+                            trade.reconciliation_status = "matching_fill_cycle_not_found"
+                            trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                                UTC
+                            ).replace(tzinfo=None)
                         continue
 
                     kind, item = cycle
@@ -201,6 +235,9 @@ class MonitorAgent:
                         if position is not None:
                             trade.status = "reconcile"
                             trade.reconciliation_status = "closed_cycle_but_broker_position_exists"
+                            trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                                UTC
+                            ).replace(tzinfo=None)
                             continue
                         self._apply_round_trip(trade, item)
                         closed_events.append(self._close_event(trade))
@@ -219,6 +256,9 @@ class MonitorAgent:
                     ):
                         trade.status = "reconcile"
                         trade.reconciliation_status = "broker_ledger_quantity_mismatch"
+                        trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                            UTC
+                        ).replace(tzinfo=None)
                         continue
 
                     prior_status = trade.reconciliation_status or ""
@@ -230,11 +270,23 @@ class MonitorAgent:
                     trade.fees = float(item.realized_fees)
                     if item.exits:
                         trade.last_fill_id = item.exits[-1].fill_id
-                    if trade.protection == "broker_stop":
+                    trading_session = MarketSession.REGULAR
+                    if isinstance(adapter, AlpacaAdapter):
+                        trading_session = await adapter.trading_session(require_known=True)
+                    if (
+                        trading_session is not MarketSession.REGULAR
+                        and trade.entry_session is not None
+                        and trade.entry_session != MarketSession.REGULAR.value
+                    ):
+                        # A regular-session native stop does not protect an
+                        # extended-hours entry after that session ends.
+                        trade.protection = "software"
+                    if trade.protection == "broker_stop" and trading_session is MarketSession.REGULAR:
                         restore_stop = getattr(adapter, "restore_protective_stop", None)
                         if restore_stop is None:
                             trade.status = "reconcile"
                             trade.reconciliation_status = "protection_restore_unsupported"
+                            trade.protection_failed_at = trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
                             continue
                         if not await restore_stop(
                             trade.symbol,
@@ -244,6 +296,7 @@ class MonitorAgent:
                         ):
                             trade.status = "reconcile"
                             trade.reconciliation_status = "protection_restore_failed"
+                            trade.protection_failed_at = trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
                             logger.error(
                                 "trade_protection_restore_failed",
                                 symbol=trade.symbol,
@@ -253,36 +306,106 @@ class MonitorAgent:
                     trade.reconciliation_status = (
                         "partial_exit_reconciled" if item.exits else "reconciled"
                     )
-                    if not prior_status.startswith("protection") or trade.protection == "broker_stop":
+                    entry_failure = prior_status.startswith(
+                        ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                    )
+                    if not entry_failure and (
+                        not prior_status.startswith("protection")
+                        or trade.protection == "broker_stop"
+                    ):
                         trade.status = "open"
+                    elif entry_failure:
+                        trade.reconciliation_status = prior_status
 
                     if trade.protection == "unresolved":
+                        # Never flatten a whole symbol from accounting recovery.
+                        # The owned trade remains eligible for software protection.
                         trade.status = "reconcile"
-                        cleanup = await adapter.close_position(trade.symbol)
-                        trade.reconciliation_status = f"protection_cleanup_{cleanup.status}"
+                        trade.reconciliation_status = "protection_unresolved"
+                        trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                            UTC
+                        ).replace(tzinfo=None)
+                    else:
+                        if (
+                            trade.protection == "broker_stop"
+                            and trading_session is MarketSession.REGULAR
+                        ):
+                            # Reaching this point means restore_protective_stop
+                            # confirmed native protection during this accounting pass.
+                            trade.protection_failed_at = None
+                            protection_resolved.append(trade.trace_id)
+                        # Software protection is cleared only by run_check after a
+                        # fresh quote and successful protective evaluation. Accounting
+                        # reconstruction alone cannot prove that exits are operational.
+                        ownership_resolved.extend(
+                            (
+                                f"orphan:{trade.market}:{trade.symbol.upper()}",
+                                f"orphan_position:{trade.market}:{trade.symbol.upper()}",
+                                f"ownership_conflict:{trade.market}:{trade.symbol.upper()}",
+                            )
+                        )
                 except Exception as exc:  # noqa: BLE001
-                    trade.status = "reconcile"
-                    trade.reconciliation_status = "broker_data_unavailable"
+                    position_matches = position is not None and (
+                        position.direction.value == trade.direction
+                    )
+                    if position_matches:
+                        # Fill/fee accounting is independent of emergency exits.
+                        # run_check re-verifies this position and quote before acting.
+                        trade.reconciliation_status = "accounting_unavailable"
+                    else:
+                        trade.status = "reconcile"
+                        trade.reconciliation_status = "broker_data_unavailable"
+                        trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                            UTC
+                        ).replace(tzinfo=None)
                     logger.error("trade_reconcile_failed", symbol=trade.symbol, error=str(exc))
             await session.commit()
 
+        for key in ownership_resolved:
+            await resolve_incident(key, session_factory=async_session)
+        for trace_id in protection_resolved:
+            await resolve_incident(f"protection:{trace_id}", session_factory=async_session)
         for event in closed_events:
+            await resolve_incident(f"protection:{event['trace_id']}", session_factory=async_session)
+            await resolve_incident(f"entry_risk:{event['trace_id']}", session_factory=async_session)
+            await resolve_incident(f"execution:{event['trace_id']}", session_factory=async_session)
             await self._publish_close(event)
         return len(closed_events)
 
     async def _ledger_for_trade(self, adapter, trade: TradeRecord):
+        symbol = trade.symbol.upper()
         after = trade.opened_at - timedelta(minutes=5)
-        fills = [
-            row
-            for row in await adapter.get_fills(after)
-            if row["symbol"].upper() == trade.symbol.upper()
-        ]
-        fills.sort(key=lambda row: row["time"])
+
+        async def read_fills(since: datetime) -> list[Fill]:
+            rows = await adapter.get_fills(since)
+            normalized = [
+                Fill.from_activity(row)
+                for row in rows
+                if str(row.get("symbol") or "").upper() == symbol
+            ]
+            return sorted(normalized, key=lambda row: row.timestamp)
+
+        fills = await read_fills(after)
         if trade.broker_order_id:
+            expected = Decimal(str(trade.initial_quantity or trade.quantity or 0))
+            entry_quantity = sum(
+                (row.quantity for row in fills if row.order_id == trade.broker_order_id),
+                Decimal(0),
+            )
+            if not any(row.order_id == trade.broker_order_id for row in fills) or (
+                expected > 0 and entry_quantity + Decimal("0.0000001") < expected
+            ):
+                # opened_at initially records the terminal fill. A partial entry
+                # can precede the five-minute window; entries are day orders, so
+                # one prior UTC day retrieves the complete same-session order.
+                earlier = trade.opened_at - timedelta(days=1)
+                fills = await read_fills(earlier)
+                after = min(after, earlier)
+
             entry_indexes = [
                 index
                 for index, row in enumerate(fills)
-                if row.get("order_id") == trade.broker_order_id
+                if row.order_id == trade.broker_order_id
             ]
             if not entry_indexes:
                 return reconstruct([], [])
@@ -290,17 +413,28 @@ class MonitorAgent:
             # short cycle and consume a rapid re-entry. The durable entry order
             # ID is the cycle boundary; fills before it belong to another trade.
             fills = fills[entry_indexes[0] :]
-        fill_ids = {row["id"] for row in fills}
-        order_ids = {row.get("order_id") for row in fills if row.get("order_id")}
+
+        if not fills:
+            return reconstruct([], [])
+        cycle_start = fills[0].timestamp
+        after = min(after, _naive_utc(cycle_start))
+        fill_ids = {row.activity_id for row in fills}
+        order_ids = {row.order_id for row in fills if row.order_id}
         fee_rows = await adapter.get_fee_activities(after)
-        fees = [
-            row
-            for row in fee_rows
-            if (row.get("symbol") or "").upper() == trade.symbol.upper()
-            or row.get("order_id") in order_ids
-            or row.get("fill_id") in fill_ids
-            or row.get("fill_activity_id") in fill_ids
-        ]
+        fees = []
+        for row in fee_rows:
+            fee = FeeActivity.from_activity(row)
+            if fee.fill_id in fill_ids or fee.order_id in order_ids:
+                fees.append(fee)
+            elif (
+                fee.fill_id is None
+                and fee.order_id is None
+                and fee.symbol == symbol
+                and fee.timestamp >= cycle_start
+            ):
+                # Symbol-only fees from an earlier position are not charges on
+                # this cycle. Direct fill/order evidence remains authoritative.
+                fees.append(fee)
         return reconstruct(fills, fees)
 
     @staticmethod
@@ -321,13 +455,19 @@ class MonitorAgent:
                 for component in entries
             )
 
-        for trip in ledger.round_trips:
-            if trip.symbol == trade.symbol.upper() and matches(trip.entries):
-                return "closed", trip
-        for position in ledger.open_positions:
-            if position.symbol == trade.symbol.upper() and matches(position.entries):
-                return "open", position
-        return None
+        candidates = [
+            ("closed", trip)
+            for trip in ledger.round_trips
+            if trip.symbol == trade.symbol.upper() and matches(trip.entries)
+        ]
+        candidates.extend(
+            ("open", position)
+            for position in ledger.open_positions
+            if position.symbol == trade.symbol.upper() and matches(position.entries)
+        )
+        # A legacy row without its entry order ID cannot safely choose between
+        # adjacent cycles that both match its coarse timestamp.
+        return candidates[0] if len(candidates) == 1 else None
 
     @staticmethod
     def _apply_round_trip(trade: TradeRecord, trip) -> None:
@@ -397,34 +537,172 @@ class MonitorAgent:
     async def run_check(self) -> int:
         closed = await self.reconcile_open_trades()
         exit_requested = False
+        protection_upgraded = []
+        protection_checked = []
+        protected_reconcile = {
+            "accounting_unavailable",
+            "broker_data_unavailable",
+            "protection_restore_failed",
+            "protection_restore_unsupported",
+            "protection_or_levels_failed",
+            "protection_session_unavailable",
+            "protection_quote_unavailable",
+            "protection_exit_failed",
+            "protection_unresolved",
+            "execution_price_limit_exceeded",
+            "fill_risk_limit_exceeded",
+        }
         async with async_session() as session:
-            result = await session.execute(select(TradeRecord).where(TradeRecord.status == "open"))
-            open_trades = result.scalars().all()
+            result = await session.execute(
+                select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
+            )
+            monitored_trades = result.scalars().all()
 
-            for trade in open_trades:
+            for trade in monitored_trades:
                 from src.models.schemas import MarketType
 
+                reconciliation = trade.reconciliation_status or ""
+                if (
+                    trade.status == "reconcile"
+                    and reconciliation not in protected_reconcile
+                    and not reconciliation.startswith(
+                        ("protection_cleanup_", "entry_cleanup_")
+                    )
+                ):
+                    continue
                 if not levels_are_sane(
                     trade.direction, trade.entry_price, trade.stop_loss, trade.target_price
                 ):
                     trade.status = "reconcile"
                     trade.reconciliation_status = "invalid_stored_levels"
+                    trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                        UTC
+                    ).replace(tzinfo=None)
                     logger.error("levels_reconcile_required", symbol=trade.symbol)
                     continue
 
                 adapter = self.registry.get(MarketType(trade.market))
+                trading_session = MarketSession.REGULAR
                 if isinstance(adapter, AlpacaAdapter):
-                    trading_session = await adapter.trading_session()
+                    try:
+                        trading_session = await adapter.trading_session(require_known=True)
+                    except Exception as exc:  # noqa: BLE001
+                        if trade.protection != "broker_stop":
+                            if not (trade.reconciliation_status or "").startswith(
+                                ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                            ):
+                                trade.reconciliation_status = "protection_session_unavailable"
+                            trade.protection_failed_at = (
+                                trade.protection_failed_at
+                                or datetime.now(UTC).replace(tzinfo=None)
+                            )
+                        logger.warning(
+                            "monitor_session_failed", symbol=trade.symbol, error=str(exc)
+                        )
+                        continue
                     if trading_session is MarketSession.CLOSED:
                         continue
+
+                # Accounting degradation is not proof that a position vanished.
+                # Require current broker ownership/direction before any exit request.
+                try:
+                    positions = await adapter.get_positions()
+                except Exception as exc:  # noqa: BLE001
+                    trade.reconciliation_status = "broker_data_unavailable"
+                    trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                        UTC
+                    ).replace(tzinfo=None)
+                    logger.warning("monitor_positions_failed", symbol=trade.symbol, error=str(exc))
+                    continue
+                position = next(
+                    (p for p in positions if p.symbol.upper() == trade.symbol.upper()), None
+                )
+                if position is None:
+                    continue
+                same_symbol = [
+                    row
+                    for row in monitored_trades
+                    if row.symbol.upper() == trade.symbol.upper()
+                ]
+                if len(same_symbol) != 1:
+                    trade.status = "reconcile"
+                    trade.reconciliation_status = "ambiguous_trade_ownership"
+                    trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                        UTC
+                    ).replace(tzinfo=None)
+                    logger.error("monitor_trade_ownership_ambiguous", symbol=trade.symbol)
+                    continue
+                if (
+                    position.direction.value != trade.direction
+                    or abs(position.quantity - trade.quantity) > 1e-7
+                ):
+                    trade.status = "reconcile"
+                    trade.reconciliation_status = "broker_position_ownership_mismatch"
+                    trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                        UTC
+                    ).replace(tzinfo=None)
+                    logger.error("monitor_position_ownership_mismatch", symbol=trade.symbol)
+                    continue
+
+                if (
+                    trading_session is not MarketSession.REGULAR
+                    and trade.entry_session is not None
+                    and trade.entry_session != MarketSession.REGULAR.value
+                ):
+                    trade.protection = "software"
+                if trading_session is MarketSession.REGULAR and trade.protection == "software":
+                    # Upgrade software-only entries when native protection becomes
+                    # available; failure never disables the software checks below.
+                    restore = getattr(adapter, "restore_protective_stop", None)
+                    restored = False
+                    if restore is not None:
+                        try:
+                            restored = await restore(
+                                trade.symbol,
+                                position.direction,
+                                float(position.quantity),
+                                trade.stop_loss,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "monitor_protection_upgrade_failed",
+                                symbol=trade.symbol,
+                                error=str(exc),
+                            )
+                    if restored:
+                        trade.protection = "broker_stop"
+                        trade.reconciliation_status = "native_stop_active"
+                        trade.protection_failed_at = None
+                        protection_upgraded.append(trade.trace_id)
+                    else:
+                        trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                            UTC
+                        ).replace(tzinfo=None)
+
                 try:
                     quote = await adapter.get_quote(trade.symbol)
                 except Exception as exc:  # noqa: BLE001
+                    if trade.protection != "broker_stop":
+                        if not (trade.reconciliation_status or "").startswith(
+                            ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                        ):
+                            trade.reconciliation_status = "protection_quote_unavailable"
+                        trade.protection_failed_at = (
+                            trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
+                        )
                     logger.warning("monitor_quote_failed", symbol=trade.symbol, error=str(exc))
                     continue
                 try:
                     current = executable_quote_price(quote, trade.direction)
                 except (TypeError, ValueError) as exc:
+                    if trade.protection != "broker_stop":
+                        if not (trade.reconciliation_status or "").startswith(
+                            ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                        ):
+                            trade.reconciliation_status = "protection_quote_unavailable"
+                        trade.protection_failed_at = (
+                            trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
+                        )
                     logger.warning(
                         "monitor_executable_quote_unavailable",
                         symbol=trade.symbol,
@@ -456,43 +734,128 @@ class MonitorAgent:
                 )
 
                 if reason:
-                    close_result = await adapter.close_position(trade.symbol)
+                    try:
+                        if isinstance(adapter, AlpacaAdapter):
+                            close_result = await adapter.close_position(
+                                trade.symbol,
+                                expected_direction=TradeDirection(trade.direction),
+                                expected_quantity=float(position.quantity),
+                            )
+                        else:
+                            close_result = await adapter.close_position(trade.symbol)
+                    except Exception as exc:  # noqa: BLE001
+                        trade.protection_failed_at = trade.protection_failed_at or datetime.now(
+                            UTC
+                        ).replace(tzinfo=None)
+                        logger.error(
+                            "monitor_exit_request_failed",
+                            symbol=trade.symbol,
+                            reason=reason,
+                            error=str(exc),
+                        )
+                        continue
+                    close_status = getattr(close_result, "status", "")
+                    if close_status in {"failed", "rejected"}:
+                        if not (trade.reconciliation_status or "").startswith(
+                            ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                        ):
+                            trade.reconciliation_status = "protection_exit_failed"
+                        trade.protection_failed_at = (
+                            trade.protection_failed_at or datetime.now(UTC).replace(tzinfo=None)
+                        )
+                        logger.error(
+                            "monitor_exit_request_rejected",
+                            symbol=trade.symbol,
+                            reason=reason,
+                            status=close_status,
+                        )
+                        continue
                     trade.close_reason = reason
                     trade.reconciliation_status = f"exit_requested:{reason}"
                     exit_requested = True
-                    if getattr(close_result, "status", "") not in {"filled", "closed"}:
+                    if close_status not in {"filled", "closed"}:
                         logger.warning(
                             "profit_close_pending",
                             symbol=trade.symbol,
                             reason=reason,
-                            status=getattr(close_result, "status", "unknown"),
+                            status=close_status or "unknown",
                         )
                     # No quote-based PnL is written here. The following broker
                     # ledger pass records actual partial or complete fills.
                     continue
 
-                await publish_stage_event(
-                    self.bus,
-                    trace_id=trade.trace_id,
-                    event_type=EventType.POSITION_UPDATE,
-                    stage=PipelineStage.MONITOR.value,
-                    symbol=trade.symbol,
-                    market=trade.market,
-                    payload={
-                        "current_price": current,
-                        "pnl_pct": round(pnl_pct, 2),
-                        "entry": trade.entry_price,
-                        "stop": trade.stop_loss,
-                        "target": trade.target_price,
-                        "quantity": trade.quantity,
-                        "realized_pnl": trade.realized_pnl,
-                        "peak_price": trade.peak_price,
-                    },
-                    memo=f"Monitoring: {trade.symbol} @ {current:.4f}, PnL={pnl_pct:.2f}%",
-                )
+                if trade.protection == "software" and not (
+                    trade.reconciliation_status or ""
+                ).startswith(("entry_risk", "entry_cleanup", "execution_", "fill_risk")):
+                    # A fresh executable quote and completed no-exit evaluation prove
+                    # the software protection path is operational again.
+                    trade.protection_failed_at = None
+                    protection_checked.append(trade.trace_id)
+
+                try:
+                    await publish_stage_event(
+                        self.bus,
+                        trace_id=trade.trace_id,
+                        event_type=EventType.POSITION_UPDATE,
+                        stage=PipelineStage.MONITOR.value,
+                        symbol=trade.symbol,
+                        market=trade.market,
+                        payload={
+                            "current_price": current,
+                            "pnl_pct": round(pnl_pct, 2),
+                            "entry": trade.entry_price,
+                            "stop": trade.stop_loss,
+                            "target": trade.target_price,
+                            "quantity": trade.quantity,
+                            "realized_pnl": trade.realized_pnl,
+                            "peak_price": trade.peak_price,
+                            "reconciliation_status": trade.reconciliation_status,
+                            "protection": trade.protection,
+                        },
+                        memo=f"Monitoring: {trade.symbol} @ {current:.4f}, PnL={pnl_pct:.2f}%",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    # Informational publication for one symbol must not suppress
+                    # another position's protective checks during a Redis outage.
+                    logger.error(
+                        "monitor_position_update_failed",
+                        symbol=trade.symbol,
+                        error=str(exc),
+                    )
+                    continue
 
             await session.commit()
 
+        for trace_id in dict.fromkeys(protection_upgraded + protection_checked):
+            await resolve_incident(f"protection:{trace_id}", session_factory=async_session)
+        await self._escalate_protection_failures()
         if exit_requested:
             closed += await self.reconcile_open_trades()
         return closed
+
+    async def _escalate_protection_failures(self) -> None:
+        cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+            seconds=settings.protection_incident_grace_seconds
+        )
+        async with async_session() as session:
+            rows = await session.execute(
+                select(TradeRecord).where(
+                    TradeRecord.status.in_(("open", "reconcile")),
+                    TradeRecord.protection_failed_at.is_not(None),
+                    TradeRecord.protection_failed_at <= cutoff,
+                )
+            )
+            incidents = [
+                (
+                    f"protection:{trade.trace_id}",
+                    trade.symbol,
+                    trade.market,
+                    trade.reconciliation_status or "protection_unavailable",
+                )
+                for trade in rows.scalars().all()
+            ]
+        for key, symbol, market, detail in incidents:
+            await record_incident(
+                key, symbol, market, "protection", detail, session_factory=async_session
+            )
+            logger.error("protection_incident_open", symbol=symbol, detail=detail)

@@ -5,7 +5,14 @@ import pytest
 
 from src.markets.alpaca.adapter import AlpacaAdapter
 from src.markets.alpaca.sessions import MarketSession
+from src.markets.errors import MarketDataUnavailable
 from src.models.schemas import MarketType, OrderRequest, TradeDirection
+
+
+@pytest.fixture(autouse=True)
+def extended_entry_test_opt_in(monkeypatch):
+    """Extended-order mechanics are tested explicitly; production default stays off."""
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.extended_hours_entries_enabled", True)
 
 
 class FakeResponse:
@@ -72,6 +79,25 @@ async def test_regular_entry_keeps_market_order_and_broker_stop(monkeypatch):
     assert requests[0]["order_class"] == "oto"
     assert requests[0]["stop_loss"] == {"stop_price": "95.0"}
     assert "extended_hours" not in requests[0]
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_extended_entry_is_disabled_unless_explicitly_enabled(monkeypatch):
+    adapter = AlpacaAdapter()
+    patch_session(monkeypatch, adapter, MarketSession.OVERNIGHT)
+    monkeypatch.setattr("src.markets.alpaca.adapter.settings.extended_hours_entries_enabled", False)
+    submitted = []
+
+    async def post(*args, **kwargs):
+        submitted.append((args, kwargs))
+        return FakeResponse(201, filled())
+
+    monkeypatch.setattr(adapter._client, "post", post)
+    result = await adapter.place_order(order())
+
+    assert result.status == "rejected"
+    assert submitted == []
     await adapter.close()
 
 
@@ -448,6 +474,8 @@ async def test_missing_calendar_fails_order_routing_closed(monkeypatch):
     monkeypatch.setattr(adapter, "_refresh_calendar", no_calendar)
 
     assert await adapter.trading_session() is MarketSession.CLOSED
+    with pytest.raises(MarketDataUnavailable, match="calendar is unavailable"):
+        await adapter.trading_session(require_known=True)
     await adapter.close()
 
 

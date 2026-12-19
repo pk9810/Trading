@@ -78,17 +78,17 @@ MonitorDecideExit = Callable[..., str | None]
 
 @dataclass(frozen=True, slots=True)
 class TechnicalCoreStrategy:
-    """Adapt a frozen technical entry and a pure monitor-style ``decide_exit``.
+    """Adapt frozen technical entries and the full production exit evaluator.
 
     ``entry`` receives the just-completed bar and a tuple containing only bars
-    completed at that instant.  ``decide_exit`` is dependency-injected because
-    importing the application's monitor module would also import its live broker
-    adapter.  A caller can supply the actual pure function without granting this
-    package any live execution capability.
+    completed at that instant.  ``decide_exit`` is required and dependency-injected
+    because importing the application's monitor module would also import its live
+    broker adapter.  The composition root must supply the actual production pure
+    function; a stops/targets-only fallback would not be a production-style replay.
     """
 
     entry: EntryCallable
-    decide_exit: MonitorDecideExit | None = None
+    decide_exit: MonitorDecideExit
     min_hold_seconds: int = 0
     name: str = "technical-core"
     version: str = "1.0.0"
@@ -96,8 +96,11 @@ class TechnicalCoreStrategy:
     def __post_init__(self) -> None:
         if not callable(self.entry):
             raise TypeError("entry must be callable")
-        if self.decide_exit is not None and not callable(self.decide_exit):
-            raise TypeError("decide_exit must be a pure callable")
+        if not callable(self.decide_exit):
+            raise TypeError(
+                "the full production decide_exit callable is required; "
+                "stops/targets-only exits are not production-style"
+            )
         if self.min_hold_seconds < 0:
             raise ValueError("min_hold_seconds cannot be negative")
 
@@ -131,27 +134,19 @@ class TechnicalCoreStrategy:
         if quote.symbol != position.symbol:
             return None
         current = quote.bid if position.direction is Direction.LONG else quote.ask
-        if self.decide_exit is None:
-            reason = None
-            if position.stop is not None and (
-                (position.direction is Direction.LONG and current <= position.stop)
-                or (position.direction is Direction.SHORT and current >= position.stop)
-            ):
-                reason = "stop_hit"
-        else:
-            if position.stop is None or position.target is None:
-                raise MissingDataError("monitor-style exits require frozen stop and target levels")
-            reason = self.decide_exit(
-                direction=position.direction.value,
-                entry=float(position.entry_price),
-                stop=float(position.stop),
-                target=float(position.target),
-                current=float(current),
-                peak=float(position.peak_price),
-                opened_at=position.opened_at,
-                now=quote.timestamp,
-                min_hold_seconds=self.min_hold_seconds,
-            )
+        if position.stop is None or position.target is None:
+            raise MissingDataError("monitor-style exits require frozen stop and target levels")
+        reason = self.decide_exit(
+            direction=position.direction.value,
+            entry=float(position.entry_price),
+            stop=float(position.stop),
+            target=float(position.target),
+            current=float(current),
+            peak=float(position.peak_price),
+            opened_at=position.opened_at,
+            now=quote.timestamp,
+            min_hold_seconds=self.min_hold_seconds,
+        )
         if reason is None:
             return None
         return ExitSignal(symbol=quote.symbol, signal_at=quote.timestamp, reason=reason)

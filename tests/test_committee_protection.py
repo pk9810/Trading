@@ -47,9 +47,11 @@ class TestCommitteeSanitization:
         assert sanitized.capital_allocation_pct == 0.0
         assert "Risk engine veto" in sanitized.thesis
 
-    def test_allocation_clamped_to_one(self, committee):
+    def test_allocation_above_one_fails_closed(self, committee):
         decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="Over-allocate", capital_allocation_pct=2.5)
-        assert committee._sanitize_decision(decision, {"approved": True}).capital_allocation_pct == 1.0
+        sanitized = committee._sanitize_decision(decision, {"approved": True})
+        assert sanitized.decision == "NO_GO"
+        assert sanitized.capital_allocation_pct == 0.0
 
     def test_negative_allocation_becomes_no_go(self, committee):
         decision = CommitteeDecision(decision="GO", entry_confirmed=True, thesis="Negative size", capital_allocation_pct=-0.5)

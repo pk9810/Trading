@@ -4,23 +4,24 @@ import subprocess
 from pathlib import Path
 
 
-def test_deployer_explicitly_enables_paper_submission_without_live_trading():
+def test_deployer_explicitly_keeps_paper_submission_disabled():
     script = (
         Path(__file__).resolve().parents[1] / "deploy" / "deploy.sh"
     ).read_text()
 
     assert "TRADING_MODE=paper" in script
     assert "ALPACA_PAPER=true" in script
-    assert "ORDER_SUBMISSION_ENABLED=true" in script
-    assert "ORDER_SUBMISSION_ENABLED=false" not in script
+    assert "ORDER_SUBMISSION_ENABLED=false" in script
+    assert "ORDER_SUBMISSION_ENABLED=true" not in script
+    assert "EXTENDED_HOURS_ENTRIES_ENABLED=false" in script
     assert "TRADING_MODE=live" not in script
     assert "ALPACA_PAPER=false" not in script
 
     launcher = (
         Path(__file__).resolve().parents[1] / "deploy" / "remote-start.sh"
     ).read_text()
-    assert 'data.get("execution_mode") == "paper"' in launcher
-    assert 'data.get("order_submission_enabled") is True' in launcher
+    assert 'data.get("execution_mode") == "shadow"' in launcher
+    assert 'data.get("order_submission_enabled") is False' in launcher
 
 
 def test_deployer_sets_thirty_second_full_market_scans():
@@ -53,6 +54,12 @@ def test_deployer_pins_approved_paper_risk_limits():
     for setting in (
         "RISK_PER_TRADE=0.0125",
         "DAILY_RISK_LIMIT=0.03",
+        "DAILY_REALIZED_LOSS_LIMIT=0.03",
+        "DAILY_EQUITY_DRAWDOWN_LIMIT=0.03",
+        "MAX_ENTRY_SLIPPAGE_PCT=0.5",
+        "EXTENDED_HOURS_ENTRIES_ENABLED=false",
+        "RECOVERY_GRACE_SECONDS=120",
+        "PROTECTION_INCIDENT_GRACE_SECONDS=300",
         "MAX_EXPOSURE=0.075",
         "MAX_POSITION_EXPOSURE=0.03",
     ):

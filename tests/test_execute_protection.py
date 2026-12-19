@@ -150,13 +150,17 @@ class TestExecuteEventGating:
         monkeypatch.setattr(execute_agent.registry, "get", lambda _market: FakeAdapter())
         monkeypatch.setattr("src.agents.execute.async_session", lambda: _NoDbSession())
 
+        async def released(_trace_id, _session_factory):
+            return True
+
+        monkeypatch.setattr("src.agents.execute.release_daily_risk", released)
         await execute_agent.handle(committee_event("shadow-entry"))
 
         assert submitted == []
         assert closed == []
 
     @pytest.mark.asyncio
-    async def test_unconfirmed_zero_fill_entry_is_reconciled(self, execute_agent, monkeypatch):
+    async def test_unconfirmed_zero_fill_entry_never_liquidates_a_symbol(self, execute_agent, monkeypatch):
         from src.models.schemas import OrderResult
 
         monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
@@ -181,10 +185,10 @@ class TestExecuteEventGating:
 
         await execute_agent.handle(committee_event("uncertain-entry"))
 
-        assert closed == ["AAPL"]
+        assert closed == []
 
     @pytest.mark.asyncio
-    async def test_fill_without_timestamp_is_flattened_not_recorded(
+    async def test_fill_without_timestamp_is_quarantined_not_liquidated(
         self, execute_agent, monkeypatch
     ):
         from src.models.schemas import OrderResult
@@ -218,7 +222,7 @@ class TestExecuteEventGating:
 
         await execute_agent.handle(committee_event("missing-fill-time"))
 
-        assert closed == ["AAPL"]
+        assert closed == []
 
 
 def committee_event(trace_id: str) -> TradeEvent:

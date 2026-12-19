@@ -109,10 +109,10 @@ next-quote rule.
 
 ### A. Completed-bar technical core
 
-`TechnicalCoreStrategy` accepts two fixed callables:
+`TechnicalCoreStrategy` requires two fixed callables:
 
 - `entry(current_completed_bar, completed_history) -> EntryDecision | None`;
-- optionally, a pure monitor-compatible `decide_exit(**kwargs)`.
+- the full production monitor-compatible `decide_exit(**kwargs)`.
 
 The entry callback receives no quotes and no incomplete/future bars. Direction,
 stop, and target levels are fixed in `EntryDecision`; actual fills validate their
@@ -121,11 +121,14 @@ current LONG bid or SHORT ask, actual volume-weighted entry, running favorable
 peak, actual open time, and current timestamp.
 
 The application's actual `src.agents.monitor.decide_exit` is pure, but its module
-is **not** safely importable here because module import also imports the live
-Alpaca adapter. Consequently this package does not import it. A caller that has
-a safely isolated reference to that pure function can inject it without changing
-replay code. With no exit callable, the adapter implements side-aware LONG and
-SHORT stops. There is no parameter search.
+also imports the live Alpaca adapter. Consequently the isolated research package
+does not import it. Production-style replays must use
+`src.replay_composition.production_technical_strategy(entry)` at the application
+boundary. That factory explicitly injects the actual production function,
+`TARGET_MIN_HOLD_SECONDS`, and `STRATEGY_VERSION`; a stops/targets-only substitute
+or omitted exit evaluator is rejected. The replay engine still receives only
+immutable local records and has no broker or network capability. There is no
+parameter search.
 
 ### B. SPY first/last-half-hour momentum
 

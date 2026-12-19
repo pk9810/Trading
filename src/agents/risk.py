@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import func, select, text, update
 
+from src.agents.safety import entry_halt_state, refresh_entry_halt_state, unresolved_incidents
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
@@ -28,7 +29,7 @@ async def release_daily_risk(trace_id: str, session_factory) -> bool:
     """Release an unused reservation; filled/ambiguous executions never call this."""
     try:
         async with session_factory() as session:
-            await session.execute(
+            result = await session.execute(
                 update(RiskReservation)
                 .where(
                     RiskReservation.trace_id == trace_id,
@@ -36,6 +37,13 @@ async def release_daily_risk(trace_id: str, session_factory) -> bool:
                 )
                 .values(status="released")
             )
+            if result.rowcount != 1:
+                existing = await session.scalar(
+                    select(RiskReservation).where(RiskReservation.trace_id == trace_id)
+                )
+                if existing is None or existing.status != "released":
+                    await session.rollback()
+                    return False
             await session.commit()
         return True
     except Exception as exc:  # noqa: BLE001
@@ -97,10 +105,16 @@ class RiskAgent:
         sector = setup.get("sector")
 
         adapter = self.registry.get(event.market)
+        circuit = {"halted": True, "reasons": ["risk_state_unavailable"]}
+        incidents = []
         try:
             equity = await adapter.get_equity()
             positions = await adapter.get_positions()
             self.daily_risk_used = await self._load_daily_risk_used()
+            async with async_session() as session:
+                circuit = await entry_halt_state(equity, session)
+                incidents = await unresolved_incidents(session)
+                await session.commit()
         except Exception as exc:  # noqa: BLE001
             logger.error("risk_state_unavailable", symbol=event.symbol, error=str(exc))
             await publish_stage_event(
@@ -125,6 +139,15 @@ class RiskAgent:
             market=event.market.value,
             symbol=event.symbol,
         )
+        account_violations = [f"Entry circuit breaker: {reason}" for reason in circuit["reasons"]]
+        account_violations.extend(
+            f"Unresolved {incident.kind} recovery incident: {incident.symbol}"
+            for incident in incidents
+        )
+        if account_violations:
+            assessment.approved = False
+            assessment.violations.extend(account_violations)
+            assessment.memo = "Risk Engine: REJECTED. " + "; ".join(assessment.violations)
         if assessment.approved:
             reserved = await self._reserve_daily_risk(event, assessment)
             if not reserved:
@@ -220,10 +243,32 @@ class RiskAgent:
                         )
                         or 0.0
                     )
-                    return (
-                        existing.status == "reserved"
-                        and existing.trade_date == self._trade_date()
+                    persisted = (existing.risk_pct, existing.risk_amount, existing.position_size)
+                    if (
+                        existing.status != "reserved"
+                        or existing.trade_date != self._trade_date()
+                        or existing.symbol.upper() != event.symbol.upper()
+                        or any(
+                            isinstance(value, bool)
+                            or not isinstance(value, (int, float))
+                            or not math.isfinite(value)
+                            or value <= 0
+                            for value in persisted
+                        )
+                    ):
+                        # Legacy rows without an exact quantity cannot authorize a
+                        # retry whose newly calculated size might be larger.
+                        return False
+                    assessment.position_size = float(existing.position_size)
+                    assessment.risk_pct = float(existing.risk_pct)
+                    assessment.risk_amount = float(existing.risk_amount)
+                    assessment.memo = (
+                        "Risk Engine: APPROVED_FOR_SIMULATION. Reused persisted reservation: "
+                        f"Size={assessment.position_size:.2f}, "
+                        f"Risk={assessment.risk_pct:.2%}, "
+                        f"Amount=${assessment.risk_amount:.2f}."
                     )
+                    return True
                 used = float(
                     await session.scalar(
                         select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
@@ -243,6 +288,7 @@ class RiskAgent:
                         trade_date=self._trade_date(),
                         risk_pct=assessment.risk_pct,
                         risk_amount=assessment.risk_amount,
+                        position_size=assessment.position_size,
                     )
                 )
                 self.daily_risk_used = used + assessment.risk_pct
@@ -363,23 +409,43 @@ class RiskAgent:
             memo=memo,
         )
 
+    async def refresh_entry_circuit_breakers(self) -> None:
+        """Refresh the persistent daily baseline even when no candidates arrive."""
+        for adapter in self.registry.all():
+            try:
+                equity = await adapter.get_equity()
+                await refresh_entry_halt_state(equity, session_factory=async_session)
+            except Exception as exc:  # noqa: BLE001
+                # Initial and final entry checks independently fail closed.
+                logger.error("entry_circuit_refresh_failed", error=str(exc))
+
     async def get_risk_overview(self) -> dict:
         self.daily_risk_used = await self._load_daily_risk_used()
         total_equity = 0.0
         total_exposure = 0.0
         open_count = 0
+        circuits = []
         for adapter in self.registry.all():
             equity = await adapter.get_equity()
             positions = await adapter.get_positions()
             total_equity += equity
             total_exposure += sum(p.quantity * p.current_price for p in positions)
             open_count += len(positions)
+            circuits.append(
+                await refresh_entry_halt_state(equity, session_factory=async_session)
+            )
+        async with async_session() as session:
+            incidents = await unresolved_incidents(session)
 
         exposure_pct = total_exposure / total_equity if total_equity > 0 else 0
         status = "SAFE"
         if exposure_pct > settings.max_exposure * 0.8:
             status = "WARNING"
-        if self.daily_risk_used >= settings.daily_risk_limit:
+        if (
+            self.daily_risk_used >= settings.daily_risk_limit
+            or any(circuit["halted"] for circuit in circuits)
+            or incidents
+        ):
             status = "HALTED"
 
         return {
@@ -388,5 +454,18 @@ class RiskAgent:
             "daily_risk_used_pct": self.daily_risk_used * 100,
             "open_positions": open_count,
             "total_exposure_pct": round(exposure_pct * 100, 2),
+            "daily_realized_pnl": sum(circuit["realized_pnl"] for circuit in circuits),
+            "daily_realized_loss_pct": max(
+                (circuit["realized_loss_pct"] * 100 for circuit in circuits),
+                default=0.0,
+            ),
+            "daily_equity_drawdown_pct": max(
+                (circuit["equity_drawdown_pct"] * 100 for circuit in circuits),
+                default=0.0,
+            ),
+            "circuit_breaker_reasons": sorted(
+                {reason for circuit in circuits for reason in circuit["reasons"]}
+            ),
+            "recovery_incidents": len(incidents),
             "status": status,
         }

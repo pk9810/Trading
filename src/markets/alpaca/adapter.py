@@ -91,12 +91,18 @@ class AlpacaAdapter(MarketAdapter):
     def is_market_open(self) -> bool:
         return self._routing_session() is not MarketSession.CLOSED
 
-    async def trading_session(self, now: datetime | None = None) -> MarketSession:
+    async def trading_session(
+        self, now: datetime | None = None, *, require_known: bool = False
+    ) -> MarketSession:
         now = now or datetime.now(UTC)
         if not self._calendar_covers(now) or self._calendar_stale():
             await self._refresh_calendar(now)
         if not self._calendar_covers(now):
             logger.warning("alpaca_calendar_unavailable")
+            if require_known:
+                raise MarketDataUnavailable("Alpaca calendar is unavailable")
+            # Order routing remains fail-closed, while protection monitoring can
+            # distinguish this outage from a confirmed closed market.
             return MarketSession.CLOSED
         return session_at(now, self._calendar_days)
 
@@ -534,6 +540,8 @@ class AlpacaAdapter(MarketAdapter):
             return self._rejected_order(order)
         if session is MarketSession.REGULAR:
             return await self._place_regular_order(order)
+        if not settings.extended_hours_entries_enabled:
+            return self._rejected_order(order, "extended_hours_entries_disabled")
         return await self._place_extended_order(order, session)
 
     def _rejected_order(self, order: OrderRequest, reason: str | None = None) -> OrderResult:
@@ -582,6 +590,14 @@ class AlpacaAdapter(MarketAdapter):
         }
         if order.client_order_id:
             payload["client_order_id"] = order.client_order_id
+        if order.entry_limit_price is not None:
+            entry_limit = float(order.entry_limit_price)
+            if not math.isfinite(entry_limit) or entry_limit <= 0:
+                return self._rejected_order(order, "invalid_entry_limit")
+            # A marketable limit preserves the entry price ceiling/floor. It is
+            # distinct from the optional bracket take-profit below.
+            payload["type"] = "limit"
+            payload["limit_price"] = str(round(entry_limit, 2))
         if order.stop_price and order.limit_price:
             payload["order_class"] = "bracket"
             payload["stop_loss"] = {"stop_price": str(round(float(order.stop_price), 2))}
@@ -711,15 +727,28 @@ class AlpacaAdapter(MarketAdapter):
 
             bid, ask = await self._latest_bid_ask(order.symbol, session)
             is_long = order.direction == TradeDirection.LONG
-            limit_price = ask if is_long else bid
+            executable = ask if is_long else bid
+            limit_price = executable
+            if order.entry_limit_price is not None:
+                limit_price = float(order.entry_limit_price)
+                if not math.isfinite(limit_price) or limit_price <= 0:
+                    return self._rejected_order(order, "invalid_entry_limit")
+                if (is_long and executable > limit_price + 1e-9) or (
+                    not is_long and executable < limit_price - 1e-9
+                ):
+                    return self._rejected_order(order, "entry_limit_crossed")
             reference = float(order.reference_price or 0)
             if reference > 0:
                 slippage_pct = (
-                    (limit_price - reference) / reference * 100
+                    (executable - reference) / reference * 100
                     if is_long
-                    else (reference - limit_price) / reference * 100
+                    else (reference - executable) / reference * 100
                 )
-                if slippage_pct > settings.extended_max_entry_slippage_pct:
+                max_slippage = min(
+                    settings.max_entry_slippage_pct,
+                    settings.extended_max_entry_slippage_pct,
+                )
+                if slippage_pct > max_slippage:
                     logger.warning(
                         "extended_entry_slippage_blocked",
                         symbol=order.symbol,
@@ -1088,29 +1117,44 @@ class AlpacaAdapter(MarketAdapter):
             rows = resp.json() or []
             if not isinstance(rows, list):
                 return False
-            stops = [
+            candidates = [
                 row
                 for row in rows
                 if row.get("side") == expected_side
                 and row.get("type") in {"stop", "stop_limit"}
                 and row.get("status") not in TERMINAL_ORDER_STATUSES
             ]
+            active_statuses = {"new", "partially_filled"}
+            if any(row.get("status") not in active_statuses for row in candidates):
+                logger.error("broker_stop_transition_unresolved", symbol=symbol)
+                return False
+            stops = candidates
             if len(stops) > 1:
                 logger.error("broker_stop_requires_reconciliation", symbol=symbol, count=len(stops))
                 return False
 
+            existing_filled = 0.0
             if stops:
                 order_id = stops[0].get("id")
                 if not order_id:
                     return False
                 existing_qty = float(stops[0].get("qty") or 0)
+                existing_filled = float(stops[0].get("filled_qty") or 0)
                 existing_stop = float(stops[0].get("stop_price") or 0)
+                existing_remaining = existing_qty - existing_filled
                 if (
-                    abs(existing_qty - quantity) <= 1e-9
+                    existing_filled >= 0
+                    and existing_remaining >= 0
+                    and abs(existing_remaining - quantity) <= 1e-9
                     and abs(existing_stop - round(float(stop_price), 2)) <= 1e-9
                 ):
                     return True
-                payload = {"qty": rounded_quantity, "stop_price": rounded_stop}
+                # Preserve already-filled quantity when resizing a partial stop;
+                # the requested position quantity is the remaining protection.
+                payload = {
+                    "qty": str(round(quantity + existing_filled)),
+                    "stop_price": rounded_stop,
+                }
                 response = await self._client.patch(
                     f"{self._base}/v2/orders/{order_id}", json=payload
                 )
@@ -1137,13 +1181,15 @@ class AlpacaAdapter(MarketAdapter):
                 return False
             latest = response.json() or {}
             actual_qty = float(latest.get("qty") or 0)
+            actual_filled = float(latest.get("filled_qty") or 0)
             actual_stop = float(latest.get("stop_price") or 0)
             return (
                 bool(latest.get("id"))
-                and latest.get("status") not in TERMINAL_ORDER_STATUSES
+                and latest.get("status") in active_statuses
                 and latest.get("side") == expected_side
                 and latest.get("type") in {"stop", "stop_limit"}
-                and abs(actual_qty - quantity) <= 1e-9
+                and actual_filled >= 0
+                and abs(actual_qty - actual_filled - quantity) <= 1e-9
                 and abs(actual_stop - round(float(stop_price), 2)) <= 1e-9
             )
         except Exception as exc:  # noqa: BLE001
@@ -1198,10 +1244,38 @@ class AlpacaAdapter(MarketAdapter):
             logger.warning("alpaca_position_sectors_unavailable", error=str(exc))
         return positions
 
-    async def close_position(self, symbol: str) -> OrderResult:
+    async def close_position(
+        self,
+        symbol: str,
+        *,
+        expected_direction: TradeDirection | None = None,
+        expected_quantity: float | None = None,
+    ) -> OrderResult:
         session = await self.trading_session()
         if session is MarketSession.CLOSED:
             return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+        if expected_direction is not None or expected_quantity is not None:
+            # Revalidate immediately before cancelling any native stop. Recovery
+            # and software exits must never close an unrelated/resized position.
+            if expected_direction is None or expected_quantity is None:
+                return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+            try:
+                response = await self._client.get(f"{self._base}/v2/positions/{symbol}")
+                if response.status_code != 200:
+                    return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+                signed = float((response.json() or {}).get("qty") or 0)
+                direction = TradeDirection.LONG if signed > 0 else TradeDirection.SHORT
+                if (
+                    signed == 0
+                    or direction != expected_direction
+                    or not math.isfinite(expected_quantity)
+                    or abs(abs(signed) - expected_quantity) > 1e-7
+                ):
+                    logger.error("alpaca_close_ownership_mismatch", symbol=symbol)
+                    return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
+            except Exception as exc:  # noqa: BLE001
+                logger.error("alpaca_close_ownership_unavailable", symbol=symbol, error=str(exc))
+                return OrderResult(order_id=f"close-{symbol}", symbol=symbol, status="failed")
         if session is MarketSession.REGULAR:
             return await self._close_regular_position(symbol)
         return await self._close_extended_position(symbol, session)

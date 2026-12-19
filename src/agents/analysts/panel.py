@@ -52,7 +52,7 @@ class AnalystPanel:
                 adapter.get_bars(event.symbol, timeframe="1H", limit=100),
                 timeout=15,
             )
-            require_recent_bars(bars, timeframe="1H")
+            bars = require_recent_bars(bars, timeframe="1H")
         except Exception as e:
             logger.warning("analyst_bars_unavailable", symbol=event.symbol, error=str(e))
             bars = []

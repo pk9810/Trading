@@ -4,16 +4,30 @@ import json
 import math
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 
-from src.agents.risk import release_daily_risk, resize_daily_risk
+from src.agents.risk import release_daily_risk, resize_daily_risk, sector_key
+from src.agents.safety import (
+    entry_halt_state,
+    record_incident,
+    resolve_incident,
+    trade_date,
+    unresolved_incidents,
+)
 from src.bus.events import EventBus, publish_stage_event
 from src.config import settings
 from src.logging_config import logger
 from src.markets.alpaca.adapter import TERMINAL_ORDER_STATUSES, AlpacaAdapter
 from src.markets.alpaca.sessions import MarketSession
 from src.markets.registry import MarketRegistry
-from src.models.db import AgentMemo, ExecutionIntent, TradeRecord, async_session
+from src.models.db import (
+    AgentMemo,
+    ExecutionIntent,
+    RecoveryIncident,
+    RiskReservation,
+    TradeRecord,
+    async_session,
+)
 from src.models.schemas import (
     EventType,
     MarketType,
@@ -30,7 +44,6 @@ RECOVERABLE_INTENT_STATUSES = (
     "submitting",
     "uncertain",
     "fill_received",
-    "protection_failed",
 )
 PROTECTION_CONFIRMATION_ATTEMPTS = 3
 PROTECTION_CONFIRMATION_INTERVAL_SECONDS = 0.5
@@ -64,8 +77,6 @@ class ExecuteAgent:
         allocation = event.payload.get("capital_allocation_pct", 1.0)
         decision = event.payload.get("decision")
 
-        # Defense-in-depth for malformed or pre-schema queued events. Recovery of
-        # an already-submitted intent remains separate and is never blocked here.
         if (
             not isinstance(decision, dict)
             or decision.get("decision") != "GO"
@@ -78,7 +89,6 @@ class ExecuteAgent:
             logger.warning("execute_blocked", symbol=event.symbol, reason="committee_approval_stale")
             await self._reject_before_intent(event, "committee_approval_stale")
             return
-
         if not self._validate_execution(risk, levels, allocation, direction):
             logger.warning("execute_blocked", symbol=event.symbol, reason="validation_failed")
             await release_daily_risk(event.trace_id, async_session)
@@ -86,8 +96,6 @@ class ExecuteAgent:
 
         approved_size = float(risk.get("position_size", 0))
         allocated_size = approved_size * allocation
-        # The committee may reduce but never increase the approved whole-share
-        # size. A fraction below one share is rejected, never rounded up.
         position_size = float(max(0, math.floor(allocated_size + 1e-9)))
         entry = float(levels["entry"])
         if position_size < 1 or position_size * entry + 1e-9 < settings.min_position_notional:
@@ -108,10 +116,13 @@ class ExecuteAgent:
             return
 
         pre_submit_quote = None
+        executable = entry
+        entry_limit_price = None
         if settings.order_submission_enabled:
             try:
                 quote = await adapter.get_quote(event.symbol)
                 executable = self._validate_execution_quote(quote, event.symbol, direction)
+                entry_limit_price = self._entry_limit_price(direction, entry)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "execute_blocked",
@@ -135,6 +146,17 @@ class ExecuteAgent:
                 )
                 await self._reject_before_intent(event, "execution_setup_invalidated", detail)
                 return
+            slippage_pct = self._adverse_slippage_pct(direction, entry, executable)
+            if slippage_pct > settings.max_entry_slippage_pct + 1e-12:
+                detail = (
+                    f"Executable entry slippage {slippage_pct:.6f}% exceeds "
+                    f"{settings.max_entry_slippage_pct:.6f}%"
+                )
+                logger.warning(
+                    "execute_blocked", symbol=event.symbol, reason="execution_slippage_exceeded"
+                )
+                await self._reject_before_intent(event, "execution_slippage_exceeded", detail)
+                return
             pre_submit_quote = quote.model_dump(mode="json")
 
         client_order_id = self._client_order_id(event.trace_id)
@@ -144,8 +166,9 @@ class ExecuteAgent:
             direction=TradeDirection(direction),
             quantity=position_size,
             stop_price=levels.get("stop"),
+            entry_limit_price=entry_limit_price,
             limit_price=None,
-            reference_price=levels.get("entry"),
+            reference_price=entry,
             client_order_id=client_order_id,
         )
         try:
@@ -215,99 +238,414 @@ class ExecuteAgent:
                 return
 
         if not settings.order_submission_enabled:
+            released = await release_daily_risk(event.trace_id, async_session)
+            if not released:
+                await self._set_intent_status(
+                    intent,
+                    "rejected",
+                    error="Shadow intent could not release its live risk reservation",
+                )
+                await record_incident(
+                    f"shadow:{event.trace_id}",
+                    event.symbol,
+                    event.market.value,
+                    "shadow_accounting",
+                    "Shadow reservation release failed; no broker order was submitted",
+                    session_factory=async_session,
+                )
+                return
             await self._set_intent_status(intent, "shadow", result={"reason": "shadow_mode"})
             logger.info("execute_shadow_intent", symbol=event.symbol, client_order_id=client_order_id)
             return
 
-        await self._set_intent_status(intent, "submitting", submitted=True)
-        result = await adapter.place_order(order)
-        result_status = (
-            "fill_received"
-            if (
-                result.status == "filled"
-                and result.filled_price
-                and result.filled_qty
-                and result.filled_at
+        allowed, reason, detail = await self._final_submission_check(intent, adapter)
+        if not allowed:
+            logger.warning("execute_final_gate_blocked", symbol=event.symbol, reason=reason)
+            await self._set_intent_status(
+                intent,
+                "rejected",
+                result={"final_gate": {"reason": reason, "detail": detail}},
+                error=detail,
             )
-            else "uncertain"
-            if result.status in {"failed", "filled"} or bool(result.filled_qty)
-            else "rejected"
+            await release_daily_risk(event.trace_id, async_session)
+            return
+
+        await self._set_intent_status(intent, "submitting", submitted=True)
+        try:
+            result = await adapter.place_order(order)
+        except Exception as exc:  # noqa: BLE001
+            await self._set_intent_status(intent, "uncertain", error=str(exc)[:500])
+            await self._quarantine_intent(intent, "submission_exception", str(exc)[:500])
+            return
+
+        complete_fill = bool(
+            result.status == "filled"
+            and result.filled_price
+            and result.filled_qty
+            and result.filled_at
         )
+        if complete_fill:
+            await self._set_intent_status(
+                intent,
+                "fill_received",
+                result=result.model_dump(mode="json"),
+                broker_order_id=result.order_id,
+            )
+            await self._record_fill(intent, result)
+            return
+
+        clean_rejection = (
+            result.status in {"rejected", "canceled", "expired"}
+            and not result.filled_qty
+            and not result.filled_price
+        )
+        result_status = "rejected" if clean_rejection else "uncertain"
         await self._set_intent_status(
             intent,
             result_status,
             result=result.model_dump(mode="json"),
             broker_order_id=result.order_id,
-            error=None if result_status == "fill_received" else f"Broker status: {result.status}",
+            error=None if clean_rejection else f"Broker status: {result.status}",
+        )
+        if clean_rejection:
+            await release_daily_risk(event.trace_id, async_session)
+            await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
+            return
+
+        # Never flatten a symbol after an ambiguous submission. The exact client
+        # order is recovered continuously; any partial fill becomes an owned trade.
+        await self._quarantine_intent(
+            intent,
+            "ambiguous_submission",
+            f"Broker status {result.status}; exact order/fill recovery required",
         )
 
-        if result_status == "rejected":
-            await release_daily_risk(event.trace_id, async_session)
-            return
+    async def _final_submission_check(self, intent: ExecutionIntent, adapter) -> tuple[bool, str, str]:
+        """Serialize the last portfolio/risk decision with all other submissions."""
+        try:
+            async with async_session() as session, session.begin():
+                bind = session.bind
+                if bind is not None and bind.dialect.name == "postgresql":
+                    await session.execute(text("SELECT pg_advisory_xact_lock(741852963)"))
 
-        if result_status != "fill_received":
-            if result.status == "failed" or result.filled_qty:
-                cleanup = await adapter.close_position(event.symbol)
-                await self._set_intent_status(
-                    intent,
-                    "uncertain",
-                    result={
-                        "entry": result.model_dump(mode="json"),
-                        "cleanup": cleanup.model_dump(mode="json"),
-                    },
-                    error="Ambiguous entry requires broker/fill reconciliation",
+                reservation = await session.scalar(
+                    select(RiskReservation).where(RiskReservation.trace_id == intent.trace_id)
                 )
-                logger.error(
-                    "execute_uncertain_entry_cleanup",
-                    symbol=event.symbol,
-                    filled_qty=result.filled_qty,
-                    cleanup_status=cleanup.status,
-                )
-            return
+                if (
+                    reservation is None
+                    or reservation.status != "reserved"
+                    or reservation.trade_date != trade_date()
+                    or not math.isfinite(reservation.risk_pct)
+                    or not math.isfinite(reservation.risk_amount)
+                    or reservation.risk_pct <= 0
+                    or reservation.risk_amount <= 0
+                ):
+                    return False, "risk_reservation_inactive", "Active current-day risk budget is required"
 
-        await self._record_fill(intent, result)
+                event = TradeEvent.model_validate(intent.request["event"])
+                risk = event.payload.get("risk", {})
+                for field in ("risk_pct", "risk_amount"):
+                    supplied = risk.get(field)
+                    if supplied is not None and (
+                        isinstance(supplied, bool)
+                        or not isinstance(supplied, (int, float))
+                        or not math.isfinite(supplied)
+                        or supplied <= 0
+                        or abs(float(supplied) - float(getattr(reservation, field))) > 0.005
+                    ):
+                        return (
+                            False,
+                            "risk_reservation_mismatch",
+                            f"Reserved {field} does not match approval",
+                        )
+
+                incidents = await unresolved_incidents(session)
+                if incidents:
+                    return False, "recovery_incident", f"{len(incidents)} unresolved recovery incident(s)"
+
+                rows = await session.execute(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.status.in_(
+                            ("approved", "submitting", "uncertain", "fill_received", "protection_failed")
+                        )
+                    )
+                )
+                pending = list(rows.scalars().all())
+                if any(
+                    row.trace_id != intent.trace_id and row.status in {"uncertain", "fill_received"}
+                    for row in pending
+                ):
+                    return False, "pending_execution_recovery", "Another execution requires reconciliation"
+
+                equity = await adapter.get_equity()
+                positions = await adapter.get_positions()
+                circuit = await entry_halt_state(equity, session)
+                if circuit["halted"]:
+                    return False, "entry_circuit_breaker", ",".join(circuit["reasons"])
+
+                order = OrderRequest.model_validate(intent.request["order"])
+                levels = event.payload.get("setup", {}).get("levels", {})
+                required_risk = float(order.quantity) * abs(
+                    float(levels.get("entry") or 0) - float(levels.get("stop") or 0)
+                )
+                if reservation.risk_amount + 0.005 < required_risk:
+                    return False, "risk_reservation_too_small", "Reserved amount is below planned stop risk"
+
+                used_risk = float(
+                    await session.scalar(
+                        select(func.coalesce(func.sum(RiskReservation.risk_pct), 0.0)).where(
+                            RiskReservation.trade_date == trade_date(),
+                            RiskReservation.status == "reserved",
+                        )
+                    )
+                    or 0.0
+                )
+                if used_risk > settings.daily_risk_limit + 1e-12:
+                    return False, "daily_risk_limit", "Persistent daily planned-risk budget is exhausted"
+
+                actual_exposure = 0.0
+                actual_symbols = set()
+                sector_counts = {}
+                for position in positions:
+                    symbol = str(getattr(position, "symbol", "")).upper()
+                    quantity = float(getattr(position, "quantity", 0))
+                    price = float(getattr(position, "current_price", 0))
+                    if (
+                        not symbol
+                        or not math.isfinite(quantity)
+                        or not math.isfinite(price)
+                        or quantity <= 0
+                        or price <= 0
+                    ):
+                        return False, "broker_position_invalid", "Broker positions contain invalid values"
+                    if symbol == intent.symbol.upper():
+                        return False, "already_holding", f"Broker already holds {intent.symbol}"
+                    actual_symbols.add(symbol)
+                    actual_exposure += quantity * price
+                    sector = sector_key(getattr(position, "sector", None))
+                    if sector is None:
+                        return False, "position_sector_unknown", f"Sector unavailable for {symbol}"
+                    sector_counts[sector] = sector_counts.get(sector, 0) + 1
+
+                planned_exposure = 0.0
+                pending_symbols = set()
+                for row in pending:
+                    if row.trace_id == intent.trace_id:
+                        continue
+                    if row.symbol.upper() == intent.symbol.upper():
+                        return False, "pending_symbol_conflict", f"Another intent owns {intent.symbol}"
+                    try:
+                        other_order = OrderRequest.model_validate(row.request["order"])
+                        price = float(other_order.reference_price or 0)
+                        quantity = float(other_order.quantity)
+                        other_event = TradeEvent.model_validate(row.request["event"])
+                        other_sector = sector_key(
+                            other_event.payload.get("setup", {}).get("sector")
+                        )
+                    except (KeyError, TypeError, ValueError) as exc:
+                        return False, "pending_intent_invalid", f"Unreadable pending intent: {exc}"
+                    if (
+                        not math.isfinite(price)
+                        or not math.isfinite(quantity)
+                        or price <= 0
+                        or quantity <= 0
+                        or other_sector is None
+                    ):
+                        return False, "pending_intent_invalid", "Pending intent has invalid exposure/sector"
+                    pending_symbols.add(row.symbol.upper())
+                    planned_exposure += price * quantity
+                    sector_counts[other_sector] = sector_counts.get(other_sector, 0) + 1
+
+                candidate_sector = sector_key(event.payload.get("setup", {}).get("sector"))
+                if candidate_sector is None:
+                    return False, "candidate_sector_unknown", "Candidate sector cannot be verified"
+                if sector_counts.get(candidate_sector, 0) >= settings.max_sector_positions:
+                    return False, "sector_capacity", f"Sector capacity reached for {candidate_sector}"
+
+                occupied = actual_symbols | pending_symbols | {intent.symbol.upper()}
+                if len(occupied) > settings.max_open_positions:
+                    return False, "position_slots", "Broker and pending intents fill all position slots"
+
+                pre_quote = intent.request.get("pre_submit_quote") or {}
+                executable = float(
+                    pre_quote.get("ask" if intent.direction != "SHORT" else "bid")
+                    or order.reference_price
+                    or 0
+                )
+                candidate_notional = float(order.quantity) * executable
+                if not math.isfinite(candidate_notional) or candidate_notional <= 0:
+                    return False, "candidate_exposure_invalid", "Candidate exposure is not finite"
+                if candidate_notional > equity * settings.max_position_exposure + 1e-9:
+                    return False, "position_exposure", "Candidate exceeds per-name exposure"
+                if (
+                    actual_exposure + planned_exposure + candidate_notional
+                    > equity * settings.max_exposure + 1e-9
+                ):
+                    return False, "portfolio_exposure", "Broker plus pending exposure exceeds portfolio cap"
+
+                intent_row = await session.scalar(
+                    select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
+                )
+                if intent_row is None or intent_row.status != "approved":
+                    return False, "intent_state_changed", "Durable intent is no longer approved"
+                return True, "approved", "Final portfolio and account checks passed"
+        except Exception as exc:  # noqa: BLE001
+            logger.error("execute_final_gate_failed", symbol=intent.symbol, error=str(exc))
+            return False, "final_gate_unavailable", str(exc)[:500]
+
+    async def _quarantine_intent(self, intent: ExecutionIntent, kind: str, detail: str) -> None:
+        await record_incident(
+            f"execution:{intent.trace_id}",
+            intent.symbol,
+            intent.market,
+            kind,
+            detail,
+            session_factory=async_session,
+        )
+        logger.error("execution_quarantined", symbol=intent.symbol, kind=kind, detail=detail)
+
+    @staticmethod
+    def _adverse_slippage_pct(direction: str, reference: float, fill: float) -> float:
+        if reference <= 0 or fill <= 0:
+            return math.inf
+        if direction.upper() == "SHORT":
+            return (reference - fill) / reference * 100
+        return (fill - reference) / reference * 100
+
+    @classmethod
+    def _entry_limit_price(cls, direction: str, reference: float) -> float:
+        fraction = settings.max_entry_slippage_pct / 100
+        if direction.upper() == "SHORT":
+            # A sell limit is a floor: round upward without weakening it.
+            return math.ceil(reference * (1 - fraction) * 100 - 1e-9) / 100
+        # A buy limit is a ceiling: round downward without weakening it.
+        return math.floor(reference * (1 + fraction) * 100 + 1e-9) / 100
 
     async def _record_fill(self, intent: ExecutionIntent, result: OrderResult) -> bool:
-        """Persist a real fill only after actual-fill levels and protection reconcile."""
-        if not result.filled_price or not result.filled_qty or not result.filled_at:
-            event = TradeEvent.model_validate(intent.request["event"])
-            adapter = self.registry.get(event.market)
-            cleanup = await adapter.close_position(event.symbol)
+        """Persist an exact broker fill, bounded risk, and confirmed protection."""
+        event = TradeEvent.model_validate(intent.request["event"])
+        adapter = self.registry.get(event.market)
+        valid_fill = bool(
+            result.filled_price
+            and result.filled_qty
+            and result.filled_at
+            and result.order_id
+            and not result.order_id.startswith(("rejected-", "uncertain-"))
+            and result.symbol.upper() == intent.symbol.upper()
+            and (result.client_order_id is None or result.client_order_id == intent.client_order_id)
+        )
+        if valid_fill:
+            valid_fill = all(
+                math.isfinite(float(value)) and float(value) > 0
+                for value in (result.filled_price, result.filled_qty)
+            )
+        if not valid_fill:
             await self._set_intent_status(
                 intent,
                 "uncertain",
-                result={
-                    "entry": result.model_dump(mode="json"),
-                    "cleanup": cleanup.model_dump(mode="json"),
-                },
-                error="Terminal fill lacks price, quantity, or timestamp; cleanup requested",
+                result=result.model_dump(mode="json"),
+                error="Terminal fill lacks authoritative ownership, price, quantity, or timestamp",
+            )
+            await self._quarantine_intent(
+                intent,
+                "malformed_fill",
+                "Exact broker order/fill reconciliation required; no symbol cleanup attempted",
             )
             return False
-        event = TradeEvent.model_validate(intent.request["event"])
+
         setup = event.payload.get("setup", {})
         levels = setup.get("levels", {})
         direction = intent.direction
-        entry_price = result.filled_price
-        filled_quantity = result.filled_qty
+        entry_price = float(result.filled_price)
+        filled_quantity = float(result.filled_qty)
         filled_at = result.filled_at
         if filled_at.tzinfo is not None:
             filled_at = filled_at.astimezone(UTC).replace(tzinfo=None)
+
+        planned_entry = float(levels.get("entry") or entry_price)
+        planned_stop = float(levels.get("stop") or 0)
+        planned_target = float(levels.get("target") or 0)
+        planned_distance = abs(planned_entry - planned_stop)
+        planned_reward = abs(planned_target - planned_entry)
+        reward_ratio = max(
+            settings.min_risk_reward,
+            planned_reward / planned_distance if planned_distance > 0 else settings.min_risk_reward,
+        )
         stop, target = rebase_levels(
             direction,
             entry_price,
-            levels.get("entry") or entry_price,
-            levels.get("stop") or 0,
-            levels.get("target") or 0,
+            planned_entry,
+            planned_stop,
+            planned_target,
             settings.min_risk_reward,
         )
+
+        risk_cap = float(intent.quantity) * planned_distance
+        approved_amount = event.payload.get("risk", {}).get("risk_amount")
+        if (
+            isinstance(approved_amount, (int, float))
+            and not isinstance(approved_amount, bool)
+            and math.isfinite(approved_amount)
+            and approved_amount > 0
+        ):
+            risk_cap = min(risk_cap, float(approved_amount))
+        async with async_session() as db:
+            reservation = await db.scalar(
+                select(RiskReservation).where(RiskReservation.trace_id == intent.trace_id)
+            )
+            if (
+                reservation is not None
+                and math.isfinite(reservation.risk_amount)
+                and reservation.risk_amount > 0
+            ):
+                risk_cap = min(risk_cap, float(reservation.risk_amount))
+
+        max_distance = risk_cap / filled_quantity if filled_quantity > 0 else 0.0
+        if max_distance <= 0 or not math.isfinite(max_distance):
+            await self._quarantine_intent(intent, "fill_risk_invalid", "No positive fill-risk budget")
+            return False
+        if abs(entry_price - stop) > max_distance:
+            raw_stop = (
+                entry_price + max_distance
+                if direction.upper() == "SHORT"
+                else entry_price - max_distance
+            )
+            # Native stops are submitted to cents. Round toward the fill so the
+            # broker's rounded stop can never increase the reserved dollar risk.
+            stop = (
+                math.floor(raw_stop * 100 + 1e-9) / 100
+                if direction.upper() == "SHORT"
+                else math.ceil(raw_stop * 100 - 1e-9) / 100
+            )
+            actual_distance = abs(entry_price - stop)
+            target = (
+                entry_price - actual_distance * reward_ratio
+                if direction.upper() == "SHORT"
+                else entry_price + actual_distance * reward_ratio
+            )
+            target = round(target, 4)
+
+        actual_risk = filled_quantity * abs(entry_price - stop)
+        levels_ok = levels_are_sane(direction, entry_price, stop, target)
+        risk_ok = actual_risk <= risk_cap + 0.005
+        quantity_ok = filled_quantity <= float(intent.quantity) + 1e-9
+        price_ok = (
+            self._adverse_slippage_pct(direction, planned_entry, entry_price)
+            <= settings.max_entry_slippage_pct + 1e-12
+        )
+        entry_limit = intent.request.get("order", {}).get("entry_limit_price")
+        if entry_limit is not None:
+            price_ok = price_ok and (
+                entry_price >= float(entry_limit) - 1e-9
+                if direction.upper() == "SHORT"
+                else entry_price <= float(entry_limit) + 1e-9
+            )
+        execution_ok = quantity_ok and price_ok and risk_ok
+
         session_name = intent.request.get("session") or MarketSession.REGULAR.value
         protection = "broker_stop" if session_name == MarketSession.REGULAR.value else "software"
-        protection_ok = levels_are_sane(direction, entry_price, stop, target)
-        adapter = self.registry.get(event.market)
+        protection_ok = levels_ok
         if protection_ok and protection == "broker_stop":
-            # Alpaca can activate an attached stop just after the parent fill is
-            # returned. Allow one second for that already-submitted leg to appear;
-            # never retry the entry or leave an unconfirmed position open.
             for attempt in range(PROTECTION_CONFIRMATION_ATTEMPTS):
                 protection_ok = await adapter.reconcile_protective_stop(
                     event.symbol, TradeDirection(direction), filled_quantity, stop
@@ -317,14 +655,32 @@ class ExecuteAgent:
                 if attempt + 1 < PROTECTION_CONFIRMATION_ATTEMPTS:
                     await asyncio.sleep(PROTECTION_CONFIRMATION_INTERVAL_SECONDS)
 
+        all_ok = protection_ok and execution_ok
+        if not execution_ok:
+            failure = "execution_price_limit_exceeded" if not price_ok else "fill_risk_limit_exceeded"
+        elif not protection_ok:
+            failure = "protection_or_levels_failed"
+        else:
+            failure = None
+        now = datetime.now(UTC).replace(tzinfo=None)
         async with async_session() as db:
             existing = await db.execute(select(TradeRecord).where(TradeRecord.trace_id == event.trace_id))
             trade = existing.scalars().first()
             if trade:
-                await self._set_intent_status(
-                    intent, "filled" if trade.status == "open" else trade.status,
-                    broker_order_id=result.order_id,
+                stored_intent = await db.scalar(
+                    select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
                 )
+                if stored_intent:
+                    stored_intent.status = trade.status if all_ok else "protection_failed"
+                    stored_intent.broker_order_id = result.order_id
+                await db.commit()
+                # Exact broker ownership is already durable. Informational event
+                # delivery is retried without reopening execution uncertainty.
+                await resolve_incident(
+                    f"execution:{intent.trace_id}", session_factory=async_session
+                )
+                if trade.status == "open" and all_ok:
+                    await self._publish_trade_opened(event, intent, trade)
                 return trade.status == "open"
 
             trade = TradeRecord(
@@ -337,14 +693,17 @@ class ExecuteAgent:
                 target_price=target,
                 quantity=filled_quantity,
                 initial_quantity=filled_quantity,
-                status="open" if protection_ok else "reconcile",
+                initial_risk_amount=actual_risk,
+                status="open" if all_ok else "reconcile",
                 opened_at=filled_at,
                 broker_order_id=result.order_id,
                 client_order_id=intent.client_order_id,
                 sector=setup.get("sector"),
                 protection=protection if protection_ok else "unresolved",
-                reconciliation_status=None if protection_ok else "protection_or_levels_failed",
-                close_reason=None if protection_ok else "protection_failed",
+                entry_session=session_name,
+                protection_failed_at=None if protection_ok else now,
+                reconciliation_status=None if all_ok else failure,
+                close_reason=None if all_ok else "execution_risk_failed",
                 strategy_version=settings.strategy_version,
                 config_fingerprint=self._config_fingerprint(event),
                 realized_pnl=0.0,
@@ -358,74 +717,188 @@ class ExecuteAgent:
                 market=event.market.value,
                 memo=(
                     f"Paper fill recorded: {direction} {filled_quantity:.4f} @ {entry_price:.4f}; "
-                    f"protection={trade.protection}"
+                    f"protection={trade.protection}; initial_risk=${actual_risk:.2f}"
                 ),
                 payload={
                     "order": result.model_dump(mode="json"),
                     "mode": settings.trading_mode,
                     "status": trade.status,
+                    "initial_risk_amount": actual_risk,
+                    "risk_cap": risk_cap,
                     "strategy_version": settings.strategy_version,
                 },
             )
             db.add(memo)
-            intent_row = await db.execute(
+            stored_intent = await db.scalar(
                 select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
             )
-            stored_intent = intent_row.scalars().first()
             if stored_intent:
-                stored_intent.status = trade.status if protection_ok else "protection_failed"
+                stored_intent.status = trade.status if all_ok else "protection_failed"
                 stored_intent.broker_order_id = result.order_id
                 stored_intent.result = result.model_dump(mode="json")
-                stored_intent.error = None if protection_ok else "Protection did not reconcile"
+                stored_intent.error = None if all_ok else failure
             await db.commit()
 
-        if not protection_ok:
-            logger.error("execute_protection_failed_flattening", symbol=event.symbol)
-            cleanup = await adapter.close_position(event.symbol)
-            async with async_session() as db:
-                stored = await db.execute(select(TradeRecord).where(TradeRecord.trace_id == event.trace_id))
-                trade = stored.scalars().first()
-                if trade:
-                    trade.reconciliation_status = f"protection_cleanup_{cleanup.status}"
-                    stored_intent = (
-                        await db.execute(
-                            select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
-                        )
-                    ).scalars().first()
-                    if stored_intent:
-                        stored_intent.result = {
-                            "entry": result.model_dump(mode="json"),
-                            "cleanup": cleanup.model_dump(mode="json"),
-                        }
-                    await db.commit()
+        # The exact order has been resolved even if its new position now needs
+        # protective cleanup. Protection/accounting incidents remain independent.
+        await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
+        if not all_ok:
+            incident_key = f"protection:{intent.trace_id}" if not protection_ok else f"entry_risk:{intent.trace_id}"
+            await record_incident(
+                incident_key,
+                intent.symbol,
+                intent.market,
+                "protection" if not protection_ok else "entry_risk",
+                failure or "entry_validation_failed",
+                session_factory=async_session,
+            )
+            await self._request_owned_close(intent, adapter, result, failure or "entry_failed")
             return False
 
-        await publish_stage_event(
-            self.bus,
-            trace_id=event.trace_id,
-            event_type=EventType.TRADE_OPENED,
-            stage=PipelineStage.EXECUTE.value,
-            symbol=event.symbol,
-            market=event.market.value,
-            payload={
-                "trade": {
-                    "entry": entry_price,
-                    "stop": stop,
-                    "target": target,
-                    "quantity": filled_quantity,
-                    "direction": direction,
-                    "opened_at": filled_at.isoformat(),
-                    "protection": protection,
-                    "strategy_version": settings.strategy_version,
-                },
-            },
-            memo=f"Trade opened: {event.symbol} {direction} @ {entry_price}",
-        )
-        logger.info("trade_opened", symbol=event.symbol, entry=entry_price, size=filled_quantity)
+        await self._publish_trade_opened(event, intent, trade)
         return True
 
+    async def _publish_trade_opened(
+        self,
+        event: TradeEvent,
+        intent: ExecutionIntent,
+        trade: TradeRecord,
+    ) -> bool:
+        """Publish at least once without changing exact execution ownership."""
+        try:
+            await publish_stage_event(
+                self.bus,
+                trace_id=event.trace_id,
+                event_type=EventType.TRADE_OPENED,
+                stage=PipelineStage.EXECUTE.value,
+                symbol=event.symbol,
+                market=event.market.value,
+                payload={
+                    "trade": {
+                        "entry": trade.entry_price,
+                        "stop": trade.stop_loss,
+                        "target": trade.target_price,
+                        "quantity": trade.quantity,
+                        "direction": trade.direction,
+                        "opened_at": trade.opened_at.isoformat(),
+                        "protection": trade.protection,
+                        "initial_risk_amount": trade.initial_risk_amount,
+                        "strategy_version": trade.strategy_version,
+                    },
+                },
+                memo=f"Trade opened: {event.symbol} {trade.direction} @ {trade.entry_price}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            async with async_session() as db:
+                stored_intent = await db.scalar(
+                    select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
+                )
+                if stored_intent:
+                    stored_intent.status = "fill_received"
+                    stored_intent.error = "TRADE_OPENED publication pending"
+                    await db.commit()
+            logger.error(
+                "trade_opened_publication_pending",
+                symbol=event.symbol,
+                error=str(exc),
+            )
+            return False
+        logger.info("trade_opened", symbol=event.symbol, entry=trade.entry_price, size=trade.quantity)
+        return True
+
+    async def _request_owned_close(
+        self,
+        intent: ExecutionIntent,
+        adapter,
+        result: OrderResult,
+        reason: str,
+    ) -> bool:
+        """Close only a sole position proved to belong to this exact entry fill."""
+        try:
+            positions = await adapter.get_positions()
+            owned = [p for p in positions if p.symbol.upper() == intent.symbol.upper()]
+            if len(owned) != 1:
+                raise ValueError("Owned broker position is absent or ambiguous")
+            position = owned[0]
+            if (
+                float(result.filled_qty) > float(intent.quantity) + 1e-9
+                or position.direction.value != intent.direction
+                or abs(float(position.quantity) - float(result.filled_qty)) > 1e-7
+            ):
+                raise ValueError("Broker position/fill quantity is not exact and bounded")
+
+            async with async_session() as db:
+                rows = await db.execute(
+                    select(TradeRecord).where(
+                        TradeRecord.symbol == intent.symbol,
+                        TradeRecord.status.in_(("open", "reconcile")),
+                    )
+                )
+                owners = list(rows.scalars().all())
+            if len(owners) != 1 or owners[0].trace_id != intent.trace_id:
+                raise ValueError("Another durable trade may own the symbol")
+
+            after = result.filled_at - timedelta(minutes=5)
+            fills = await adapter.get_fills(after)
+            matching = [
+                row
+                for row in fills
+                if row.get("order_id") == result.order_id
+                and str(row.get("symbol", "")).upper() == intent.symbol.upper()
+            ]
+            if not matching or len({row.get("id") for row in matching}) != len(matching):
+                raise ValueError("Unique FILL activities must prove this entry owns the position")
+            expected_side = "buy" if intent.direction == TradeDirection.LONG.value else "sell"
+            quantities = [float(row["qty"]) for row in matching]
+            prices = [float(row["price"]) for row in matching]
+            if (
+                any(row.get("side") != expected_side for row in matching)
+                or any(
+                    not math.isfinite(value) or value <= 0
+                    for value in quantities + prices
+                )
+            ):
+                raise ValueError("Entry FILL activities have invalid side, quantity, or price")
+            fill_quantity = sum(quantities)
+            fill_price = sum(
+                quantity * price for quantity, price in zip(quantities, prices, strict=True)
+            ) / fill_quantity
+            if (
+                abs(fill_quantity - float(result.filled_qty)) > 1e-7
+                or abs(fill_price - float(result.filled_price)) > 1e-6
+            ):
+                raise ValueError("FILL activities do not match the terminal entry quantity/price")
+
+            if isinstance(adapter, AlpacaAdapter):
+                cleanup = await adapter.close_position(
+                    intent.symbol,
+                    expected_direction=TradeDirection(intent.direction),
+                    expected_quantity=float(result.filled_qty),
+                )
+            else:
+                cleanup = await adapter.close_position(intent.symbol)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("owned_entry_cleanup_blocked", symbol=intent.symbol, error=str(exc))
+            return False
+
+        async with async_session() as db:
+            trade = await db.scalar(select(TradeRecord).where(TradeRecord.trace_id == intent.trace_id))
+            stored_intent = await db.scalar(
+                select(ExecutionIntent).where(ExecutionIntent.trace_id == intent.trace_id)
+            )
+            if trade:
+                trade.reconciliation_status = f"entry_cleanup_{cleanup.status}"
+            if stored_intent:
+                stored_intent.result = {
+                    "entry": result.model_dump(mode="json"),
+                    "cleanup": cleanup.model_dump(mode="json"),
+                    "reason": reason,
+                }
+            await db.commit()
+        return cleanup.status in {"filled", "closed"}
+
     async def recover(self) -> int:
-        """Recover ambiguous intents without ever blindly resubmitting an order."""
+        """Recover exact client orders; never resubmit or flatten a whole symbol."""
         recovered = 0
         async with async_session() as db:
             rows = await db.execute(
@@ -440,49 +913,104 @@ class ExecuteAgent:
             try:
                 data = await adapter.get_order_by_client_order_id(intent.client_order_id)
                 if data is None:
-                    # No stale signal is resubmitted. Cancel/flatten anything that
-                    # may exist and leave a durable rejected/recovery outcome.
-                    cleanup = None
-                    if intent.status != "approved":
-                        cleanup = await adapter.close_position(intent.symbol)
-                    recovery_status = "rejected" if intent.status == "approved" else "uncertain"
-                    await self._set_intent_status(
-                        intent,
-                        recovery_status,
-                        result={"cleanup": cleanup.model_dump(mode="json") if cleanup else None},
-                        error="No broker order found for durable client ID",
-                    )
-                    if recovery_status == "rejected":
+                    stamp = intent.submitted_at or intent.created_at or datetime.now(UTC)
+                    if stamp.tzinfo is not None:
+                        stamp = stamp.astimezone(UTC).replace(tzinfo=None)
+                    age = datetime.now(UTC).replace(tzinfo=None) - stamp
+                    if age < timedelta(seconds=settings.recovery_grace_seconds):
+                        continue
+                    if intent.status == "approved":
+                        await self._set_intent_status(
+                            intent,
+                            "rejected",
+                            error="No broker order exists for an unsubmitted durable intent",
+                        )
                         await release_daily_risk(intent.trace_id, async_session)
+                        await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
+                    else:
+                        await self._set_intent_status(
+                            intent,
+                            "uncertain",
+                            error="No broker order found after submission; ownership remains unresolved",
+                        )
+                        await self._quarantine_intent(
+                            intent,
+                            "order_not_found",
+                            "Submitted client order is absent after the recovery grace period",
+                        )
                     continue
+
                 order = OrderRequest.model_validate(intent.request["order"])
                 if data.get("status") not in TERMINAL_ORDER_STATUSES:
                     data = await adapter._cancel_and_fetch(data.get("id"), data)
                 result = adapter._entry_result(order, data)
-                await self._set_intent_status(
-                    intent,
-                    "fill_received" if result.status == "filled" else "uncertain",
-                    result=result.model_dump(mode="json"),
-                    broker_order_id=result.order_id,
+                complete_fill = bool(
+                    result.status == "filled"
+                    and result.filled_price
+                    and result.filled_qty
+                    and result.filled_at
                 )
-                if result.status == "filled":
+                if complete_fill:
+                    async with async_session() as db:
+                        conflict = await db.execute(
+                            select(TradeRecord).where(
+                                TradeRecord.symbol == intent.symbol,
+                                TradeRecord.trace_id != intent.trace_id,
+                                TradeRecord.status.in_(("open", "reconcile")),
+                            )
+                        )
+                        if conflict.scalars().first() is not None:
+                            await self._set_intent_status(
+                                intent,
+                                "uncertain",
+                                result=result.model_dump(mode="json"),
+                                broker_order_id=result.order_id,
+                                error="Another active trade may own the broker position",
+                            )
+                            await self._quarantine_intent(
+                                intent,
+                                "ownership_conflict",
+                                "Exact entry filled, but another active trade owns the symbol",
+                            )
+                            continue
+                    await self._set_intent_status(
+                        intent,
+                        "fill_received",
+                        result=result.model_dump(mode="json"),
+                        broker_order_id=result.order_id,
+                    )
                     if await self._record_fill(intent, result):
                         recovered += 1
-                elif (
-                    result.status == "failed"
-                    or result.filled_qty
-                    or data.get("status") not in TERMINAL_ORDER_STATUSES
-                ):
-                    cleanup = await adapter.close_position(intent.symbol)
+                    continue
+
+                clean_rejection = (
+                    result.status in {"rejected", "canceled", "expired"}
+                    and not result.filled_qty
+                    and not result.filled_price
+                    and data.get("status") in TERMINAL_ORDER_STATUSES
+                )
+                if clean_rejection:
+                    await self._set_intent_status(
+                        intent,
+                        "rejected",
+                        result=result.model_dump(mode="json"),
+                        broker_order_id=result.order_id,
+                    )
+                    await release_daily_risk(intent.trace_id, async_session)
+                    await resolve_incident(f"execution:{intent.trace_id}", session_factory=async_session)
+                else:
                     await self._set_intent_status(
                         intent,
                         "uncertain",
-                        result={"cleanup": cleanup.model_dump(mode="json")},
-                        error="Recovery cleanup requires fill reconciliation",
+                        result=result.model_dump(mode="json"),
+                        broker_order_id=result.order_id,
+                        error="Broker order is not terminal or its fill is malformed",
                     )
-                else:
-                    await self._set_intent_status(intent, "rejected")
-                    await release_daily_risk(intent.trace_id, async_session)
+                    await self._quarantine_intent(
+                        intent,
+                        "order_reconciliation",
+                        "Exact order cancellation/fill state is not yet authoritative",
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.error(
                     "execution_recovery_failed",
@@ -490,8 +1018,93 @@ class ExecuteAgent:
                     client_order_id=intent.client_order_id,
                     error=str(exc),
                 )
-                await self._set_intent_status(intent, "uncertain", error=str(exc))
+                await self._set_intent_status(intent, "uncertain", error=str(exc)[:500])
+                await self._quarantine_intent(intent, "recovery_unavailable", str(exc)[:500])
+
+        await self._detect_orphan_positions()
         return recovered
+
+    async def _detect_orphan_positions(self) -> None:
+        """Quarantine unowned broker exposure without sending any order."""
+        for market in self.registry.enabled_markets():
+            adapter = self.registry.get(market)
+            try:
+                positions = await adapter.get_positions()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("orphan_position_inventory_failed", market=market.value, error=str(exc))
+                continue
+            async with async_session() as db:
+                trade_rows = await db.execute(
+                    select(TradeRecord).where(TradeRecord.status.in_(("open", "reconcile")))
+                )
+                trades = list(trade_rows.scalars().all())
+                intent_rows = await db.execute(
+                    select(ExecutionIntent).where(
+                        ExecutionIntent.status.in_(RECOVERABLE_INTENT_STATUSES)
+                    )
+                )
+                intents = list(intent_rows.scalars().all())
+                incident_rows = await db.execute(
+                    select(RecoveryIncident).where(
+                        RecoveryIncident.market == market.value,
+                        RecoveryIncident.kind.in_(("orphan_position", "ownership_conflict")),
+                        RecoveryIncident.status == "open",
+                    )
+                )
+                incidents = [
+                    row
+                    for row in incident_rows.scalars().all()
+                    if row.market == market.value
+                    and row.status == "open"
+                    and row.kind in {"orphan_position", "ownership_conflict"}
+                ]
+
+            current_symbols = {p.symbol.upper() for p in positions}
+            for incident in incidents:
+                if incident.symbol.upper() not in current_symbols:
+                    await resolve_incident(incident.incident_key, session_factory=async_session)
+
+            for position in positions:
+                symbol = position.symbol.upper()
+                trade_owners = [
+                    row
+                    for row in trades
+                    if row.market == market.value and row.symbol.upper() == symbol
+                ]
+                intent_owners = [
+                    row
+                    for row in intents
+                    if row.market == market.value and row.symbol.upper() == symbol
+                ]
+                if (
+                    len(trade_owners) == 1
+                    and trade_owners[0].broker_order_id
+                    and trade_owners[0].direction == position.direction.value
+                    and abs(float(trade_owners[0].quantity) - float(position.quantity)) <= 1e-7
+                ):
+                    # The monitor must still match its exact fill cycle.
+                    continue
+                if (
+                    not trade_owners
+                    and len(intent_owners) == 1
+                    and intent_owners[0].direction == position.direction.value
+                    and abs(float(intent_owners[0].quantity) - float(position.quantity)) <= 1e-7
+                ):
+                    # Exact client-order recovery above owns this path.
+                    continue
+                kind = "ownership_conflict" if trade_owners or intent_owners else "orphan_position"
+                await record_incident(
+                    f"{kind}:{market.value}:{symbol}",
+                    symbol,
+                    market.value,
+                    kind,
+                    (
+                        f"Broker {position.direction.value} quantity {position.quantity} has no "
+                        "unambiguous durable owner; no liquidation was attempted"
+                    ),
+                    session_factory=async_session,
+                )
+                logger.error("broker_position_quarantined", symbol=symbol, kind=kind)
 
     async def _set_intent_status(
         self,
@@ -594,6 +1207,13 @@ class ExecuteAgent:
             or ask < bid
         ):
             raise ValueError("Execution quote has invalid bid/ask geometry")
+        midpoint = (bid + ask) / 2
+        spread_pct = (ask - bid) / midpoint * 100
+        if spread_pct > settings.scan_max_spread_pct:
+            raise ValueError(
+                f"Execution quote spread {spread_pct:.6f}% exceeds "
+                f"{settings.scan_max_spread_pct:.6f}%"
+            )
         executable = ask if direction.upper() != "SHORT" else bid
         if not math.isfinite(executable) or executable <= 0:
             raise ValueError("Executable entry price is unavailable")
@@ -605,6 +1225,8 @@ class ExecuteAgent:
             session = await adapter.trading_session()
             if session is MarketSession.CLOSED:
                 raise RuntimeError("Cannot create an execution intent while the market is closed")
+            if session is not MarketSession.REGULAR and not settings.extended_hours_entries_enabled:
+                raise RuntimeError("Extended-hours entries are disabled pending protection validation")
             return session.value
         return MarketSession.REGULAR.value
 
