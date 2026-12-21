@@ -138,10 +138,13 @@ class EntryCoordinator:
         ) as operation:
             state = await operation._read()
             if (
-                state.state == ACTIVE
+                state.state in {ACTIVE, PROTECTION_PENDING}
                 and state.order_id == result.order_id
                 and _complete_fill(result)
             ):
+                # Protection-pending already belongs to this exact committed
+                # entry. Leave the mutation fence intact so the caller must still
+                # reconcile its exact broker outcome before any close or replace.
                 return True
             if (
                 state.state in {EMPTY, ACTIVE}

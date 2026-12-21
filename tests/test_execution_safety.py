@@ -3888,6 +3888,250 @@ async def test_postgres_protection_cancellation_blocks_replacement_until_recover
     assert await _postgres_advisory_lock_states(postgres_database) == []
 
 
+@pytest.mark.asyncio
+async def test_alpaca_stop_patch_accepts_exact_replacement_order(database):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, old_result, database.session)
+    old_stop = {
+        "id": "old-stop",
+        "client_order_id": "old-stop-client",
+        "symbol": "AAPL",
+        "side": "sell",
+        "type": "stop",
+        "status": "new",
+        "qty": "10",
+        "filled_qty": "0",
+        "stop_price": "90.00",
+        "time_in_force": "day",
+    }
+    replacement = {
+        **old_stop,
+        "id": "replacement-stop",
+        "client_order_id": "replacement-stop-client",
+        "replaces": "old-stop",
+        "stop_price": "95.0",
+    }
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/orders"):
+            return _HttpResponse(200, [old_stop])
+        raise AssertionError(f"unexpected stop read: {url}")
+
+    async def patch(url, json):
+        assert url.endswith("/v2/orders/old-stop")
+        assert json == {"qty": "10", "stop_price": "95.0"}
+        return _HttpResponse(200, replacement)
+
+    adapter._client.get = get
+    adapter._client.patch = patch
+    try:
+        assert await adapter.reconcile_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "active"
+            assert fence.protection_order_id is None
+            assert fence.protection_request is None
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", [None, "lineage", "quantity"])
+async def test_alpaca_pending_stop_recovers_only_exact_replacement(database, defect):
+    intent = _intent(_event(), "fill_received")
+    old_result = _filled()
+    adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, old_result, database.session)
+    async with adapter._entry_coordinator.operation(
+        "us_equity", "AAPL", session_factory=database.session
+    ) as operation:
+        pending = await operation.begin_protection(
+            old_result.order_id,
+            "LONG",
+            {
+                "payload": {"qty": "10", "stop_price": "95.0"},
+                "expected": {
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "type": "stop",
+                    "qty": "10",
+                    "stop_price": "95.0",
+                    "limit_price": None,
+                    "time_in_force": "day",
+                },
+            },
+            broker_order_id="old-stop",
+        )
+        assert pending is not None
+    old_stop = {
+        "id": "old-stop",
+        "status": "replaced",
+        "replaced_by": "replacement-stop",
+    }
+    replacement = {
+        "id": "replacement-stop",
+        "replaces": "unrelated-stop" if defect == "lineage" else "old-stop",
+        "symbol": "AAPL",
+        "side": "sell",
+        "type": "stop",
+        "status": "new",
+        "qty": "11" if defect == "quantity" else "10",
+        "filled_qty": "0",
+        "stop_price": "95.0",
+        "time_in_force": "day",
+    }
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/orders/old-stop"):
+            return _HttpResponse(200, old_stop)
+        if url.endswith("/v2/orders/replacement-stop"):
+            return _HttpResponse(200, replacement)
+        raise AssertionError(f"unexpected replacement recovery read: {url}")
+
+    async def forbidden_mutation(*_args, **_kwargs):
+        raise AssertionError("replacement recovery must not mutate broker orders")
+
+    adapter._client.get = get
+    adapter._client.patch = forbidden_mutation
+    adapter._client.post = forbidden_mutation
+    try:
+        # Entry recovery recognizes the committed owner but must not clear the
+        # pending protection mutation before exact broker reconciliation.
+        order = OrderRequest.model_validate(intent.request["order"])
+        assert await adapter.recover_owned_entry(
+            order, old_result, session_factory=database.session
+        )
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == "protection_pending"
+            assert fence.protection_order_id == "old-stop"
+
+        recovered = await adapter.restore_protective_stop(
+            "AAPL",
+            TradeDirection.LONG,
+            10,
+            95,
+            expected_entry_order_id=old_result.order_id,
+            session_factory=database.session,
+        )
+        assert recovered is (defect is None)
+        async with database.session() as db:
+            fence = await db.scalar(select(BrokerEntryFence))
+            assert fence.state == ("protection_pending" if defect else "active")
+            assert (fence.protection_request is None) is (defect is None)
+    finally:
+        await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_execute_recovers_replaced_pending_protection_without_resubmission(
+    database, monkeypatch
+):
+    intent = _intent(_event(), "uncertain")
+    result = _filled(price=100)
+    await _seed(database, intent, _reservation())
+    adapter = AlpacaAdapter()
+    await _establish_entry_fence(adapter, intent, result, database.session)
+    async with adapter._entry_coordinator.operation(
+        "us_equity", "AAPL", session_factory=database.session
+    ) as operation:
+        pending = await operation.begin_protection(
+            result.order_id,
+            "LONG",
+            {
+                "payload": {"qty": "10", "stop_price": "95.0"},
+                "expected": {
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "type": "stop",
+                    "qty": "10",
+                    "stop_price": "95.0",
+                    "limit_price": None,
+                    "time_in_force": "day",
+                },
+            },
+            broker_order_id="old-stop",
+        )
+        assert pending is not None
+
+    entry_row = {
+        "id": result.order_id,
+        "client_order_id": intent.client_order_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "type": "limit",
+        "status": "filled",
+        "qty": "10",
+        "filled_qty": "10",
+        "filled_avg_price": str(result.filled_price),
+        "filled_at": result.filled_at.isoformat(),
+    }
+    old_stop = {
+        "id": "old-stop",
+        "status": "replaced",
+        "replaced_by": "replacement-stop",
+    }
+    replacement = {
+        "id": "replacement-stop",
+        "replaces": "old-stop",
+        "symbol": "AAPL",
+        "side": "sell",
+        "type": "stop",
+        "status": "new",
+        "qty": "10",
+        "filled_qty": "0",
+        "stop_price": "95.0",
+        "time_in_force": "day",
+    }
+
+    async def recovered_entry(_client_order_id):
+        return entry_row
+
+    async def get(url, **_kwargs):
+        if url.endswith("/v2/orders/old-stop"):
+            return _HttpResponse(200, old_stop)
+        if url.endswith("/v2/orders/replacement-stop"):
+            return _HttpResponse(200, replacement)
+        raise AssertionError(f"unexpected execution recovery read: {url}")
+
+    async def positions():
+        return [_position(quantity=10)]
+
+    async def forbidden_mutation(*_args, **_kwargs):
+        raise AssertionError("exact recovery must not submit or replace any order")
+
+    monkeypatch.setattr(adapter, "get_order_by_client_order_id", recovered_entry)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter._client, "get", get)
+    monkeypatch.setattr(adapter._client, "patch", forbidden_mutation)
+    monkeypatch.setattr(adapter._client, "post", forbidden_mutation)
+    agent = _agent(adapter, monkeypatch)
+    try:
+        assert await agent.recover() == 1
+        async with database.session() as db:
+            trade = await db.scalar(select(TradeRecord))
+            stored_intent = await db.scalar(select(ExecutionIntent))
+            fence = await db.scalar(select(BrokerEntryFence))
+            incidents = list((await db.execute(select(RecoveryIncident))).scalars().all())
+            assert trade.status == "open"
+            assert trade.protection == "broker_stop"
+            assert stored_intent.status == "open"
+            assert fence.state == "active"
+            assert fence.protection_request is None
+            assert incidents == []
+    finally:
+        await adapter.close()
+
+
 async def _exercise_terminal_pending_protection(database, terminal_status):
     intent = _intent(_event(), "fill_received")
     old_result = _filled()

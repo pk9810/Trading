@@ -1365,6 +1365,19 @@ class AlpacaAdapter(MarketAdapter):
             if response.status_code != 200:
                 return False
             row = response.json() or {}
+            if row.get("status") == "replaced":
+                # Alpaca PATCH replaces the order ID instead of mutating it in
+                # place. Follow only the broker's exact one-step lineage; an
+                # unrelated or repeatedly replaced order remains unresolved.
+                replacement_id = row.get("replaced_by")
+                if row.get("id") != state.protection_order_id or not replacement_id:
+                    return False
+                response = await self._client.get(
+                    f"{self._base}/v2/orders/{replacement_id}"
+                )
+                if response.status_code != 200:
+                    return False
+                row = response.json() or {}
         elif state.protection_client_order_id:
             row = await self.get_order_by_client_order_id(state.protection_client_order_id)
             if row is None:
@@ -1389,7 +1402,12 @@ class AlpacaAdapter(MarketAdapter):
         if not isinstance(row, dict):
             return "unresolved"
         if state.protection_order_id:
-            if row.get("id") != state.protection_order_id:
+            # A PATCH response identifies the new order and names the replaced
+            # order in `replaces`; recovery follows the inverse `replaced_by`.
+            if not row.get("id") or (
+                row.get("id") != state.protection_order_id
+                and row.get("replaces") != state.protection_order_id
+            ):
                 return "unresolved"
         elif (
             not row.get("id")
