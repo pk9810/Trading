@@ -117,9 +117,9 @@ ALPACA_API_KEY=$ALPACA_API_KEY
 ALPACA_SECRET_KEY=$ALPACA_SECRET_KEY
 ALPACA_PAPER=true
 TRADING_MODE=paper
-# Shadow mode: no new entries; existing-position protection remains active.
-# Enabling submissions requires a separately reviewed paper-parity release.
-ORDER_SUBMISSION_ENABLED=false
+# Reviewed paper-only submission: autonomous entries/exits use Alpaca paper.
+# Live trading remains prohibited by the hard-coded paper settings above.
+ORDER_SUBMISSION_ENABLED=true
 STRATEGY_VERSION=score-55-65-paper-v1
 # Approved paper-only risk limits; existing positions are never resized retroactively.
 RISK_PER_TRADE=0.0125

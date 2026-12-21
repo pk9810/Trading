@@ -4,24 +4,23 @@ import subprocess
 from pathlib import Path
 
 
-def test_deployer_explicitly_keeps_paper_submission_disabled():
-    script = (
-        Path(__file__).resolve().parents[1] / "deploy" / "deploy.sh"
-    ).read_text()
+def test_deployer_explicitly_enables_paper_submission_without_live_trading():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy" / "deploy.sh").read_text()
+    paper_env = (root / "deploy" / "paper.env.example").read_text()
 
-    assert "TRADING_MODE=paper" in script
-    assert "ALPACA_PAPER=true" in script
-    assert "ORDER_SUBMISSION_ENABLED=false" in script
-    assert "ORDER_SUBMISSION_ENABLED=true" not in script
-    assert "EXTENDED_HOURS_ENTRIES_ENABLED=false" in script
-    assert "TRADING_MODE=live" not in script
-    assert "ALPACA_PAPER=false" not in script
+    for content in (script, paper_env):
+        assert "TRADING_MODE=paper" in content
+        assert "ALPACA_PAPER=true" in content
+        assert "ORDER_SUBMISSION_ENABLED=true" in content
+        assert "ORDER_SUBMISSION_ENABLED=false" not in content
+        assert "EXTENDED_HOURS_ENTRIES_ENABLED=false" in content
+        assert "TRADING_MODE=live" not in content
+        assert "ALPACA_PAPER=false" not in content
 
-    launcher = (
-        Path(__file__).resolve().parents[1] / "deploy" / "remote-start.sh"
-    ).read_text()
-    assert 'data.get("execution_mode") == "shadow"' in launcher
-    assert 'data.get("order_submission_enabled") is False' in launcher
+    launcher = (root / "deploy" / "remote-start.sh").read_text()
+    assert 'data.get("execution_mode") == "paper"' in launcher
+    assert 'data.get("order_submission_enabled") is True' in launcher
 
 
 def test_deployer_sets_thirty_second_full_market_scans():
