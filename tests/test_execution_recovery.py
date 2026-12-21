@@ -455,6 +455,64 @@ async def test_stale_or_invalid_execution_quote_is_durable_and_never_submits(
 
 
 @pytest.mark.asyncio
+async def test_wide_spread_alone_does_not_block_bounded_execution(monkeypatch):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+
+    async def wide_quote(symbol):
+        return Quote(
+            symbol=symbol,
+            price=97.6,
+            bid=95.0,
+            ask=100.2,
+            timestamp=datetime.now(UTC),
+        )
+
+    monkeypatch.setattr(broker, "get_quote", wide_quote)
+
+    await agent.handle(_event())
+
+    assert len(broker.submissions) == 1
+    assert broker.submissions[0].entry_limit_price == pytest.approx(100.50)
+    assert database.intents["trace-1"].status == "open"
+    assert database.intents["trace-1"].request["pre_submit_quote"]["bid"] == 95.0
+
+
+@pytest.mark.asyncio
+async def test_executable_slippage_limit_still_blocks_without_spread_gate(monkeypatch):
+    database = _MemoryDatabase()
+    broker = _Broker(entry_result=_filled())
+    agent = _agent(broker, database, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    released = []
+
+    async def excessive_slippage_quote(symbol):
+        return Quote(
+            symbol=symbol,
+            price=100.55,
+            bid=100.5,
+            ask=100.6,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def release(trace_id, _session_factory):
+        released.append(trace_id)
+        return True
+
+    monkeypatch.setattr(broker, "get_quote", excessive_slippage_quote)
+    monkeypatch.setattr("src.agents.execute.release_daily_risk", release)
+
+    await agent.handle(_event())
+
+    assert broker.submissions == []
+    assert database.intents == {}
+    assert database.memos[0].payload["rejection_reason"] == "execution_slippage_exceeded"
+    assert released == ["trace-1"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("executable_price", [94.9, 110.1])
 async def test_fresh_quote_that_invalidates_original_levels_never_submits(
     monkeypatch, executable_price

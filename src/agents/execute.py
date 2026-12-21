@@ -1935,13 +1935,9 @@ class ExecuteAgent:
             or ask < bid
         ):
             raise ValueError("Execution quote has invalid bid/ask geometry")
-        midpoint = (bid + ask) / 2
-        spread_pct = (ask - bid) / midpoint * 100
-        if spread_pct > settings.scan_max_spread_pct:
-            raise ValueError(
-                f"Execution quote spread {spread_pct:.6f}% exceeds "
-                f"{settings.scan_max_spread_pct:.6f}%"
-            )
+        # A single-venue quote's spread is not an execution-price ceiling.
+        # Freshness and geometry are enforced here; the executable-side price,
+        # adverse-slippage check, and bounded entry limit protect the fill.
         executable = ask if direction.upper() != "SHORT" else bid
         if not math.isfinite(executable) or executable <= 0:
             raise ValueError("Executable entry price is unavailable")
