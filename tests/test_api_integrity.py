@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -222,6 +222,79 @@ async def test_dashboard_list_limits_are_clamped(monkeypatch, endpoint, requeste
     compiled = queries[0].compile(dialect=postgresql.dialect())
     limit_key = next(key for key in compiled.params if key.startswith("param_"))
     assert compiled.params[limit_key] == expected
+
+
+def test_dashboard_day_bounds_follow_the_new_york_date():
+    # 04:59 UTC is still 23:59 on December 20 in New York (EST).
+    start, end = api._dashboard_day_bounds(datetime(2026, 12, 21, 4, 59, tzinfo=UTC))
+
+    assert start == datetime(2026, 12, 20, 5, 0)
+    assert end == datetime(2026, 12, 21, 5, 0)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_daily_sections_exclude_previous_and_future_dates(monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.models.db import Base, TradeSetupRecord
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    day_start = datetime(2026, 12, 21, 5, 0)
+    day_end = datetime(2026, 12, 22, 5, 0)
+    monkeypatch.setattr(api, "_dashboard_day_bounds", lambda: (day_start, day_end))
+    monkeypatch.setattr(api, "async_session", factory)
+
+    def setup(trace_id, symbol, created_at):
+        return TradeSetupRecord(
+            trace_id=trace_id,
+            symbol=symbol,
+            market="us_equity",
+            direction="LONG",
+            total_score=100,
+            scores={},
+            entry=10,
+            stop=9,
+            target=12,
+            timeframe="1H",
+            status="scored",
+            created_at=created_at,
+        )
+
+    def memo(trace_id, symbol, created_at):
+        return AgentMemo(
+            trace_id=trace_id,
+            stage="news",
+            symbol=symbol,
+            market="us_equity",
+            memo=symbol,
+            payload={"stance": "neutral"},
+            created_at=created_at,
+        )
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with factory() as session:
+            session.add_all(
+                [
+                    setup("old-setup", "OLD", datetime(2026, 12, 21, 4, 59, 59)),
+                    setup("today-setup", "TODAY", day_start),
+                    setup("future-setup", "FUTURE", day_end),
+                    memo("old-memo", "OLD", datetime(2026, 12, 21, 4, 59, 59)),
+                    memo("today-memo", "TODAY", day_start),
+                    memo("future-memo", "FUTURE", day_end),
+                ]
+            )
+            await session.commit()
+
+        setups = await api.top_setups()
+        analysts = await api.analyst_desk()
+
+        assert [row["symbol"] for row in setups] == ["TODAY"]
+        assert [row["symbol"] for row in analysts] == ["TODAY"]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

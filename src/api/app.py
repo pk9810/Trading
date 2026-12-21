@@ -6,6 +6,7 @@ from sqlalchemy import desc, func, select
 
 from src.agents.learn import LearnAgent
 from src.agents.risk import RiskAgent
+from src.agents.safety import trade_date, trade_day_start_utc
 from src.bus.events import EventBus
 from src.config import settings
 from src.logging_config import logger
@@ -119,12 +120,26 @@ async def funnel():
         }
 
 
+def _dashboard_day_bounds(now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Naive UTC bounds for the current New York calendar/trading date."""
+    day = datetime.strptime(trade_date(now), "%Y-%m-%d").date()
+    return (
+        trade_day_start_utc(day.isoformat()),
+        trade_day_start_utc((day + timedelta(days=1)).isoformat()),
+    )
+
+
 @app.get("/api/top-setups")
 async def top_setups(limit: int = 12):
     limit = max(1, min(limit, 200))
+    day_start, day_end = _dashboard_day_bounds()
     async with async_session() as session:
         result = await session.execute(
             select(TradeSetupRecord)
+            .where(
+                TradeSetupRecord.created_at >= day_start,
+                TradeSetupRecord.created_at < day_end,
+            )
             .order_by(desc(TradeSetupRecord.total_score))
             .limit(limit)
         )
@@ -205,11 +220,16 @@ async def analysis_feed(limit: int = 40):
 @app.get("/api/analysts")
 async def analyst_desk(limit: int = 36):
     limit = max(1, min(limit, 200))
+    day_start, day_end = _dashboard_day_bounds()
     roles = ("news", "fundamental", "technical", "quant", "bull", "bear")
     async with async_session() as session:
         result = await session.execute(
             select(AgentMemo)
-            .where(AgentMemo.stage.in_(roles))
+            .where(
+                AgentMemo.stage.in_(roles),
+                AgentMemo.created_at >= day_start,
+                AgentMemo.created_at < day_end,
+            )
             .order_by(desc(AgentMemo.created_at))
             .limit(limit)
         )
