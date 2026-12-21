@@ -397,6 +397,52 @@ async def test_active_reservation_and_final_gates_allow_one_bounded_entry(databa
 
 
 @pytest.mark.asyncio
+async def test_reduced_allocation_matches_resized_reservation_and_submits(
+    database, monkeypatch
+):
+    await _seed(database, _reservation())
+    broker = _Broker(entry_result=_filled(quantity=4))
+    agent = _agent(broker, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    event = _event()
+    event.payload["capital_allocation_pct"] = 0.4
+
+    await agent.handle(event)
+
+    assert [order.quantity for order in broker.submissions] == [4]
+    async with database.session() as session:
+        reservation = await session.scalar(
+            select(RiskReservation).where(RiskReservation.trace_id == event.trace_id)
+        )
+        assert reservation.risk_pct == pytest.approx(0.0002)
+        assert reservation.risk_amount == pytest.approx(20)
+        trade = await session.scalar(select(TradeRecord))
+        assert trade.status == "open"
+        assert trade.quantity == 4
+        assert trade.initial_risk_amount <= 20 + 0.005
+
+
+@pytest.mark.asyncio
+async def test_final_gate_rejects_incorrect_reduced_reservation(database, monkeypatch):
+    event = _event("candidate")
+    event.payload["capital_allocation_pct"] = 0.4
+    candidate = _intent(event, "approved")
+    candidate.quantity = 4
+    candidate.request["event"] = event.model_dump(mode="json")
+    candidate.request["order"]["quantity"] = 4
+    reservation = _reservation("candidate")
+    reservation.risk_pct = 0.0002
+    reservation.risk_amount = 19
+    await _seed(database, candidate, reservation)
+    agent = _agent(_Broker(), monkeypatch)
+
+    allowed, reason, _detail = await agent._final_submission_check(candidate, _Broker())
+
+    assert not allowed
+    assert reason == "risk_reservation_mismatch"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["released", "expired", "missing"])
 async def test_submission_requires_active_current_reservation(database, monkeypatch, state):
     if state != "missing":

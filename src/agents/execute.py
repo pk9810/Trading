@@ -483,19 +483,45 @@ class ExecuteAgent:
 
                 event = TradeEvent.model_validate(intent.request["event"])
                 risk = event.payload.get("risk", {})
+                order = OrderRequest.model_validate(intent.request["order"])
+                approved_size = risk.get("position_size")
+                if (
+                    isinstance(approved_size, bool)
+                    or not isinstance(approved_size, (int, float))
+                    or not math.isfinite(approved_size)
+                    or approved_size <= 0
+                    or not math.isfinite(order.quantity)
+                    or order.quantity <= 0
+                    or order.quantity > approved_size
+                ):
+                    return (
+                        False,
+                        "risk_reservation_mismatch",
+                        "Allocated quantity is outside the risk-approved size",
+                    )
+                # Committee allocation resizes the durable reservation, while the
+                # event retains the original full-size approval for audit evidence.
+                # Compare against the same quantized allocation used by
+                # resize_daily_risk rather than rejecting every reduced-size GO.
+                allocation_ratio = float(order.quantity) / float(approved_size)
                 for field in ("risk_pct", "risk_amount"):
                     supplied = risk.get(field)
+                    expected = (
+                        float(supplied) * allocation_ratio
+                        if isinstance(supplied, (int, float))
+                        and not isinstance(supplied, bool)
+                        and math.isfinite(supplied)
+                        and supplied > 0
+                        else None
+                    )
                     if supplied is not None and (
-                        isinstance(supplied, bool)
-                        or not isinstance(supplied, (int, float))
-                        or not math.isfinite(supplied)
-                        or supplied <= 0
-                        or abs(float(supplied) - float(getattr(reservation, field))) > 0.005
+                        expected is None
+                        or abs(expected - float(getattr(reservation, field))) > 0.005
                     ):
                         return (
                             False,
                             "risk_reservation_mismatch",
-                            f"Reserved {field} does not match approval",
+                            f"Reserved {field} does not match allocated approval",
                         )
 
                 incidents = await unresolved_incidents(session)
@@ -528,7 +554,6 @@ class ExecuteAgent:
                 if circuit["halted"]:
                     return False, "entry_circuit_breaker", ",".join(circuit["reasons"])
 
-                order = OrderRequest.model_validate(intent.request["order"])
                 levels = event.payload.get("setup", {}).get("levels", {})
                 required_risk = float(order.quantity) * abs(
                     float(levels.get("entry") or 0) - float(levels.get("stop") or 0)
