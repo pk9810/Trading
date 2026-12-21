@@ -1049,6 +1049,297 @@ async def test_open_trade_publication_recovery_never_requests_entry_cleanup(
 
 
 @pytest.mark.asyncio
+async def test_execution_session_rejects_new_entries_after_intraday_cutoff(monkeypatch):
+    adapter = AlpacaAdapter()
+
+    async def regular_session():
+        return MarketSession.REGULAR
+
+    monkeypatch.setattr(adapter, "trading_session", regular_session)
+    monkeypatch.setattr(adapter, "intraday_entry_cutoff_passed", lambda: True)
+
+    with pytest.raises(RuntimeError, match="intraday entry cutoff"):
+        await ExecuteAgent._execution_session(adapter)
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", [TradeDirection.LONG, TradeDirection.SHORT])
+@pytest.mark.parametrize("pending", [False, True], ids=["scheduled", "pending-retry"])
+async def test_scheduled_intraday_liquidation_uses_guarded_owned_close(
+    database, monkeypatch, direction, pending
+):
+    trade = _trade(f"eod-{direction.value.lower()}")
+    trade.direction = direction.value
+    trade.entry_session = MarketSession.REGULAR.value
+    if pending:
+        trade.status = "reconcile"
+        trade.close_reason = "eod_flat"
+        trade.reconciliation_status = "eod_flat_pending"
+        trade.protection_failed_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+    if direction is TradeDirection.SHORT:
+        trade.stop_loss = 105
+        trade.target_price = 90
+    await _seed(database, trade)
+
+    adapter = AlpacaAdapter()
+    close_calls = []
+
+    async def regular_session(*_args, **_kwargs):
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position(direction=direction)]
+
+    async def quote(symbol):
+        return Quote(
+            symbol=symbol,
+            price=100.05,
+            bid=100,
+            ask=100.1,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def close(symbol, **kwargs):
+        close_calls.append((symbol, kwargs))
+        return OrderResult(
+            order_id="eod-close",
+            symbol=symbol,
+            status="filled",
+            filled_price=100,
+            filled_qty=10,
+            filled_at=datetime.now(UTC),
+        )
+
+    async def no_reconciliation():
+        return 0
+
+    async def publish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(adapter, "trading_session", regular_session)
+    monkeypatch.setattr(adapter, "intraday_liquidation_due", lambda _now=None: not pending)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter, "get_quote", quote)
+    monkeypatch.setattr(adapter, "close_position", close)
+    monkeypatch.setattr("src.agents.monitor.publish_stage_event", publish)
+    registry = MarketRegistry()
+    monkeypatch.setattr(registry, "get", lambda _market: adapter)
+    agent = MonitorAgent(registry, EventBus())
+    monkeypatch.setattr(agent, "reconcile_open_trades", no_reconciliation)
+
+    try:
+        await agent.run_check()
+    finally:
+        await adapter.close()
+
+    async with database.session() as session:
+        persisted = await session.scalar(select(TradeRecord))
+
+    assert len(close_calls) == 1
+    symbol, request = close_calls[0]
+    assert symbol == "AAPL"
+    assert request["expected_direction"] is direction
+    assert request["expected_quantity"] == 10
+    assert request["expected_entry_order_id"] == trade.broker_order_id
+    assert request["client_order_id"] == persisted.exit_client_order_id
+    assert request["client_order_id"].startswith("aitm-")
+    assert request["allow_legacy_empty"] is True
+    assert persisted.close_reason == "eod_flat"
+    assert persisted.reconciliation_status == "exit_requested:eod_flat"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_intraday_liquidation_waits_for_cutoff(database, monkeypatch):
+    trade = _trade("before-eod")
+    trade.entry_session = MarketSession.REGULAR.value
+    await _seed(database, trade)
+    adapter = AlpacaAdapter()
+    close_calls = []
+
+    async def regular_session(*_args, **_kwargs):
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position()]
+
+    async def quote(symbol):
+        return Quote(
+            symbol=symbol,
+            price=100.05,
+            bid=100,
+            ask=100.1,
+            timestamp=datetime.now(UTC),
+        )
+
+    async def close(*_args, **_kwargs):
+        close_calls.append(True)
+        raise AssertionError("liquidation must not begin before its cutoff")
+
+    async def no_reconciliation():
+        return 0
+
+    async def publish(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(adapter, "trading_session", regular_session)
+    monkeypatch.setattr(adapter, "intraday_liquidation_due", lambda _now=None: False)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter, "get_quote", quote)
+    monkeypatch.setattr(adapter, "close_position", close)
+    monkeypatch.setattr("src.agents.monitor.publish_stage_event", publish)
+    registry = MarketRegistry()
+    monkeypatch.setattr(registry, "get", lambda _market: adapter)
+    agent = MonitorAgent(registry, EventBus())
+    monkeypatch.setattr(agent, "reconcile_open_trades", no_reconciliation)
+
+    try:
+        await agent.run_check()
+    finally:
+        await adapter.close()
+
+    assert close_calls == []
+    assert trade.close_reason is None
+
+
+@pytest.mark.asyncio
+async def test_eod_quote_outage_with_native_stop_remains_an_open_incident(
+    database, monkeypatch
+):
+    trade = _trade("eod-stale-quote")
+    trade.entry_session = MarketSession.REGULAR.value
+    await _seed(database, trade)
+    adapter = AlpacaAdapter()
+
+    async def regular_session(*_args, **_kwargs):
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position()]
+
+    async def stale_quote(symbol):
+        return Quote(
+            symbol=symbol,
+            price=100,
+            bid=100,
+            ask=100.1,
+            timestamp=datetime.now(UTC) - timedelta(minutes=30),
+        )
+
+    async def forbidden_close(*_args, **_kwargs):
+        raise AssertionError("a stale quote must never authorize an EOD close")
+
+    async def no_reconciliation():
+        return 0
+
+    monkeypatch.setattr(adapter, "trading_session", regular_session)
+    monkeypatch.setattr(adapter, "intraday_liquidation_due", lambda _now=None: True)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter, "get_quote", stale_quote)
+    monkeypatch.setattr(adapter, "close_position", forbidden_close)
+    monkeypatch.setattr("src.agents.monitor.settings.protection_incident_grace_seconds", 0)
+    registry = MarketRegistry()
+    monkeypatch.setattr(registry, "get", lambda _market: adapter)
+    agent = MonitorAgent(registry, EventBus())
+    monkeypatch.setattr(agent, "reconcile_open_trades", no_reconciliation)
+
+    try:
+        await agent.run_check()
+    finally:
+        await adapter.close()
+
+    async with database.session() as session:
+        persisted = await session.scalar(select(TradeRecord))
+        incident = await session.scalar(
+            select(RecoveryIncident).where(
+                RecoveryIncident.incident_key == "protection:eod-stale-quote"
+            )
+        )
+        assert persisted.protection_failed_at is not None
+        assert persisted.close_reason == "eod_flat"
+        assert persisted.reconciliation_status == "protection_quote_unavailable"
+        assert incident.status == "open"
+
+
+@pytest.mark.asyncio
+async def test_native_stop_restore_does_not_clear_pending_eod_incident(database, monkeypatch):
+    failed_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+    trade = _trade("pending-eod-reconcile")
+    trade.close_reason = "eod_flat"
+    trade.reconciliation_status = "protection_exit_failed"
+    trade.protection_failed_at = failed_at
+    incident = RecoveryIncident(
+        incident_key="protection:pending-eod-reconcile",
+        symbol="AAPL",
+        market="us_equity",
+        kind="protection",
+        status="open",
+        detail="EOD close remains unresolved",
+    )
+    await _seed(database, trade, incident)
+    adapter = AlpacaAdapter()
+    restored = []
+
+    async def regular_session(*_args, **_kwargs):
+        return MarketSession.REGULAR
+
+    async def positions():
+        return [_position()]
+
+    async def fills(_after):
+        return [
+            {
+                "id": "entry-fill",
+                "order_id": trade.broker_order_id,
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "price": 100,
+                "time": trade.opened_at.replace(tzinfo=UTC),
+            }
+        ]
+
+    async def fees(_after):
+        return []
+
+    async def owned_state(*_args, **_kwargs):
+        return "active"
+
+    async def restore(*_args, **_kwargs):
+        restored.append(True)
+        return True
+
+    monkeypatch.setattr(adapter, "trading_session", regular_session)
+    monkeypatch.setattr(adapter, "get_positions", positions)
+    monkeypatch.setattr(adapter, "get_fills", fills)
+    monkeypatch.setattr(adapter, "get_fee_activities", fees)
+    monkeypatch.setattr(adapter, "owned_entry_state", owned_state)
+    monkeypatch.setattr(adapter, "restore_protective_stop", restore)
+    registry = MarketRegistry()
+    monkeypatch.setattr(registry, "get", lambda _market: adapter)
+    agent = MonitorAgent(registry, EventBus())
+
+    try:
+        assert await agent.reconcile_open_trades() == 0
+    finally:
+        await adapter.close()
+
+    async with database.session() as session:
+        persisted = await session.scalar(select(TradeRecord))
+        persisted_incident = await session.scalar(
+            select(RecoveryIncident).where(
+                RecoveryIncident.incident_key == "protection:pending-eod-reconcile"
+            )
+        )
+        assert persisted.status == "open"
+        assert persisted.close_reason == "eod_flat"
+        assert persisted.reconciliation_status == "eod_flat_pending"
+        assert persisted.protection_failed_at == failed_at
+        assert persisted_incident.status == "open"
+        assert restored == [True]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["none", "fees", "fills", "wide", "stale"])
 async def test_software_stop_survives_accounting_outages_but_not_bad_quotes(
     database, monkeypatch, failure

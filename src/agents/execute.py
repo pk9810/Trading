@@ -1951,6 +1951,8 @@ class ExecuteAgent:
                 raise RuntimeError("Cannot create an execution intent while the market is closed")
             if session is not MarketSession.REGULAR and not settings.extended_hours_entries_enabled:
                 raise RuntimeError("Extended-hours entries are disabled pending protection validation")
+            if session is MarketSession.REGULAR and adapter.intraday_entry_cutoff_passed():
+                raise RuntimeError("New entries are disabled after the intraday entry cutoff")
             return session.value
         return MarketSession.REGULAR.value
 
@@ -1970,6 +1972,12 @@ class ExecuteAgent:
             "max_position_exposure": settings.max_position_exposure,
             "min_risk_reward": settings.min_risk_reward,
             "target_min_hold_seconds": settings.target_min_hold_seconds,
+            "intraday_entry_cutoff_before_close_minutes": (
+                settings.intraday_entry_cutoff_before_close_minutes
+            ),
+            "intraday_liquidation_before_close_minutes": (
+                settings.intraday_liquidation_before_close_minutes
+            ),
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, default=str).encode("utf-8")

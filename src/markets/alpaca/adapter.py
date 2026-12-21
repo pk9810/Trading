@@ -14,6 +14,7 @@ from src.markets.alpaca.sessions import (
     NY_TZ,
     MarketSession,
     TradingDay,
+    intraday_deadlines,
     parse_calendar,
     session_at,
     trade_date_at,
@@ -119,6 +120,31 @@ class AlpacaAdapter(MarketAdapter):
             # distinguish this outage from a confirmed closed market.
             return MarketSession.CLOSED
         return session_at(now, self._calendar_days)
+
+    def _intraday_deadlines(self, now: datetime | None = None) -> tuple[datetime, datetime] | None:
+        # Callers first require a known REGULAR session. A missing calendar is
+        # therefore rejected by trading_session rather than treated as an entry
+        # or liquidation window here.
+        now = now or datetime.now(UTC)
+        days = self._calendar_days if self._calendar_covers(now) else {}
+        return intraday_deadlines(
+            now,
+            days,
+            entry_minutes_before_close=settings.intraday_entry_cutoff_before_close_minutes,
+            liquidation_minutes_before_close=(
+                settings.intraday_liquidation_before_close_minutes
+            ),
+        )
+
+    def intraday_entry_cutoff_passed(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now(UTC)
+        deadlines = self._intraday_deadlines(now)
+        return bool(deadlines and now.astimezone(NY_TZ) >= deadlines[0])
+
+    def intraday_liquidation_due(self, now: datetime | None = None) -> bool:
+        now = now or datetime.now(UTC)
+        deadlines = self._intraday_deadlines(now)
+        return bool(deadlines and now.astimezone(NY_TZ) >= deadlines[1])
 
     def _routing_session(self, now: datetime | None = None) -> MarketSession:
         """Synchronous reads use only the cached Alpaca calendar; never invent holidays."""
@@ -721,6 +747,10 @@ class AlpacaAdapter(MarketAdapter):
             logger.warning("alpaca_order_closed_market", symbol=order.symbol)
             return self._rejected_order(order)
         if session is MarketSession.REGULAR:
+            # Recheck at the final broker boundary so an intent approved before
+            # 15:00 cannot cross the entry cutoff while waiting for execution.
+            if self.intraday_entry_cutoff_passed():
+                return self._rejected_order(order, "intraday_entry_cutoff")
             return await self._place_regular_order(order)
         if not settings.extended_hours_entries_enabled:
             return self._rejected_order(order, "extended_hours_entries_disabled")

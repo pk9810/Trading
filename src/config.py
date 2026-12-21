@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 KIMI_MODEL = "kimi-k3.1:nvidia-b300"
@@ -38,6 +38,11 @@ class Settings(BaseSettings):
     min_risk_reward: float = 1.5
     min_stop_pct: float = Field(default=0.015, gt=0, le=0.04)
     target_min_hold_seconds: int = Field(default=600, ge=0, le=1800)
+    # Intraday entries stop 60 minutes before the Alpaca regular close. All
+    # remaining owned positions begin guarded liquidation 30 minutes before it.
+    # The same offsets apply to early-close days using the broker calendar.
+    intraday_entry_cutoff_before_close_minutes: int = Field(default=60, ge=30, le=180)
+    intraday_liquidation_before_close_minutes: int = Field(default=30, ge=5, le=120)
     max_open_positions: int = 5
     max_sector_positions: int = 2
     flag_score_threshold: int = 55
@@ -91,6 +96,15 @@ class Settings(BaseSettings):
     alpaca_stream_max_spread_pct: float = Field(default=1.0, gt=0, le=10)
     alpaca_stream_max_message_bytes: int = Field(default=1_000_000, ge=1024, le=10_000_000)
     alpaca_stream_wakeup_debounce_seconds: float = Field(default=0.5, gt=0, le=10)
+
+    @model_validator(mode="after")
+    def validate_intraday_schedule(self):
+        if (
+            self.intraday_entry_cutoff_before_close_minutes
+            <= self.intraday_liquidation_before_close_minutes
+        ):
+            raise ValueError("Intraday entry cutoff must precede scheduled liquidation")
+        return self
 
     @property
     def is_paper(self) -> bool:

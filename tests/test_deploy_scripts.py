@@ -45,6 +45,19 @@ def test_deployer_sets_thirty_second_full_market_scans():
     assert "LLM_MONTHLY_CAP_USD=5.0" not in paper_env
 
 
+def test_deployer_pins_intraday_entry_and_liquidation_schedule():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy" / "deploy.sh").read_text()
+    paper_env = (root / "deploy" / "paper.env.example").read_text()
+
+    for setting in (
+        "INTRADAY_ENTRY_CUTOFF_BEFORE_CLOSE_MINUTES=60",
+        "INTRADAY_LIQUIDATION_BEFORE_CLOSE_MINUTES=30",
+    ):
+        assert setting in script
+        assert setting in paper_env
+
+
 def test_deployer_pins_approved_paper_risk_limits():
     root = Path(__file__).resolve().parents[1]
     script = (root / "deploy" / "deploy.sh").read_text()

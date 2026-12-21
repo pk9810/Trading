@@ -47,6 +47,33 @@ def parse_calendar(rows: list[dict]) -> dict[date, TradingDay]:
     return days
 
 
+def intraday_deadlines(
+    now: datetime,
+    days: dict[date, TradingDay],
+    *,
+    entry_minutes_before_close: int,
+    liquidation_minutes_before_close: int,
+) -> tuple[datetime, datetime] | None:
+    """Return aware New York entry and liquidation cutoffs for the current session.
+
+    Alpaca's calendar supplies the real close, so normal and early-close days use
+    identical buffers without assuming that every regular session ends at 16:00.
+    """
+    if entry_minutes_before_close <= liquidation_minutes_before_close:
+        raise ValueError("Entry cutoff must precede intraday liquidation")
+    local = _local(now)
+    trading_day = days.get(local.date())
+    if trading_day is None:
+        return None
+    regular_close = datetime.combine(
+        local.date(), trading_day.regular_close, tzinfo=NY_TZ
+    )
+    return (
+        regular_close - timedelta(minutes=entry_minutes_before_close),
+        regular_close - timedelta(minutes=liquidation_minutes_before_close),
+    )
+
+
 def _next_trading_day(start: date, days: dict[date, TradingDay]) -> date | None:
     # Look across a normal weekend or holiday weekend, but never infer beyond
     # the calendar range supplied by Alpaca.

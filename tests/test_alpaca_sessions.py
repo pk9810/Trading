@@ -4,6 +4,7 @@ from src.markets.alpaca.sessions import (
     NY_TZ,
     MarketSession,
     TradingDay,
+    intraday_deadlines,
     session_at,
     trade_date_at,
 )
@@ -20,6 +21,32 @@ def calendar(*rows: tuple[int, int, int, str, str]) -> dict[date, TradingDay]:
         )
         for year, month, day, regular_open, regular_close in rows
     }
+
+
+def test_intraday_deadlines_use_normal_and_early_regular_closes():
+    days = calendar(
+        (2026, 12, 21, "09:30", "16:00"),
+        (2026, 11, 27, "09:30", "13:00"),
+    )
+
+    assert intraday_deadlines(
+        ny(2026, 12, 21, 14, 59),
+        days,
+        entry_minutes_before_close=60,
+        liquidation_minutes_before_close=30,
+    ) == (ny(2026, 12, 21, 15, 0), ny(2026, 12, 21, 15, 30))
+    assert intraday_deadlines(
+        ny(2026, 11, 27, 11, 59),
+        days,
+        entry_minutes_before_close=60,
+        liquidation_minutes_before_close=30,
+    ) == (ny(2026, 11, 27, 12, 0), ny(2026, 11, 27, 12, 30))
+    assert intraday_deadlines(
+        ny(2026, 12, 20, 12, 0),
+        days,
+        entry_minutes_before_close=60,
+        liquidation_minutes_before_close=30,
+    ) is None
 
 
 def test_regular_extended_and_overnight_boundaries():

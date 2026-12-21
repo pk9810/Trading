@@ -521,6 +521,7 @@ class MonitorAgent:
                             session_factory=async_session,
                         )
                     prior_status = trade.reconciliation_status or ""
+                    eod_pending = trade.close_reason == "eod_flat"
                     if entry_fence_state == "close_pending":
                         # Do not restore a stop while a close response is unresolved.
                         # run_check may retry only this entry's deterministic close.
@@ -595,9 +596,12 @@ class MonitorAgent:
                                 quantity=float(item.remaining_quantity),
                             )
                             continue
-                    trade.reconciliation_status = (
-                        "partial_exit_reconciled" if item.exits else "reconciled"
-                    )
+                    if eod_pending:
+                        trade.reconciliation_status = "eod_flat_pending"
+                    else:
+                        trade.reconciliation_status = (
+                            "partial_exit_reconciled" if item.exits else "reconciled"
+                        )
                     entry_failure = prior_status.startswith(
                         ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
                     )
@@ -621,9 +625,12 @@ class MonitorAgent:
                         if (
                             trade.protection == "broker_stop"
                             and trading_session is MarketSession.REGULAR
+                            and not eod_pending
                         ):
                             # Reaching this point means restore_protective_stop
                             # confirmed native protection during this accounting pass.
+                            # An unfinished EOD liquidation instead remains due until
+                            # broker fills confirm that the owned position is flat.
                             trade.protection_failed_at = None
                             protection_resolved.append(trade.trace_id)
                         # Software protection is cleared only by run_check after a
@@ -1005,6 +1012,7 @@ class MonitorAgent:
 
     async def run_check(self) -> int:
         closed = await self.reconcile_open_trades()
+        check_time = datetime.now(UTC)
         exit_requested = False
         protection_upgraded = []
         protection_checked = []
@@ -1022,6 +1030,7 @@ class MonitorAgent:
             "fill_risk_limit_exceeded",
             "open_ledger_but_no_broker_position",
             "entry_close_pending",
+            "eod_flat_pending",
             # Pre-fence rows remain software-protected. The adapter permits only
             # an empty-fence legacy exit and still requires exact broker evidence.
             "entry_fence_mismatch",
@@ -1067,6 +1076,13 @@ class MonitorAgent:
                 and session_snapshots.get(MarketType(row.market)) is not MarketSession.CLOSED
             ]
             open_markets = {MarketType(row.market) for row in external_candidates}
+            liquidation_markets = {
+                market
+                for market in open_markets
+                if isinstance(self.registry.get(market), AlpacaAdapter)
+                and session_snapshots.get(market) is MarketSession.REGULAR
+                and self.registry.get(market).intraday_liquidation_due(check_time)
+            }
             position_snapshots, quote_bundle = await asyncio.gather(
                 self._position_snapshots(open_markets),
                 self._quote_snapshots(external_candidates),
@@ -1099,6 +1115,18 @@ class MonitorAgent:
                 market = MarketType(trade.market)
                 adapter = self.registry.get(market)
                 trading_session = session_snapshots.get(market, MarketSession.REGULAR)
+                entry_failure = reconciliation.startswith(
+                    ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
+                )
+                eod_eligible = not entry_failure and trade.close_reason in (None, "", "eod_flat")
+                eod_flat = eod_eligible and (
+                    market in liquidation_markets
+                    or (
+                        isinstance(adapter, AlpacaAdapter)
+                        and trading_session is MarketSession.REGULAR
+                        and trade.close_reason == "eod_flat"
+                    )
+                )
                 if isinstance(trading_session, BaseException):
                     exc = trading_session
                     if trade.protection != "broker_stop":
@@ -1168,6 +1196,14 @@ class MonitorAgent:
                     logger.error("monitor_position_ownership_mismatch", symbol=trade.symbol)
                     continue
 
+                if eod_flat and trade.close_reason != "eod_flat":
+                    # Persist the scheduled liquidation before any broker request.
+                    # If this pass or the process fails, the next regular session
+                    # resumes eod_flat immediately instead of waiting another day.
+                    trade.close_reason = "eod_flat"
+                    trade.reconciliation_status = "eod_flat_pending"
+                    await session.commit()
+
                 if trading_session is MarketSession.REGULAR and trade.protection == "software":
                     # Upgrade software-only entries when native protection becomes
                     # available; failure never disables the software checks below.
@@ -1199,9 +1235,12 @@ class MonitorAgent:
                             )
                     if restored:
                         trade.protection = "broker_stop"
-                        trade.reconciliation_status = "native_stop_active"
-                        trade.protection_failed_at = None
-                        protection_upgraded.append(trade.trace_id)
+                        trade.reconciliation_status = (
+                            "eod_flat_pending" if eod_flat else "native_stop_active"
+                        )
+                        if not eod_flat:
+                            trade.protection_failed_at = None
+                            protection_upgraded.append(trade.trace_id)
                     else:
                         trade.protection_failed_at = trade.protection_failed_at or datetime.now(
                             UTC
@@ -1218,7 +1257,10 @@ class MonitorAgent:
                     if quote is None:
                         raise RuntimeError("No usable authoritative quote in this protection pass")
                 except Exception as exc:  # noqa: BLE001
-                    if trade.protection != "broker_stop":
+                    # Scheduled liquidation is mandatory even while a native stop
+                    # is active. A quote outage must therefore remain an incident
+                    # instead of silently carrying the position beyond the cutoff.
+                    if trade.protection != "broker_stop" or eod_flat:
                         if not (trade.reconciliation_status or "").startswith(
                             ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
                         ):
@@ -1231,7 +1273,7 @@ class MonitorAgent:
                 try:
                     current = executable_quote_price(quote, trade.direction)
                 except (TypeError, ValueError) as exc:
-                    if trade.protection != "broker_stop":
+                    if trade.protection != "broker_stop" or eod_flat:
                         if not (trade.reconciliation_status or "").startswith(
                             ("entry_risk", "entry_cleanup", "execution_", "fill_risk")
                         ):
@@ -1257,19 +1299,25 @@ class MonitorAgent:
                     current,
                     trade.direction,
                 )
-                reason = decide_exit(
-                    trade.direction,
-                    trade.entry_price,
-                    trade.stop_loss,
-                    trade.target_price,
-                    current,
-                    peak,
-                    trade.opened_at,
-                    datetime.now(UTC).replace(tzinfo=None),
-                    settings.target_min_hold_seconds,
+                reason = (
+                    "eod_flat"
+                    if eod_flat
+                    else decide_exit(
+                        trade.direction,
+                        trade.entry_price,
+                        trade.stop_loss,
+                        trade.target_price,
+                        current,
+                        peak,
+                        trade.opened_at,
+                        check_time.replace(tzinfo=None),
+                        settings.target_min_hold_seconds,
+                    )
                 )
 
                 if reason:
+                    if eod_flat:
+                        logger.info("intraday_liquidation_requested", symbol=trade.symbol)
                     try:
                         if isinstance(adapter, AlpacaAdapter):
                             if not trade.exit_client_order_id:

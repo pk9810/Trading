@@ -1,10 +1,10 @@
 import json
-from datetime import UTC
+from datetime import UTC, date, datetime, time
 
 import pytest
 
 from src.markets.alpaca.adapter import AlpacaAdapter
-from src.markets.alpaca.sessions import MarketSession
+from src.markets.alpaca.sessions import NY_TZ, MarketSession, TradingDay
 from src.markets.errors import MarketDataUnavailable
 from src.models.schemas import MarketType, OrderRequest, TradeDirection
 
@@ -79,6 +79,46 @@ async def test_regular_entry_keeps_market_order_and_broker_stop(monkeypatch):
     assert requests[0]["order_class"] == "oto"
     assert requests[0]["stop_loss"] == {"stop_price": "95.0"}
     assert "extended_hours" not in requests[0]
+    await adapter.close()
+
+
+def test_intraday_entry_and_liquidation_cutoff_boundaries():
+    adapter = AlpacaAdapter()
+    trading_date = date(2026, 12, 21)
+    adapter._calendar_days = {
+        trading_date: TradingDay(regular_open=time(9, 30), regular_close=time(16, 0))
+    }
+    adapter._calendar_start = trading_date
+    adapter._calendar_end = trading_date
+
+    before_entry_cutoff = datetime(2026, 12, 21, 14, 59, 59, tzinfo=NY_TZ)
+    at_entry_cutoff = datetime(2026, 12, 21, 15, 0, tzinfo=NY_TZ)
+    before_liquidation = datetime(2026, 12, 21, 15, 29, 59, tzinfo=NY_TZ)
+    at_liquidation = datetime(2026, 12, 21, 15, 30, tzinfo=NY_TZ)
+
+    assert not adapter.intraday_entry_cutoff_passed(before_entry_cutoff)
+    assert adapter.intraday_entry_cutoff_passed(at_entry_cutoff)
+    assert not adapter.intraday_liquidation_due(at_entry_cutoff)
+    assert not adapter.intraday_liquidation_due(before_liquidation)
+    assert adapter.intraday_liquidation_due(at_liquidation)
+
+
+@pytest.mark.asyncio
+async def test_regular_entry_is_rejected_at_final_broker_boundary_after_cutoff(monkeypatch):
+    adapter = AlpacaAdapter()
+    patch_session(monkeypatch, adapter, MarketSession.REGULAR)
+    monkeypatch.setattr(adapter, "intraday_entry_cutoff_passed", lambda: True)
+    submitted = []
+
+    async def post(*args, **kwargs):
+        submitted.append((args, kwargs))
+        return FakeResponse(201, filled())
+
+    monkeypatch.setattr(adapter._client, "post", post)
+    result = await adapter.place_order(order())
+
+    assert result.status == "rejected"
+    assert submitted == []
     await adapter.close()
 
 
