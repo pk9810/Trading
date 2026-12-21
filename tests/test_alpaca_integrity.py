@@ -127,6 +127,106 @@ async def test_post_submission_http_ambiguity_is_not_a_clean_rejection(
 
 
 @pytest.mark.asyncio
+async def test_short_regular_entry_submits_sell_limit_with_attached_stop(monkeypatch):
+    adapter = AlpacaAdapter()
+    submissions = []
+
+    async def post(_url, json):
+        submissions.append(json)
+        return _Response(
+            201,
+            {
+                "id": "short-entry",
+                "client_order_id": json["client_order_id"],
+                "symbol": "AAPL",
+                "side": "sell",
+                "status": "filled",
+                "filled_qty": "3",
+                "filled_avg_price": "100.10",
+                "filled_at": "2026-08-17T15:00:00Z",
+            },
+        )
+
+    monkeypatch.setattr(adapter._client, "post", post)
+    order = OrderRequest(
+        symbol="AAPL",
+        market=MarketType.US_EQUITY,
+        direction=TradeDirection.SHORT,
+        quantity=3,
+        entry_limit_price=99.50,
+        stop_price=105,
+        client_order_id="ait-short",
+    )
+
+    result = await adapter._place_regular_order(order)
+
+    assert result.status == "filled"
+    assert submissions == [
+        {
+            "symbol": "AAPL",
+            "qty": "3",
+            "side": "sell",
+            "type": "limit",
+            "time_in_force": "day",
+            "client_order_id": "ait-short",
+            "limit_price": "99.5",
+            "order_class": "oto",
+            "stop_loss": {"stop_price": "105.0"},
+        }
+    ]
+    await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_short_extended_close_submits_buy_limit_at_ask():
+    adapter = AlpacaAdapter()
+    submissions = []
+
+    async def cancel(_symbol):
+        return True
+
+    async def position(_url, **_kwargs):
+        return _Response(200, {"qty": "-3"})
+
+    async def quote(_symbol, _session):
+        return 99.90, 100.10
+
+    async def post(_url, json):
+        submissions.append(json)
+        return _Response(
+            201,
+            {
+                "id": "short-close",
+                "status": "filled",
+                "filled_qty": "3",
+                "filled_avg_price": "100.10",
+            },
+        )
+
+    adapter._cancel_symbol_orders = cancel
+    adapter._client.get = position
+    adapter._latest_bid_ask = quote
+    adapter._client.post = post
+
+    result = await adapter._close_extended_position("AAPL", MarketSession.AFTER_HOURS)
+
+    assert result.status == "filled"
+    assert result.filled_qty == 3
+    assert submissions == [
+        {
+            "symbol": "AAPL",
+            "qty": "3.0",
+            "side": "buy",
+            "type": "limit",
+            "limit_price": "100.1",
+            "time_in_force": "day",
+            "extended_hours": True,
+        }
+    ]
+    await adapter.close()
+
+
+@pytest.mark.asyncio
 async def test_naive_broker_activity_timestamp_fails_closed():
     adapter = AlpacaAdapter()
 

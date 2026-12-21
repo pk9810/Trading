@@ -396,6 +396,40 @@ async def test_active_reservation_and_final_gates_allow_one_bounded_entry(databa
         assert trade.initial_risk_amount <= 50 + 0.005
 
 
+@pytest.mark.parametrize(
+    ("direction", "fill", "expected"),
+    [("LONG", 100.50, 0.5), ("SHORT", 99.50, 0.5), ("SHORT", 100.50, -0.5)],
+)
+def test_adverse_slippage_is_measured_in_entry_direction(direction, fill, expected):
+    assert ExecuteAgent._adverse_slippage_pct(direction, 100, fill) == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_short_entry_uses_limit_floor_and_buy_to_cover_protection(database, monkeypatch):
+    await _seed(database, _reservation())
+    broker = _Broker(entry_result=_filled(price=100.10))
+    agent = _agent(broker, monkeypatch)
+    monkeypatch.setattr("src.agents.execute.settings.order_submission_enabled", True)
+    event = _event()
+    event.payload["setup"]["direction"] = "SHORT"
+    event.payload["setup"]["levels"] = {"entry": 100, "stop": 105, "target": 90}
+
+    await agent.handle(event)
+
+    assert len(broker.submissions) == 1
+    order = broker.submissions[0]
+    assert order.direction == TradeDirection.SHORT
+    assert order.entry_limit_price == pytest.approx(99.50)
+    assert order.stop_price == 105
+    assert broker.stop_checks == [("AAPL", TradeDirection.SHORT, 10, 105.10)]
+    async with database.session() as session:
+        trade = await session.scalar(select(TradeRecord))
+        assert trade.status == "open"
+        assert trade.direction == "SHORT"
+        assert trade.target_price < trade.entry_price < trade.stop_loss
+        assert trade.protection == "broker_stop"
+
+
 @pytest.mark.asyncio
 async def test_reduced_allocation_matches_resized_reservation_and_submits(
     database, monkeypatch

@@ -1024,6 +1024,44 @@ async def test_late_direct_fee_corrects_closed_trade_without_duplicate_close(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allow_superseded", "fence_state", "expected_state_reads", "expected_confirmations"),
+    [(True, None, 1, 0), (True, "close_pending", 1, 1), (False, None, 0, 1)],
+)
+async def test_closed_accounting_only_confirms_an_exact_current_entry_fence(
+    monkeypatch,
+    allow_superseded,
+    fence_state,
+    expected_state_reads,
+    expected_confirmations,
+):
+    adapter = AlpacaAdapter()
+    trade = _open_trade()
+    trade.status = "closed"
+    trade.reconciliation_status = "close_published"
+    state_reads = []
+    confirmations = []
+
+    async def owned_state(*_args, **_kwargs):
+        state_reads.append(trade.broker_order_id)
+        return fence_state
+
+    async def confirm(*_args, **_kwargs):
+        confirmations.append(trade.broker_order_id)
+        return True
+
+    monkeypatch.setattr(adapter, "owned_entry_state", owned_state)
+    monkeypatch.setattr(adapter, "confirm_owned_flat_close", confirm)
+
+    assert await MonitorAgent._confirm_flat_owned_close(
+        adapter, trade, allow_superseded=allow_superseded
+    )
+    assert len(state_reads) == expected_state_reads
+    assert len(confirmations) == expected_confirmations
+    await adapter.close()
+
+
+@pytest.mark.asyncio
 async def test_closed_accounting_rotation_is_bounded_durable_and_starvation_free(monkeypatch):
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     factory = async_sessionmaker(engine, expire_on_commit=False)

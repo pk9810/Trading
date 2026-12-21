@@ -359,7 +359,11 @@ class MonitorAgent:
                                 symbol=trade.symbol,
                             )
                             continue
-                        if not await self._confirm_flat_owned_close(adapter, trade):
+                        if not await self._confirm_flat_owned_close(
+                            adapter,
+                            trade,
+                            allow_superseded=prior_status in CLOSE_ROTATION_STATUSES,
+                        ):
                             # The closed accounting row remains retryable, but a
                             # crashed CLOSE_PENDING fence must not strand re-entry.
                             logger.error(
@@ -680,8 +684,19 @@ class MonitorAgent:
         return len(closed_publications)
 
     @staticmethod
-    async def _confirm_flat_owned_close(adapter, trade: TradeRecord) -> bool:
+    async def _confirm_flat_owned_close(
+        adapter, trade: TradeRecord, *, allow_superseded: bool = False
+    ) -> bool:
         if not isinstance(adapter, AlpacaAdapter) or not trade.broker_order_id:
+            return True
+        if allow_superseded and await adapter.owned_entry_state(
+            trade.symbol,
+            trade.broker_order_id,
+            session_factory=async_session,
+        ) is None:
+            # Late-fee accounting for an old published close must not clear or
+            # complain about a newer entry's fence. An empty fence also needs no
+            # broker read. Unpublished closes never take this relaxed path.
             return True
         return await adapter.confirm_owned_flat_close(
             trade.symbol,
