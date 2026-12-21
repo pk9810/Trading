@@ -376,7 +376,8 @@ def test_dashboard_bounds_requests_and_isolates_section_failures():
     assert "setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)" in html
     assert "fetch(url, {signal: controller.signal})" in html
     assert "clearTimeout(timeout);" in html
-    assert html.count("loadSection('/api/") == 11
+    assert html.count("loadSection('/api/") == 10
+    assert "return loadSection(researchAnalysisUrl(), research => {" in html
     assert "updateRefreshHealth(await Promise.all(sections));" in html
     assert "console.error(`Dashboard section failed: ${url}`, error);" in html
     assert "finiteNumber(t.current) ? Number(t.current).toFixed(2) : 'unavailable'" in html
@@ -432,7 +433,14 @@ def test_dashboard_research_analysis_tab_shows_actual_execution_fields():
     assert 'id="research-tab"' in html
     assert '>Research Analysis</button>' in html
     assert 'id="research-view" class="view" role="tabpanel"' in html
-    assert "loadSection('/api/research-analysis', research => {" in html
+    assert '<select id="research-period">' in html
+    assert '<option value="day" selected>Today</option>' in html
+    assert '<option value="week">This Week</option>' in html
+    assert '<option value="month">This Month</option>' in html
+    assert '<option value="date">Specific Date</option>' in html
+    assert '<input type="date" id="research-date"' in html
+    assert "loadSection(researchAnalysisUrl(), research => {" in html
+    assert "params.set('date', researchDate.value)" in html
     assert "<th>Company Name</th><th>Type</th><th>Side</th>" in html
     assert "<th>Entry Price</th><th>Exit Price</th>" in html
     assert "<th>Exit Price</th><th>Net P/L / Unit</th><th>Aggregate Net P/L</th>" in html
@@ -444,7 +452,7 @@ def test_dashboard_research_analysis_tab_shows_actual_execution_fields():
     assert "fmtUtc(t.exited_at)" in html
     assert "Original fill quantities and UTC execution times" in html
     assert "const researchValid = research && Array.isArray(research.trades)" in html
-    assert "No executed paper trades yet" in html
+    assert "No executed paper trades in selected range" in html
 
 
 @pytest.mark.asyncio
@@ -565,6 +573,106 @@ async def test_research_analysis_uses_actual_fills_and_original_quantities(monke
     assert result["trades"][2]["equity_name"] is None
     assert result["trades"][2]["net_pnl_per_unit"] is None
     assert result["trades"][2]["aggregate_net_pnl"] is None
+
+
+def test_research_analysis_ranges_follow_new_york_calendar_dates():
+    now = datetime(2026, 12, 23, 18, 0, tzinfo=UTC)
+
+    day = api._research_analysis_bounds("day", None, now)
+    week = api._research_analysis_bounds("week", None, now)
+    month = api._research_analysis_bounds("month", None, now)
+    historical = api._research_analysis_bounds("date", "2026-12-18", now)
+
+    assert day[:2] == (datetime(2026, 12, 23, 5, 0), datetime(2026, 12, 24, 5, 0))
+    assert week[:2] == (datetime(2026, 12, 21, 5, 0), datetime(2026, 12, 28, 5, 0))
+    assert month[:2] == (datetime(2026, 12, 1, 5, 0), datetime(2027, 1, 1, 5, 0))
+    assert historical[:2] == (
+        datetime(2026, 12, 18, 5, 0),
+        datetime(2026, 12, 19, 5, 0),
+    )
+    assert day[2] == "Today (NY) · 2026-12-23"
+    assert historical[2] == "Selected date (NY) · 2026-12-18"
+
+
+@pytest.mark.asyncio
+async def test_research_analysis_rejects_invalid_ranges():
+    with pytest.raises(HTTPException) as invalid_period:
+        await api.research_analysis(period="year")
+    with pytest.raises(HTTPException) as invalid_date:
+        await api.research_analysis(period="date", date="2026-2-01")
+
+    assert invalid_period.value.status_code == 400
+    assert invalid_date.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_research_analysis_filters_actual_entry_dates(monkeypatch):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from src.models.db import Base, TradeRecord
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(api, "async_session", factory)
+    monkeypatch.setattr(api, "trade_date", lambda _now=None: "2026-12-23")
+
+    class Adapter:
+        async def get_universe(self):
+            return []
+
+    monkeypatch.setattr(api.registry, "get", lambda _market: Adapter())
+
+    def trade(trace_id, symbol, opened_at):
+        return TradeRecord(
+            trace_id=trace_id,
+            symbol=symbol,
+            market="us_equity",
+            direction="LONG",
+            entry_price=10,
+            stop_loss=9,
+            target_price=12,
+            quantity=1,
+            status="closed",
+            opened_at=opened_at,
+        )
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with factory() as session:
+            session.add_all(
+                [
+                    trade("prior-month", "NOV", datetime(2026, 11, 30, 15, 0)),
+                    trade("month-start", "DEC1", datetime(2026, 12, 1, 5, 0)),
+                    trade("prior-week", "DEC18", datetime(2026, 12, 18, 15, 0)),
+                    trade("week-start", "DEC21", datetime(2026, 12, 21, 5, 0)),
+                    trade("prior-day", "DEC22", datetime(2026, 12, 22, 15, 0)),
+                    trade("today", "DEC23", datetime(2026, 12, 23, 15, 0)),
+                ]
+            )
+            await session.commit()
+
+        default_day = await api.research_analysis()
+        week = await api.research_analysis(period="week")
+        month = await api.research_analysis(period="month")
+        historical = await api.research_analysis(period="date", date="2026-12-18")
+
+        assert [row["symbol"] for row in default_day["trades"]] == ["DEC23"]
+        assert [row["symbol"] for row in week["trades"]] == [
+            "DEC23",
+            "DEC22",
+            "DEC21",
+        ]
+        assert [row["symbol"] for row in month["trades"]] == [
+            "DEC23",
+            "DEC22",
+            "DEC21",
+            "DEC18",
+            "DEC1",
+        ]
+        assert [row["symbol"] for row in historical["trades"]] == ["DEC18"]
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

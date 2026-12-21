@@ -412,14 +412,67 @@ def _utc_iso(value: datetime | None) -> str:
     return value.isoformat()
 
 
+def _research_analysis_bounds(
+    period: str, selected_date: str | None, now: datetime | None = None
+) -> tuple[datetime, datetime, str]:
+    """Return naive UTC entry-time bounds and a label for a New York date range."""
+    period = period.strip().lower()
+    today = datetime.strptime(trade_date(now), "%Y-%m-%d").date()
+    if period == "date":
+        try:
+            start_day = datetime.strptime(selected_date or "", "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400, detail="date must use YYYY-MM-DD when period=date"
+            ) from exc
+        if start_day.isoformat() != selected_date:
+            raise HTTPException(
+                status_code=400, detail="date must use YYYY-MM-DD when period=date"
+            )
+        end_day = start_day + timedelta(days=1)
+        label = f"Selected date (NY) · {start_day.isoformat()}"
+    elif period == "day":
+        start_day = today
+        end_day = start_day + timedelta(days=1)
+        label = f"Today (NY) · {start_day.isoformat()}"
+    elif period == "week":
+        start_day = today - timedelta(days=today.weekday())
+        end_day = start_day + timedelta(days=7)
+        label = (
+            f"This week (NY) · {start_day.isoformat()} to "
+            f"{(end_day - timedelta(days=1)).isoformat()}"
+        )
+    elif period == "month":
+        start_day = today.replace(day=1)
+        end_day = (start_day + timedelta(days=32)).replace(day=1)
+        label = f"This month (NY) · {start_day:%Y-%m}"
+    else:
+        raise HTTPException(
+            status_code=400, detail="period must be one of: day, week, month, date"
+        )
+    return (
+        trade_day_start_utc(start_day.isoformat()),
+        trade_day_start_utc(end_day.isoformat()),
+        label,
+    )
+
+
 @app.get("/api/research-analysis")
-async def research_analysis(limit: int = 100):
+async def research_analysis(
+    limit: int = 100, period: str = "day", date: str | None = None
+):
     """Actual paper fills for research; never substitute proposals or planned orders."""
     limit = max(1, min(limit, 200))
+    period = period.strip().lower()
+    range_start, range_end, range_label = _research_analysis_bounds(period, date)
     async with async_session() as session:
         rows = (
             await session.execute(
                 select(TradeRecord)
+                .where(
+                    TradeRecord.opened_at >= range_start,
+                    TradeRecord.opened_at < range_end,
+                )
                 .order_by(desc(TradeRecord.opened_at), desc(TradeRecord.id))
                 .limit(limit)
             )
@@ -464,7 +517,12 @@ async def research_analysis(limit: int = 100):
                 "exited_at": _utc_iso(row.closed_at),
             }
         )
-    return {"as_of": datetime.now(UTC).isoformat(), "trades": trades}
+    return {
+        "as_of": datetime.now(UTC).isoformat(),
+        "period": period,
+        "range_label": range_label,
+        "trades": trades,
+    }
 
 
 @app.get("/api/risk")
@@ -612,6 +670,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .tab-button.active { background: var(--accent); border-color: var(--accent); color: white; }
   .view[hidden] { display: none !important; }
   .research-meta { color: var(--muted); font-size: 12px; line-height: 1.6; margin-bottom: 12px; }
+  .research-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; font-size: 12px; }
+  .research-controls label { font-weight: bold; }
+  .research-controls select, .research-controls input { border: 2px solid var(--dark); background: white; color: var(--dark); padding: 7px 9px; font: 12px 'Courier New', monospace; }
+  .research-controls select:focus-visible, .research-controls input:focus-visible { border-color: var(--accent); outline: 2px solid transparent; }
+  .research-controls [hidden] { display: none; }
   #research-table { min-width: 1480px; }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
   .panel { border: 2px solid var(--dark); padding: 16px; background: white; min-width: 0; overflow-wrap: break-word; }
@@ -769,6 +832,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <main id="research-view" class="view" role="tabpanel" aria-labelledby="research-tab" hidden>
   <div class="panel full-width">
     <h2>Research Analysis · Executed Paper Positions</h2>
+    <div class="research-controls" role="group" aria-label="Executed position date range">
+      <label for="research-period">Date range</label>
+      <select id="research-period">
+        <option value="day" selected>Today</option>
+        <option value="week">This Week</option>
+        <option value="month">This Month</option>
+        <option value="date">Specific Date</option>
+      </select>
+      <label for="research-date" id="research-date-label" hidden>Trading date (NY)</label>
+      <input type="date" id="research-date" aria-label="Specific New York trading date" hidden>
+    </div>
     <div id="research-meta" class="research-meta">Actual Alpaca paper fills; loading execution history...</div>
     <div class="table-wrap" role="region" aria-label="Executed paper position research" tabindex="0">
       <table id="research-table">
@@ -1022,33 +1096,7 @@ async function refreshDashboard() {
         </div>
       `).join('') || 'No active trades';
     }),
-    loadSection('/api/research-analysis', research => {
-      const researchValid = research && Array.isArray(research.trades) && typeof research.as_of === 'string';
-      const researchRows = researchValid ? research.trades : [];
-      document.getElementById('research-meta').textContent = researchValid
-        ? `${researchRows.length} executed paper trade${researchRows.length === 1 ? '' : 's'} · Original fill quantities and UTC execution times · As of ${fmtUtc(research.as_of)}`
-        : 'Research analysis is temporarily unavailable; no execution data has been substituted.';
-      document.getElementById('research-executions').innerHTML = researchRows.map(t => {
-        const side = String(t.direction || '').toUpperCase();
-        const sideCls = side === 'SHORT' ? 'down' : 'up';
-        return `
-          <tr>
-            <td><strong>${esc(t.symbol)}</strong></td>
-            <td>${esc(t.equity_name || 'Name unavailable')}</td>
-            <td>${esc(String(t.market || '').replaceAll('_', ' ').toUpperCase())}</td>
-            <td><strong class="${sideCls}">${esc(side)}</strong></td>
-            <td>${fmtPrice(t.entry_price)}</td>
-            <td>${fmtPrice(t.exit_price)}</td>
-            <td>${fmtUsd(t.net_pnl_per_unit, true, 4)}</td>
-            <td>${fmtUsd(t.aggregate_net_pnl, true)}</td>
-            <td>${fmtQuantity(t.quantity)}</td>
-            <td>${fmtQuantity(t.remaining_quantity)}</td>
-            <td>${esc(String(t.status || '').toUpperCase())}</td>
-            <td>${fmtUtc(t.executed_at)}</td>
-            <td>${fmtUtc(t.exited_at)}</td>
-          </tr>`;
-      }).join('') || `<tr><td colspan="13">${researchValid ? 'No executed paper trades yet' : 'Research analysis unavailable'}</td></tr>`;
-    }, true),
+    refreshResearchAnalysis(),
     loadSection('/api/risk', risk => {
       const riskCls = risk.status === 'SAFE' ? 'risk-safe' : 'risk-warn';
       document.getElementById('risk-panel').innerHTML = `
@@ -1103,6 +1151,68 @@ async function refreshDashboard() {
     }),
   ];
   updateRefreshHealth(await Promise.all(sections));
+}
+
+function currentNewYorkDate() {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date()).map(part => [part.type, part.value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+const researchPeriod = document.getElementById('research-period');
+const researchDate = document.getElementById('research-date');
+const researchDateLabel = document.getElementById('research-date-label');
+researchDate.value = currentNewYorkDate();
+researchDate.max = researchDate.value;
+
+function researchAnalysisUrl() {
+  const params = new URLSearchParams({period: researchPeriod.value});
+  if (researchPeriod.value === 'date') params.set('date', researchDate.value);
+  return `/api/research-analysis?${params.toString()}`;
+}
+
+researchPeriod.addEventListener('change', () => {
+  const specificDate = researchPeriod.value === 'date';
+  researchDate.hidden = !specificDate;
+  researchDateLabel.hidden = !specificDate;
+  if (!specificDate || researchDate.value) void refreshResearchAnalysis();
+});
+researchDate.addEventListener('change', () => {
+  if (researchDate.value) void refreshResearchAnalysis();
+});
+
+async function refreshResearchAnalysis() {
+  return loadSection(researchAnalysisUrl(), research => {
+    const researchValid = research && Array.isArray(research.trades) &&
+      typeof research.as_of === 'string' && typeof research.range_label === 'string';
+    const researchRows = researchValid ? research.trades : [];
+    document.getElementById('research-meta').textContent = researchValid
+      ? `${research.range_label} · ${researchRows.length} executed paper trade${researchRows.length === 1 ? '' : 's'} · Original fill quantities and UTC execution times · As of ${fmtUtc(research.as_of)}`
+      : 'Research analysis is temporarily unavailable; no execution data has been substituted.';
+    document.getElementById('research-executions').innerHTML = researchRows.map(t => {
+      const side = String(t.direction || '').toUpperCase();
+      const sideCls = side === 'SHORT' ? 'down' : 'up';
+      return `
+        <tr>
+          <td><strong>${esc(t.symbol)}</strong></td>
+          <td>${esc(t.equity_name || 'Name unavailable')}</td>
+          <td>${esc(String(t.market || '').replaceAll('_', ' ').toUpperCase())}</td>
+          <td><strong class="${sideCls}">${esc(side)}</strong></td>
+          <td>${fmtPrice(t.entry_price)}</td>
+          <td>${fmtPrice(t.exit_price)}</td>
+          <td>${fmtUsd(t.net_pnl_per_unit, true, 4)}</td>
+          <td>${fmtUsd(t.aggregate_net_pnl, true)}</td>
+          <td>${fmtQuantity(t.quantity)}</td>
+          <td>${fmtQuantity(t.remaining_quantity)}</td>
+          <td>${esc(String(t.status || '').toUpperCase())}</td>
+          <td>${fmtUtc(t.executed_at)}</td>
+          <td>${fmtUtc(t.exited_at)}</td>
+        </tr>`;
+    }).join('') || `<tr><td colspan="13">${researchValid ? 'No executed paper trades in selected range' : 'Research analysis unavailable'}</td></tr>`;
+  }, true);
 }
 
 let refreshInFlight = false;
